@@ -43,8 +43,10 @@ import type { Env } from "../types";
 import { sendToShard, stampRequest, workerRouter } from "../shards/router";
 import { colocationProblems } from "../shards/split";
 import { mergeExports } from "../shards/export-merge";
-import { RouteError, shardForOps, type Placements } from "../shards/route-tx";
-import { SHARDS_HEADER, movedEpoch } from "../shards/moved";
+import { RouteError, partsForOps, type Placements } from "../shards/route-tx";
+import { runAcrossShards, type TxParticipant } from "../shards/two-phase";
+import { readTrustedRoleClaim } from "../engine/trusted-claim";
+import { SHARDS_HEADER, movedEpoch, movedResponse } from "../shards/moved";
 import { controlShard, shardsOf, type ShardDirectory } from "../shards/directory";
 import { ReadRouteError, checkReadAcrossShards, mergeAnswers, shardDocument, shardsForQuery, type ReadGraph, type ShardAnswer } from "../shards/read-fanout";
 import {
@@ -386,20 +388,37 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
   const body = await request.text();
   return routeTwice(env, workspaceId, async (directory) => {
     if (directory.ranges.length === 1) return postTo(env, controlShard(directory), request, directory, body);
-    let ops: unknown[];
+    let envelope: { txId?: unknown; clientTxId?: unknown; issuedAt?: unknown; ops?: unknown };
     try {
-      const parsed = JSON.parse(body) as { ops?: unknown };
-      if (!Array.isArray(parsed.ops)) return apiError(400, "invalid_body", "A transaction needs an ops array.");
-      ops = parsed.ops;
+      envelope = JSON.parse(body) as typeof envelope;
+      if (typeof envelope !== "object" || envelope === null || !Array.isArray(envelope.ops)) return apiError(400, "invalid_body", "A transaction needs an ops array.");
     } catch {
       return apiError(400, "invalid_body", "Request body must be JSON.");
     }
+    let parts: Map<string, unknown[]>;
     try {
-      return postTo(env, shardForOps(directory, placements, ops), request, directory, body);
+      parts = partsForOps(directory, placements, envelope.ops as unknown[]);
     } catch (error) {
       if (!(error instanceof RouteError)) throw error;
-      return apiError(error.code === "cross_shard_transaction" ? 409 : 400, error.code, error.message);
+      return apiError(400, error.code, error.message);
     }
+    if (parts.size === 1) return postTo(env, [...parts.keys()][0]!, request, directory, body);
+
+    // Rows on several shards: all of them commit, or none (two-phase.ts).
+    if (typeof envelope.txId !== "string" || envelope.txId.length === 0) return apiError(400, "invalid_envelope", "Transaction id must be a non-empty string.");
+    if (envelope.clientTxId !== undefined && typeof envelope.clientTxId !== "string") return apiError(400, "invalid_envelope", "clientTxId must be a string.");
+    const run = await runAcrossShards({
+      envelope: { txId: envelope.txId, ...(envelope.clientTxId === undefined ? {} : { clientTxId: envelope.clientTxId as string }), ...(typeof envelope.issuedAt === "number" ? { issuedAt: envelope.issuedAt } : {}) },
+      parts,
+      claim: readTrustedRoleClaim(request, workspaceId),
+      epoch: directory.epoch,
+      stub: (shard) => workspaceStub(env, shard) as unknown as TxParticipant,
+    });
+    if (run.ok) return json({ ok: true, result: run.result });
+    if ("moved" in run) return movedResponse(run.moved);
+    const response = json({ ok: false, error: run.error }, run.status);
+    if (run.status === 503) response.headers.set("retry-after", "1");
+    return response;
   });
 }
 

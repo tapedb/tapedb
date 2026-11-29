@@ -1245,6 +1245,11 @@
           "eraseAuthSubject": "(user: string) => Promise<void>",
           "syncAuthUsers": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
           "syncAuthUsersOnShard": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
+          "txPrepare": "(part: TxPart) => Promise<TxVote>",
+          "txDecide": "(part: TxPart) => Promise<TxVote>",
+          "txCommit": "(txId: string) => Promise<TxVote>",
+          "txAbort": "(txId: string, attempt: string) => Promise<void>",
+          "txOutcome": "(txId: string, attempt: string) => Promise<TxOutcome>",
           "webSocketMessage": "(ws: WebSocket, message: string | ArrayBuffer) => Promise<void>",
           "webSocketClose": "(ws: WebSocket, code: number, reason: string) => void",
           "webSocketError": "(ws: WebSocket) => void",
@@ -2611,6 +2616,30 @@
         "kind": "type",
         "shape": "| \"insert\" | \"patch\" | \"upsert\" | \"patchMany\" | \"deleteMany\" | \"update\" | \"merge\" | \"link\" | \"unlink\" | \"delete\""
       },
+      "TxOutcome (src/shards/two-phase.ts)": {
+        "kind": "type",
+        "shape": "\"committed\" | \"aborted\" | \"pending\""
+      },
+      "TxPart (src/shards/two-phase.ts)": {
+        "kind": "interface",
+        "shape": {
+          "txId": "string",
+          "attempt": "string",
+          "envelope": "{ txId: string; clientTxId: string; issuedAt?: number; ops: unknown[]; }",
+          "claim": "RoleClaim",
+          "decider": "string",
+          "epoch": "number"
+        }
+      },
+      "TxPartResult (src/shards/two-phase.ts)": {
+        "kind": "interface",
+        "shape": {
+          "txId": "string",
+          "seq": "number",
+          "applied": "number",
+          "deduped": "boolean | undefined"
+        }
+      },
       "TxPatchManyOp (src/client/types.ts)": {
         "kind": "interface",
         "shape": {
@@ -2667,6 +2696,10 @@
           "key": "string | undefined",
           "(declaration)": "extends TxOpBase"
         }
+      },
+      "TxVote (src/shards/two-phase.ts)": {
+        "kind": "type",
+        "shape": "| { ok: true; result?: TxPartResult } | { ok: false; moved: number } | { ok: false; status: number; error: { code: string; message: string; [key: string]: unknown } }"
       },
       "Unbox (src/model/schema.ts)": {
         "kind": "type",
@@ -2775,8 +2808,8 @@
     "audit_disabled",
     "claim_expired",
     "claim_secret_missing",
+    "commit_failed",
     "conflict",
-    "cross_shard_transaction",
     "dev_token_required",
     "directory_conflict",
     "directory_invalid",
@@ -2870,6 +2903,8 @@
     "sql_across_shards",
     "storage_error",
     "storage_not_configured",
+    "transaction_aborted",
+    "transaction_pending",
     "unauthenticated",
     "unauthorized",
     "unique_violation",

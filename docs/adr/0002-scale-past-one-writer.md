@@ -542,3 +542,69 @@ Left in phase 1: moving a split workspace between jurisdictions, `loadMore`
 and optimistic writes for live queries across shards, and the two things a
 split still refuses (files attached to rows, relations between models not
 placed together).
+
+**Phase 2, step 1: transactions across shards (2026-11-29).** A transaction
+whose ops land on several shards now commits on all of them or none
+(`src/shards/two-phase.ts`, and the `tx*` methods of the room). The Worker
+splits the ops by shard and drives the commit; it keeps no state.
+
+1. **Prepare**, one shard after another in name order, every participant
+   but the last. A shard runs its part in a SQLite transaction and rolls it
+   back, which checks every rule and constraint it will meet; stores the
+   part; and holds its other writes.
+2. **Decide**, on the last participant: it applies its part and records
+   `committed` in the same SQLite transaction. That commit is the decision.
+3. **Commit** on the prepared shards: each applies the part it stored.
+
+This differs from the design above in three ways, each chosen because it is
+simpler to get right, and each can be tightened later without changing what
+a client sees:
+
+- **No coordinator object.** The last participant's own commit is the
+  decision, so there is no moment when the outcome is known but not stored,
+  and one fewer object and round trip. A prepared shard that hears nothing
+  for 3 s asks that shard. If it has no outcome for the attempt, it records
+  the attempt as aborted before answering, so a decision arriving late is
+  refused. A retry is a new attempt and can still commit.
+- **A shard holds all its writes while prepared, not rows.** Row locks do
+  not cover what a part depends on outside its own rows: a unique value,
+  a parent row, a rule that reads another row. Holding the shard's writes
+  means the part applies exactly as it was checked. The hold lasts two
+  calls between objects. Writes that arrive meanwhile wait (up to 8 s, then
+  503), they are not refused. Shards are taken in one order by every
+  transaction, so two transactions cannot wait on each other; a test runs
+  24 transactions over overlapping shards with single-shard writes between
+  them, and all commit.
+- **Reads take no locks.** Transactions here are lists of writes; there is
+  no read inside one to lock. A query across shards can see one shard's
+  part a few milliseconds before another's.
+
+Two bugs the concurrency test found before this merged: two transactions
+woken together could both take a shard, and the second overwrote the
+first's stored part, which then never applied (rows missing on one shard
+with a 200 answer); and an ordinary write could slip between a part's check
+and its storing. Taking the shard is now one step with the check that it
+is free, and ordinary writes are counted while they run.
+
+Verified on workerd, not only on fakes: `scripts/e2e.mjs` has a shards
+drill that starts a second project, splits a workspace twice with
+`tapedb shards split`, reads across three shards, commits a transaction
+across them, has one refused, and exports the workspace. It is the first
+time calls between shard objects, R2's conditional writes and nested SQLite
+transactions ran on the real runtime, and they passed.
+
+Not yet:
+- The prepared part and the outcomes are in the shard's SQLite, not in its
+  log. A shard that loses its storage between prepare and commit and
+  recovers from R2 does not know it was prepared. The other shards' parts
+  stand, and that shard's part is lost: the same window a single-shard
+  write has before its log reaches R2, but here it tears a transaction.
+  Step 2 puts `prepare` on the tape.
+- Live queries do not apply a transaction's diffs from several shards
+  together.
+- A retry that is routed by a different directory than the first attempt
+  (a split in between) sends different parts under the same `clientTxId`,
+  and a shard that already holds a receipt for it answers `conflict`.
+- `commit_failed`: a prepared part that cannot be applied after the
+  decision. Nothing known causes it; the shard logs it and unlocks rather
+  than stay held.

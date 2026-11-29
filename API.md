@@ -106,9 +106,22 @@ await db.message.delete({ where: { id, room: "lobby" } });
 
 `create` takes the key from `data`; `upsert`'s `create` must carry the same
 key as its `where`; `updateMany` and `deleteMany` stay on one shard when their
-`where` pins the key to one value. Until multi-shard transactions ship, a
-transaction whose rows land on more than one shard is refused with
-`cross_shard_transaction`.
+`where` pins the key to one value.
+
+A transaction whose rows land on more than one shard commits on all of them
+or on none. The Worker splits its ops by shard; each shard but the last
+checks its part and holds its other writes; the last one's commit decides;
+then the rest apply. A refusal from any shard (a rule, a constraint, a
+missing row) refuses the whole transaction and nothing is written anywhere.
+It costs two more calls between Durable Objects than a single-shard write,
+and writes to the shards involved wait for those calls, so `partitionBy`
+should still keep a hot path's rows on one shard. The result's `shards` maps
+each shard to the sequence the write got there. If the commit is
+interrupted, the answer is 503 (`transaction_pending` or
+`transaction_aborted`), the client retries with the same `clientTxId`, and
+nothing is applied twice. A read sees each shard's part as that shard
+commits it: for a few milliseconds a query across shards can see one part
+without the other.
 
 A workspace has one shard until an owner splits one:
 
@@ -1529,7 +1542,8 @@ usually handles:
 | `api_token_misconfigured` | 500 | `http.token` resolved to nothing, or to fewer than 32 bytes |
 | `jurisdiction_mismatch` | 500 | the Worker reached a room outside `TAPEDB_JURISDICTION` |
 | `moved` | 421 | the rows moved to another shard; the Worker asks again once when it can, and the client retries a write. Socket close code 4421 means the same |
-| `cross_shard_transaction` | 409 | a transaction's rows land on more than one shard; keep them together with `partitionBy`, or write them separately |
+| `transaction_pending`, `transaction_aborted` | 503 | a transaction across shards is committing on a shard this write needs, or this attempt was interrupted before it was decided; nothing was written by this attempt. Retry with the same `clientTxId` |
+| `commit_failed` | 500 | a shard could not apply its part of a transaction that had already committed elsewhere; this is a fault, logged as `workspace_tx_commit_failed` |
 | `partition_key_missing`, `partition_key_immutable` | 400 | a write to a partitioned model without its key, or one changing it |
 | `shard_required` | 409 | the route answers for one shard and the workspace has several; add `?shard=<name>` |
 | `move_across_shards` | 409 | a workspace with several shards cannot move to another jurisdiction yet |

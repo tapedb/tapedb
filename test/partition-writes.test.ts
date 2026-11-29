@@ -13,7 +13,7 @@ import { signRoleClaim } from "../src/mint";
 import { plan } from "../src/model/plan";
 import { model, schema, t } from "../src/schema";
 import { HASH_SPACE, hashKey, shardForKey, type ShardDirectory } from "../src/shards/directory";
-import { RouteError, shardForOps } from "../src/shards/route-tx";
+import { RouteError, partsForOps } from "../src/shards/route-tx";
 import { singleShardSource, useDirectorySource } from "../src/shards/router";
 import { FakeR2Bucket, TEST_WORKSPACE } from "./fixtures/test-support";
 
@@ -81,32 +81,37 @@ describe("routing a transaction", () => {
   const placements = Object.fromEntries(Object.entries(g).map(([k, v]) => [k, { partitionColumn: v.partitionColumn }]));
   const msg = (key: string, id = "m1") => ({ op: "insert", namespace: "message", id, key, values: { room: key, body: "x" } });
 
+  /** The shards a transaction's ops land on. */
+  const shardsFor = (...args: Parameters<typeof partsForOps>) => [...partsForOps(...args).keys()];
+
   test("ops on one key go to that key's shard", () => {
-    expect(shardForOps(four, placements, [msg(k1, "a"), msg(k1, "b")])).toBe(shardForKey(four, k1));
+    expect(shardsFor(four, placements, [msg(k1, "a"), msg(k1, "b")])).toEqual([shardForKey(four, k1)]);
   });
 
   test("a model placed by id routes by its id", () => {
-    expect(shardForOps(four, placements, [{ op: "patch", namespace: "venue", id: "v1", values: {} }])).toBe(shardForKey(four, "v1"));
+    expect(shardsFor(four, placements, [{ op: "patch", namespace: "venue", id: "v1", values: {} }])).toEqual([shardForKey(four, "v1")]);
   });
 
-  test("ops on two shards are refused until multi-shard transactions ship", () => {
-    expect(() => shardForOps(four, placements, [msg(k1), msg(k2, "m2")])).toThrow(RouteError);
-    try { shardForOps(four, placements, [msg(k1), msg(k2, "m2")]); } catch (error) { expect((error as RouteError).code).toBe("cross_shard_transaction"); }
+  test("ops on two shards are split by shard, each part keeping its order", () => {
+    const parts = partsForOps(four, placements, [msg(k1, "a"), msg(k2, "b"), msg(k1, "c")]);
+    expect(parts.size).toBe(2);
+    expect((parts.get(shardForKey(four, k1)) as Array<{ id: string }>).map((op) => op.id)).toEqual(["a", "c"]);
+    expect((parts.get(shardForKey(four, k2)) as Array<{ id: string }>).map((op) => op.id)).toEqual(["b"]);
   });
 
-  test("a bulk write without a key spans every shard", () => {
-    expect(() => shardForOps(four, placements, [{ op: "deleteMany", namespace: "message", where: {} }])).toThrow(/2|4 shards/);
+  test("a bulk write without a key goes to every shard", () => {
+    expect(shardsFor(four, placements, [{ op: "deleteMany", namespace: "message", where: {} }]).sort()).toEqual([...new Set(four.ranges.map((range) => range.shard))].sort());
   });
 
   test("a partitioned op without a key, or one changing it, is refused", () => {
     const code = (fn: () => unknown) => { try { fn(); return null; } catch (error) { return (error as RouteError).code; } };
-    expect(code(() => shardForOps(four, placements, [{ op: "patch", namespace: "message", id: "m", values: {} }]))).toBe("partition_key_missing");
-    expect(code(() => shardForOps(four, placements, [{ op: "patch", namespace: "message", id: "m", key: k1, values: { room: k2 } }]))).toBe("partition_key_immutable");
+    expect(code(() => partsForOps(four, placements, [{ op: "patch", namespace: "message", id: "m", values: {} }]))).toBe("partition_key_missing");
+    expect(code(() => partsForOps(four, placements, [{ op: "patch", namespace: "message", id: "m", key: k1, values: { room: k2 } }]))).toBe("partition_key_immutable");
   });
 
   test("with one shard everything lands on it", () => {
     const one: ShardDirectory = { workspaceId: TEST_WORKSPACE, epoch: 0, ranges: [{ from: 0, shard: TEST_WORKSPACE }] };
-    expect(shardForOps(one, placements, [msg(k1), msg(k2, "m2"), { op: "deleteMany", namespace: "message", where: {} }])).toBe(TEST_WORKSPACE);
+    expect(shardsFor(one, placements, [msg(k1), msg(k2, "m2"), { op: "deleteMany", namespace: "message", where: {} }])).toEqual([TEST_WORKSPACE]);
   });
 });
 
@@ -142,14 +147,14 @@ describe("the Worker routes /transact", () => {
     expect(asked[0]).toContain('"clientTxId":"c"');
   });
 
-  test("a transaction across shards is refused before any shard sees it", async () => {
+  test("a transaction across shards needs a transaction id before any shard sees it (the commit is in shards-tx.test.ts)", async () => {
     useDirectorySource({ load: async () => four });
     const { response, asked } = await transact({ clientTxId: "c", ops: [
       { op: "insert", namespace: "message", id: "a", key: k1, values: { room: k1, body: "x" } },
       { op: "insert", namespace: "message", id: "b", key: k2, values: { room: k2, body: "y" } },
     ] });
-    expect(response.status).toBe(409);
-    expect(((await response.json()) as { error: { code: string } }).error.code).toBe("cross_shard_transaction");
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe("invalid_envelope");
     expect(asked).toHaveLength(0);
   });
 
