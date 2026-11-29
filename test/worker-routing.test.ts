@@ -87,13 +87,16 @@ describe("room paths", () => {
     const target = room();
     await send(target, "/query", {
       method: "POST",
-      headers: { "content-type": "application/json", "x-tapedb-claims": "forged", "x-tapedb-anything": "1" },
+      headers: { "content-type": "application/json", "x-tapedb-claims": "forged", "x-tapedb-shards": "99:99", "x-tapedb-anything": "1" },
       body: JSON.stringify({ model: "note" }),
     });
     expect(target.calls).toHaveLength(1);
-    const forwarded = [...target.calls[0]!.headers.keys()].filter((name) => name.startsWith("x-tapedb-"));
-    expect(forwarded).toEqual(["x-tapedb-claims"]);
+    // Only the two headers the Worker sets itself, the claim and the shard
+    // count, reach the room, and never with the client's value.
+    const forwarded = [...target.calls[0]!.headers.keys()].filter((name) => name.startsWith("x-tapedb-")).sort();
+    expect(forwarded).toEqual(["x-tapedb-claims", "x-tapedb-shards"]);
     expect(target.calls[0]!.headers.get("x-tapedb-claims")).not.toBe("forged");
+    expect(target.calls[0]!.headers.get("x-tapedb-shards")).toBe("1:0");
   });
 
   test("ordinary room paths still arrive unchanged", async () => {

@@ -532,7 +532,7 @@ export type ClientMessage =
   | { type: "ping"; at?: unknown };
 
 export type ServerMessage =
-  | { type: "session:ready"; workspaceId: string; connections: number; clientId?: string }
+  | { type: "session:ready"; workspaceId: string; connections: number; clientId?: string; shards?: { count: number; epoch: number } }
   | { type: "session:error"; code: string; message: string }
   | { type: "pong"; at?: unknown; now: number }
   | {

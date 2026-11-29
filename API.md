@@ -1477,6 +1477,7 @@ usually handles:
 | `cross_shard_transaction` | 409 | a transaction's rows land on more than one shard; keep them together with `partitionBy`, or write them separately |
 | `partition_key_missing`, `partition_key_immutable` | 400 | a write to a partitioned model without its key, or one changing it |
 | `paging_across_shards`, `include_across_shards`, `sql_across_shards` | 409 | a read the Worker cannot yet answer across shards: a cursor page, an include between models not placed together, or a named SQL query. Filter on the partition key, or place the models together |
+| `unknown_shard` | 400 | `?shard=` names a shard the workspace's directory does not have; read `/shards` again |
 
 Socket refusals use their own codes rather than a status: `presence_denied`,
 `presence_rooms_exceeded`, `presence_state_too_large` and

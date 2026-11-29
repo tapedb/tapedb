@@ -28,3 +28,20 @@ export function movedEpoch(response: Response): number | null {
   const epoch = Number(response.headers.get(MOVED_EPOCH_HEADER));
   return Number.isInteger(epoch) && epoch >= 0 ? epoch : null;
 }
+
+/**
+ * Set by the Worker on every request it forwards to a shard: the workspace's
+ * shard count and directory epoch, as `<count>:<epoch>`. The room echoes it in
+ * `session:ready`, so a client learns that a workspace has more than one shard
+ * without asking. A copy sent by a client is dropped before forwarding.
+ */
+export const SHARDS_HEADER = "x-tapedb-shards";
+
+/** `<count>:<epoch>` from the shards header, or undefined when absent or malformed. */
+export function parseShardsHeader(value: string | null): { count: number; epoch: number } | undefined {
+  const match = value === null ? null : /^(\d+):(\d+)$/.exec(value);
+  if (!match) return undefined;
+  const count = Number(match[1]);
+  const epoch = Number(match[2]);
+  return count >= 1 ? { count, epoch } : undefined;
+}

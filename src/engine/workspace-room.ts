@@ -1,3 +1,4 @@
+import { SHARDS_HEADER, parseShardsHeader } from "../shards/moved";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
 import { EXTENSION_SCHEME } from "../worker/extensions";
 import { DurableObject } from "cloudflare:workers";
@@ -2260,12 +2261,17 @@ export class WorkspaceRoom extends DurableObject<Env> {
 
     this.metrics.count("sockets.accepted");
     const connections = Math.max(1, this.ctx.getWebSockets().length);
+    const shards = parseShardsHeader(request.headers.get(SHARDS_HEADER));
     this.send(accepted.server, {
       type: "session:ready",
       workspaceId: this.workspaceId,
       connections,
       // Who this socket is, so a peer list can leave the caller out.
       clientId: accepted.attachment.clientId,
+      // How many shards the workspace has (ADR 0002), as the Worker said: a
+      // client reads the directory and opens a socket per shard only when
+      // there is more than one.
+      ...(shards ? { shards } : {}),
     });
 
     // A client that offered subprotocols fails the handshake unless one is selected.
@@ -4069,3 +4075,4 @@ function apiDefault(definition: AttributeDefinition): unknown {
   if (stored === undefined || stored === null) return null;
   return definition.type === "boolean" && typeof stored === "number" ? stored === 1 : stored;
 }
+

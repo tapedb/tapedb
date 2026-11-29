@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `GET /engine/workspaces/<id>/shards` answers a workspace's shard directory, `?shard=<name>` addresses one shard (`unknown_shard` when the directory has no such shard), and `session:ready` carries `shards: { count, epoch }`, for clients that read live queries across shards.
+
 - Reads span shards once a workspace has more than one: the Worker sends a query to every shard it may touch, or only the partition key's shard when `where` pins it, and merges the answers into the one a single shard would give. Paging with a cursor, includes between models not placed together and named SQL are refused across shards for now (`paging_across_shards`, `include_across_shards`, `sql_across_shards`).
 
 - Writes to a model with `partitionBy` name its key: `update`, `upsert` and `delete` take it in `where` (`where: { id, sectionId }`), `create` in `data`, and it cannot change after a row is created. The client puts it on each op, and the Worker routes a transaction by it once a workspace has more than one shard; a transaction across shards is refused with `cross_shard_transaction` until multi-shard transactions ship. New error codes: `moved`, `cross_shard_transaction`, `partition_key_missing`, `partition_key_immutable`. `Placement`, `PartitionKey` and `RowAddress` are exported from `@tapedb/tapedb/schema`; the previous release of this work left `Placement` out, which broke declaration output for a schema file.

@@ -299,3 +299,14 @@ placed together (`include_across_shards`), named SQL (`sql_across_shards`).
 `test/partition-reads.test.ts` checks the merged top N and aggregates against
 one shard holding every row, over randomized data. Live queries across
 shards are step 3b.
+
+**Phase 1, step 3b-1: the directory, for clients (2026-11-29).** `GET
+/engine/workspaces/<id>/shards` answers the directory to a signed-in client.
+`?shard=<name>` on any workspace request reaches that shard only, checked
+against the directory (`unknown_shard` otherwise). The Worker sets
+`x-tapedb-shards: <count>:<epoch>` on everything it forwards, replacing any
+copy from the client, and the room echoes it in `session:ready` as `shards`,
+so a client knows to read the directory only when there is more than one
+shard. Found for step 4: the room takes its workspace id from its Durable
+Object's name, so a second shard's name must still lead back to the
+workspace.
