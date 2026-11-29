@@ -1238,7 +1238,7 @@
           "resumeVectorPurge": "() => Promise<VectorPurgeStatus | null>",
           "fetch": "(request: Request) => Promise<Response>",
           "splitShard": "(input: { at?: number; placements: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
-          "acceptSplitRows": "(batch: { source: string; rows: Array<{ table: string; row: SqlRow; }>; receipts?: Array<{ id: string; ops_hash: SqlValue; at: SqlValue; }>; }) => Promise<number>",
+          "acceptSplitRows": "(batch: SplitBatch & { source: string; }) => Promise<number>",
           "reloadShardDirectory": "() => Promise<number>",
           "eraseSubjectOnShard": "(subject: string) => Promise<void>",
           "eraseAuthSubject": "(user: string) => Promise<void>",
@@ -1761,6 +1761,20 @@
       "AttributeType (src/engine/registry.ts)": {
         "kind": "type",
         "shape": "| \"string\" | \"number\" | \"boolean\" | \"date\" | \"json\" | \"vector\" | \"any\""
+      },
+      "AuditRow (src/shards/split.ts)": {
+        "kind": "interface",
+        "shape": {
+          "id": "string",
+          "table_name": "string",
+          "row_id": "string",
+          "seq": "number",
+          "at": "number",
+          "user_id": "string | null",
+          "role": "number | null",
+          "action": "string",
+          "(declaration)": "extends SqlRow"
+        }
       },
       "AuthCommand (src/auth/types.ts)": {
         "kind": "interface",
@@ -2466,6 +2480,15 @@
           "shard": "string"
         }
       },
+      "SplitBatch (src/shards/split.ts)": {
+        "kind": "interface",
+        "shape": {
+          "rows": "readonly { table: string; row: SqlRow; }[]",
+          "receipts": "readonly { id: string; ops_hash: SqlValue; at: SqlValue; }[] | undefined",
+          "audit": "readonly AuditRow[] | undefined",
+          "floor": "number | undefined"
+        }
+      },
       "SplitErrorCode (src/shards/split.ts)": {
         "kind": "type",
         "shape": "\"split_unsupported\" | \"invalid_split\" | \"split_conflict\" | \"shard_splitting\""
@@ -2809,6 +2832,7 @@
     "message_limit_exceeded",
     "method_not_allowed",
     "missing_token",
+    "move_across_shards",
     "move_conflict",
     "move_flush_failed",
     "move_not_started",
@@ -2836,6 +2860,7 @@
     "retry_expired",
     "role_above_membership",
     "session_lookup_failed",
+    "shard_required",
     "shard_splitting",
     "split_conflict",
     "split_unsupported",

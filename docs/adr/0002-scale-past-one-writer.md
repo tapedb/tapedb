@@ -442,3 +442,37 @@ fields, so these two decide whether a real app can split at all.
 
 Still refused, for 4c-2: vector search, webhooks and extensions, the audit
 log, and relations between models that are not placed together.
+
+**Phase 1, step 4c-2: a moved row is not a change (2026-11-29).** The audit
+log, webhooks and extensions no longer refuse a split.
+
+- **Sequence floor.** The new shard starts its sequence above the source's
+  high-water mark, as an import does. A moved row's `updatedSeq` therefore
+  only goes up, and audit entries, which keep the sequence they were written
+  at, cannot collide with a later write on the new shard.
+- **Audit.** The split's own writes fire the audit triggers, so each batch
+  removes the entries at its own sequence, and logs `state:audit-clear` so
+  recovery, which replays with capture on, does the same. A moved row's
+  history is copied as logged `state:audit` ops and deleted from the source
+  with the row (`state:delete` with `moved`). `/history` asks every shard.
+- **Webhooks and extensions.** Captured changes at the split's sequence are
+  dropped before they become outbox events. Events already in the source's
+  outbox are delivered from there, so around a split the events for one row
+  can arrive from two shards, in no promised order between them.
+- **The log.** Split ops carry `moved`, and `/log` skips them.
+- **Per-shard routes.** `/export`, `/import`, `/log`, `/metrics`, `/search`
+  and the `/webhooks` routes answer for the shard they reach. Since 4b they
+  silently answered for the control shard of a split workspace, so a backup
+  would have missed every moved row. They now need `?shard=`
+  (`shard_required`). `/move` is refused with several shards
+  (`move_across_shards`). Both wait for step 5.
+- **Stale isolates.** The Worker now decides the route again after a shard
+  answers `moved`, instead of only resending to the control shard, so these
+  refusals hold in an isolate that had not heard of the split. `?shard=`
+  reads the stored directory before answering `unknown_shard`; before, a
+  client's shard socket could be refused by such an isolate.
+
+Still refused: vector search (4c-3), files whose rules attach them to rows,
+and relations between models not placed together. Still open for step 5:
+erasing a whole workspace reaches only the control shard's SQLite, though it
+deletes every shard's objects in R2.

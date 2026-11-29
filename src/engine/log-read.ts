@@ -80,6 +80,8 @@ function byTable(table: string): NamespaceDefinition | undefined {
  */
 function fromState(raw: Record<string, unknown>): Record<string, unknown> | null {
   if (raw.op === "state:begin" || raw.op === "state:end") return null;
+  // A row a split moved between shards did not change.
+  if (raw.moved === true) return null;
   const namespace = byTable(String(raw.table ?? ""));
   if (!namespace) return null;
   if (raw.op === "state:delete") return { op: "delete", namespace: namespace.apiName, id: raw.id };

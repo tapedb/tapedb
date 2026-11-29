@@ -1,7 +1,7 @@
 import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
 import { shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
 import { StoreDirectoryError, readStoredDirectoryWithRetries, storeDirectory, type StoreDirectoryErrorCode } from "../shards/stored";
-import { acceptRows, dropRows, movingRows, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
+import { SPLIT_BATCH_ROWS, acceptRows, auditOf, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
 import { EXTENSION_SCHEME } from "../worker/extensions";
 import { DurableObject } from "cloudflare:workers";
@@ -1292,8 +1292,6 @@ export class WorkspaceRoom extends DurableObject<Env> {
   /** Why this workspace cannot be split yet, or null. */
   private splitUnsupported(sql: SqlExecutor): string | null {
     if (this.config.vectorize !== null) return "it uses vector search";
-    if (this.config.webhooks.length > 0 || this.config.extensionHandlers.size > 0) return "it has webhooks or extensions";
-    if (this.config.audit) return "it records an audit log";
     // Files and their index stay on the control shard, which every file
     // route reaches. A rule that attaches a file to a row reads the row
     // there, and the row may have moved.
@@ -1330,20 +1328,26 @@ export class WorkspaceRoom extends DurableObject<Env> {
         this.splitRecord = record;
       }
       const target = this.shardStub(record.target);
+      // No write lands here while the split runs, so this is the source's last sequence.
+      const floor = sql.one<{ seq: number }>(`SELECT high_water_seq AS seq FROM "_tx_state" WHERE "id" = 1`)?.seq ?? 0;
       let moved = 0;
       if (record.state === "copying") {
         // Copied from the start on every attempt: the source takes no writes
         // while copying, and the new shard replaces what it already holds.
         for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
           const batch = movingRows(sql, input.placements, record.at, record.to, cursor);
-          if (batch.rows.length > 0) await target.acceptSplitRows({ source: this.storageId, rows: batch.rows });
+          if (batch.rows.length > 0) {
+            await target.acceptSplitRows({ source: this.storageId, floor, rows: batch.rows });
+            const audit = this.config.audit ? auditOf(sql, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) }))) : [];
+            for (let at = 0; at < audit.length; at += SPLIT_BATCH_ROWS) await target.acceptSplitRows({ source: this.storageId, floor, rows: [], audit: audit.slice(at, at + SPLIT_BATCH_ROWS) });
+          }
           moved += batch.rows.length;
           cursor = batch.next;
         }
         for (let after = ""; ;) {
           const receipts = receiptBatch(sql, after);
           if (receipts.length === 0) break;
-          await target.acceptSplitRows({ source: this.storageId, rows: [], receipts });
+          await target.acceptSplitRows({ source: this.storageId, floor, rows: [], receipts });
           after = receipts[receipts.length - 1]!.id;
         }
         const plan = planSplit(current, this.storageId, record.at);
@@ -1397,7 +1401,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * of its rows or receipts. Refused once this shard is in the directory,
    * since then it owns those rows and serves writes to them.
    */
-  async acceptSplitRows(batch: { source: string; rows: Array<{ table: string; row: SqlRow }>; receipts?: Array<{ id: string; ops_hash: SqlValue; at: SqlValue }> }): Promise<number> {
+  async acceptSplitRows(batch: SplitBatch & { source: string }): Promise<number> {
     if (!(await this.bootAgain())) throw new Error("The shard could not read its state from storage.");
     const name = this.storageId;
     if (parseShardName(batch.source)?.workspaceId !== this.workspaceId) throw new Error("Rows can only come from a shard of this workspace.");
