@@ -133,6 +133,31 @@ export function planSplit(directory: ShardDirectory, shard: string, at?: number)
   return { from, to, at: point, target, next: { workspaceId: directory.workspaceId, epoch: directory.epoch + 1, ranges } };
 }
 
+/**
+ * Where to split [from, to) so each side gets about half the rows: the
+ * median hash of a sample of the rows' partition keys. A key with many rows
+ * counts once per row, so a heavy key pulls the point towards itself. Null
+ * when the rows share too few keys to divide (one key cannot be split).
+ */
+export function balancedSplitPoint(sql: SqlExecutor, placements: SplitPlacements, from: number, to: number, perTable = 4_000): number | null {
+  const hashes: number[] = [];
+  for (const { model, table } of parentFirst()) {
+    if (REPLICATED_MODELS.has(model)) continue;
+    const column = toSnakeCase(placements[model] ?? "id");
+    for (const row of sql.all<{ key: SqlValue }>(`SELECT "${column}" AS key FROM "${table}" LIMIT ?`, perTable)) {
+      if (row.key === null || row.key === undefined) continue;
+      const hash = hashKey(String(row.key));
+      if (hash >= from && hash < to) hashes.push(hash);
+    }
+  }
+  if (hashes.length < 2) return null;
+  hashes.sort((a, b) => a - b);
+  const median = hashes[Math.floor(hashes.length / 2)]!;
+  // The new shard owns [at, to): `at` must leave something on each side.
+  if (median <= hashes[0]! || median <= from) return null;
+  return median;
+}
+
 export function readSplit(sql: SqlExecutor): SplitRecord | null {
   // Created by the first split only, so a shard that never split has no such table.
   if (!sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, SPLIT_TABLE)) return null;

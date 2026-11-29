@@ -543,6 +543,68 @@ describe("one export and one command for a split workspace", () => {
   });
 });
 
+describe("shards that split by themselves", () => {
+  afterEach(() => useStoredDirectorySource());
+  const messages = { message: model({ room: t.string(), body: t.string(), n: t.number() }).partitionBy("room").access(anyone) };
+  const count = async (h: ReturnType<typeof harness>) => ((await (await h.call("/query", { query: { message: { $: { limit: 0, count: true } } } })).json()) as { pageInfo: { message: { count: number } } }).pageInfo.message.count;
+  const alarms = async (h: ReturnType<typeof harness>) => { for (const entry of [...h.rooms.values()]) await entry.room.alarm(); };
+
+  test("by size: a growing workspace becomes several shards, up to the cap, with no one asking", async () => {
+    useStoredDirectorySource();
+    const growing = defineTapeDB({ schema: schema(messages), shards: { auto: { atBytes: 150_000, max: 4 } } });
+    const h = harness(growing as never, {}, { autoSplitCooldownMs: 0 });
+    const body = "x".repeat(400);
+    let written = 0;
+    for (let round = 0; round < 12; round += 1) {
+      for (let i = 0; i < 120; i += 1, written += 1) {
+        const room = `room-${written % 97}`;
+        const response = await h.call("/transact", { txId: crypto.randomUUID(), ops: [{ op: "insert", namespace: "message", id: `g${written}`, key: room, values: { room, body, n: written } }] });
+        expect(response.status).toBe(200);
+      }
+      await alarms(h);
+    }
+    const stored = (await readStoredDirectory(h.data as never, WS))!.directory;
+    const names = [...new Set(stored.ranges.map((range) => range.shard))];
+    expect(names.length).toBe(4);
+    // Every shard holds a fair share, and each row is where the directory says.
+    let total = 0;
+    for (const name of names) {
+      const rows = h.rowsOn(name);
+      expect(rows.length).toBeGreaterThan(written / 16);
+      for (const row of rows) expect(shardForKey(stored, row.room)).toBe(name);
+      total += rows.length;
+    }
+    expect(total).toBe(written);
+    expect(await count(h)).toBe(written);
+  });
+
+  test("by write rate, and not at all when the rows share one key", async () => {
+    useStoredDirectorySource();
+    const busy = defineTapeDB({ schema: schema(messages), shards: { auto: { atWritesPerSecond: 2, max: 2 } } });
+    const h = harness(busy as never, {}, { autoSplitCooldownMs: 0 });
+    for (let i = 0; i < 80; i += 1) await h.insert(`one-${i}`, "the-only-room", i);
+    await alarms(h);
+    // 80 writes in a moment is well past 2 a second, but one key cannot be divided.
+    expect(await readStoredDirectory(h.data as never, WS)).toBeNull();
+    for (let i = 0; i < 80; i += 1) await h.insert(`many-${i}`, `room-${i}`, i);
+    await alarms(h);
+    expect((await readStoredDirectory(h.data as never, WS))!.directory.ranges).toHaveLength(2);
+    expect(await count(h)).toBe(160);
+    // At the cap: no third shard however busy.
+    for (let i = 0; i < 80; i += 1) await h.insert(`more-${i}`, `room-${i}`, i);
+    await alarms(h);
+    expect((await readStoredDirectory(h.data as never, WS))!.directory.ranges).toHaveLength(2);
+  });
+
+  test("is refused at definition for a schema it could not split, or a cap below two", () => {
+    const linked = schema({ author: model({ name: t.string() }).access(anyone), post: model({ title: t.string(), author: t.belongsTo("author") }).access(anyone) });
+    expect(() => defineTapeDB({ schema: linked, shards: { auto: true } })).toThrow(/rows can be placed/);
+    expect(() => defineTapeDB({ schema: schema(messages), shards: { auto: { max: 1 } } })).toThrow(/at least 2/);
+    // Off, the same schema is fine: nothing splits unless asked.
+    expect(() => defineTapeDB({ schema: linked })).not.toThrow();
+  });
+});
+
 describe("vector search across a split", () => {
   afterEach(() => useStoredDirectorySource());
 

@@ -42,6 +42,7 @@ import type { BundledWorkspaceMigration } from "../engine/migrations-bundle";
 import type { Env } from "../types";
 import { sendToShard, stampRequest, workerRouter } from "../shards/router";
 import { colocationProblems } from "../shards/split";
+import type { ShardsConfig } from "../engine/config";
 import { mergeExports } from "../shards/export-merge";
 import { RouteError, partsForOps, type Placements } from "../shards/route-tx";
 import { runAcrossShards, type TxParticipant } from "../shards/two-phase";
@@ -129,6 +130,20 @@ export interface DefineTapeDBOptions {
    * Off by default; the history is pruned with `retention`.
    */
   audit?: boolean;
+  /**
+   * Lets a workspace's shards split by themselves (ADR 0002). `auto: true`
+   * splits a shard when its SQLite reaches 4 GB of the 10 GB a Durable
+   * Object holds, or when it has committed 400 writes a second for half a
+   * minute, up to 64 shards a workspace; an object sets its own numbers.
+   * Off by default, because some reads are refused once a workspace has
+   * several shards (named SQL queries, paging with a cursor), and an app
+   * that uses them must not find that out from a split it did not ask for.
+   * The schema must place its rows: every relation between models that are
+   * `partitionBy`-ed together, or `defineTapeDB` throws.
+   *
+   * @experimental May change in a minor release.
+   */
+  shards?: { auto?: boolean | { atBytes?: number; atWritesPerSecond?: number; max?: number } };
   /**
    * How long deleted or overwritten values may remain in the workspace's
    * history (R2 log segments, older snapshots, the local replay log).
@@ -483,6 +498,25 @@ async function historyFetch(env: Env, request: Request, directory: ShardDirector
   return json({ ok: true, data: entries.sort((a, b) => a.seq - b.seq || a.at - b.at) });
 }
 
+const AUTO_SPLIT_DEFAULTS = { atBytes: 4 * 1024 ** 3, atWritesPerSecond: 400, max: 64 } as const;
+
+/** `defineTapeDB({ shards })`, checked against the schema at definition time. */
+function resolveShards(options: DefineTapeDBOptions["shards"], graph: ReadGraph, queries: Record<string, unknown> | undefined): ShardsConfig {
+  const placements = Object.fromEntries(Object.entries(graph).map(([model, info]) => [model, info.partitionColumn]));
+  const problems = colocationProblems(graph);
+  if (!options?.auto) return { placements, problems, auto: null };
+  const asked = options.auto === true ? {} : options.auto;
+  const auto = { ...AUTO_SPLIT_DEFAULTS, ...Object.fromEntries(Object.entries(asked).filter(([, value]) => value !== undefined)) };
+  for (const [name, value] of Object.entries(auto)) {
+    if (!Number.isFinite(value) || value <= 0) throw new Error(`tapedb: shards.auto.${name} must be a positive number.`);
+  }
+  if (!Number.isInteger(auto.max) || auto.max < 2) throw new Error("tapedb: shards.auto.max must be a whole number of at least 2.");
+  if (problems.length > 0) throw new Error(`tapedb: shards.auto needs a schema whose rows can be placed: ${problems.join("; ")}.`);
+  const named = Object.keys(queries ?? {});
+  if (named.length > 0) throw new Error(`tapedb: shards.auto cannot be on with named SQL queries (${named.join(", ")}): a named query reads one shard, and would be refused after a split.`);
+  return { placements, problems, auto };
+}
+
 /** One export of every shard, joined into the format of a single shard's (export-merge.ts). */
 async function exportFetch(env: Env, request: Request, directory: ShardDirectory): Promise<Response> {
   const control = controlShard(directory);
@@ -671,6 +705,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       ),
     ]),
     extensionHandlers: extensions.handlers,
+    shards: resolveShards(options.shards, readGraph, (schema as { queries?: Record<string, unknown> }).queries),
     vectorize: resolveVectorize(options.vectorize),
     queries: resolveQueries(
       (schema as { queries?: Parameters<typeof resolveQueries>[0] }).queries,
