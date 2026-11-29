@@ -283,7 +283,7 @@ interface ResolvedConfig {
   workspaceId: string;
   apiUrl: string;
   websocketUrl: string;
-  getToken: (() => Promise<string>) | null;
+  getToken: TokenSource | null;
   schema?: SchemaDefinition;
   onWriteRejected?: (rejection: WriteRejection) => void;
 }
@@ -471,6 +471,61 @@ function createDevTokenProvider(apiUrl: string, workspaceId: string) {
 
 class AuthScopeError extends Error {}
 
+/** A token provider the client reuses: `invalidate()` makes the next call fetch a fresh claim. */
+interface TokenSource {
+  (): Promise<string>;
+  invalidate(): void;
+}
+
+/** Seconds before a claim's `exp` at which the client stops reusing it. */
+export const TOKEN_REFRESH_MARGIN_SECONDS = 30;
+
+/** A claim's `exp` (seconds since the epoch), or undefined when the token does not carry one. */
+function claimExpiry(token: string): number | undefined {
+  try {
+    const base64 = (token.split(".")[1] ?? "").replace(/-/g, "+").replace(/_/g, "/");
+    const bytes = Uint8Array.from(atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, "=")), (char) => char.charCodeAt(0));
+    const exp = JSON.parse(new TextDecoder().decode(bytes)).exp;
+    return typeof exp === "number" && Number.isFinite(exp) ? exp : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reuses a claim until shortly before it expires, and lets concurrent callers
+ * share one request. Every write and read used to ask `getToken` again, so an
+ * app past 30 writes a minute ran into the claim route's per-subject limit and
+ * its writes failed. A token without a readable `exp` is not reused.
+ */
+function cachedToken(getToken: () => Promise<string>): TokenSource {
+  let cached: { token: string; exp: number } | undefined;
+  let pending: Promise<string> | undefined;
+  let generation = 0;
+  const source = (async () => {
+    if (cached !== undefined && Date.now() / 1000 < cached.exp - TOKEN_REFRESH_MARGIN_SECONDS) return cached.token;
+    if (pending === undefined) {
+      const started = generation;
+      pending = getToken()
+        .then((token) => {
+          const exp = claimExpiry(token);
+          // An invalidate() during the request wins: do not keep what it asked to drop.
+          if (started === generation) cached = exp === undefined ? undefined : { token, exp };
+          return token;
+        })
+        .finally(() => {
+          pending = undefined;
+        });
+    }
+    return pending;
+  }) as TokenSource;
+  source.invalidate = () => {
+    generation += 1;
+    cached = undefined;
+  };
+  return source;
+}
+
 function scopedToken(getToken: () => Promise<string>, userId?: string): () => Promise<string> {
   if (userId === undefined) return getToken;
   return async () => {
@@ -497,7 +552,7 @@ function resolveConfig(config: InitConfig): ResolvedConfig {
     workspaceId,
     apiUrl,
     websocketUrl,
-    getToken: scopedToken(config.getToken ?? createDevTokenProvider(apiUrl, workspaceId), config.userId),
+    getToken: cachedToken(scopedToken(config.getToken ?? createDevTokenProvider(apiUrl, workspaceId), config.userId)),
     schema: config.schema,
     onWriteRejected: config.onWriteRejected,
   };
@@ -658,6 +713,8 @@ class DataClientImpl {
     };
 
     const snapshot = this.snapshot();
+    // The snapshot is "before this write" only if no other write was pending when it was taken.
+    const startedAlone = this.pendingOps.size === 0;
     this.inFlight.add(clientTxId);
 
     try {
@@ -687,7 +744,13 @@ class DataClientImpl {
           await this.outbox.remove(clientTxId);
         } finally {
           this.pendingOps.delete(clientTxId);
-          this.restore(snapshot);
+          // Roll back at once only when this write was alone from start to
+          // refusal. With others in flight, a snapshot can hold one of them,
+          // and restoring it would bring back a write already refused.
+          if (startedAlone && this.pendingOps.size === 0) this.restore(snapshot);
+          // Either way the server's rows, with the writes still pending over
+          // them, are the truth: refetch the live queries.
+          this.resubscribeAll();
         }
         throw error;
       }
@@ -1847,6 +1910,8 @@ class DataClientImpl {
       }
       case "session:error": {
         if (TERMINAL_AUTH_CODES.has(message.code)) {
+          // The claim was refused: the reconnect asks for a fresh one.
+          this.config.getToken?.invalidate();
           this.authFailures += 1;
           if (this.authFailures >= MAX_AUTH_ATTEMPTS) {
             this.socket?.suspend();
@@ -1942,7 +2007,8 @@ class DataClientImpl {
   }
 
   private async sendTransaction(
-    entry: OutboxEntry
+    entry: OutboxEntry,
+    renewed = false
   ): Promise<{ seq?: number; applied?: number; matched?: Record<number, number>; more?: Record<number, string> } | null> {
     const token = await this.requireToken();
     const response = await this.fetchImpl(
@@ -1972,6 +2038,11 @@ class DataClientImpl {
     }
 
     if (!response.ok || !isOkPayload(payload)) {
+      // A reused claim the engine no longer accepts: ask for a fresh one and send the same transaction once more.
+      if (response.status === 401 && !renewed) {
+        this.config.getToken?.invalidate();
+        return this.sendTransaction(entry, true);
+      }
       const serverError = readServerError(payload);
       if (serverError) {
         throw new ServerError(
