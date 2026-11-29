@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Writes to a model with `partitionBy` name its key: `update`, `upsert` and `delete` take it in `where` (`where: { id, sectionId }`), `create` in `data`, and it cannot change after a row is created. The client puts it on each op, and the Worker routes a transaction by it once a workspace has more than one shard; a transaction across shards is refused with `cross_shard_transaction` until multi-shard transactions ship. New error codes: `moved`, `cross_shard_transaction`, `partition_key_missing`, `partition_key_immutable`. `Placement`, `PartitionKey` and `RowAddress` are exported from `@tapedb/tapedb/schema`; the previous release of this work left `Placement` out, which broke declaration output for a schema file.
+
 - `model(...).partitionBy(key)` declares where a model's rows will live once a workspace has more than one shard (ADR 0002): by a required string or number field, or with the parent of a required relation. The schema refuses a key that is optional, personal or of another kind, and a child placed by a parent that is not placed by its id. Nothing routes by it yet; a workspace still has one shard.
 
 - Workspace traffic goes through a shard router, the first step of ADR 0002. Every workspace still has one shard, the Durable Object it always had, so nothing moves and every request reaches the same object. A shard can now answer `moved` (HTTP 421, socket close 4421): the Worker asks again once for a request without a body, the outbox retries a write answered `moved`, and a socket closed as moved reconnects without backing off.

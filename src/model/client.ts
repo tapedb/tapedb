@@ -53,6 +53,7 @@ import type {
   RelationInfo,
   OrderBy,
   Row,
+  RowAddress,
   Schema,
   AggregateMeasures,
   AggregateOutput,
@@ -268,9 +269,9 @@ export interface ModelClient<M extends Models, F extends Fields> {
   updateMany(args: { where: Where<F, M>; data: UpdateData<F, M> }): Promise<BulkResult>;
   /** Deletes every row matching `where`, in one transaction like `updateMany`. */
   deleteMany(args: { where: Where<F, M> }): Promise<BulkResult>;
-  update(args: { where: { id: string }; data: UpdateData<F, M> }): Write;
-  upsert(args: { where: { id: string }; create: CreateData<F, M>; update: UpdateData<F, M> }): Write;
-  delete(args: { where: { id: string } }): Write;
+  update(args: { where: RowAddress<F>; data: UpdateData<F, M> }): Write;
+  upsert(args: { where: RowAddress<F>; create: CreateData<F, M>; update: UpdateData<F, M> }): Write;
+  delete(args: { where: RowAddress<F> }): Write;
 }
 
 export interface FilesClient {

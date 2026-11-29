@@ -40,7 +40,9 @@ import { EXTENSION_SCHEME, resolveExtensions, type ExtensionContext, type TapeDB
 import type { TapeDBSchema } from "../schema";
 import type { BundledWorkspaceMigration } from "../engine/migrations-bundle";
 import type { Env } from "../types";
-import { ShardRouter, sendToShard } from "../shards/router";
+import { sendToShard, workerRouter } from "../shards/router";
+import { RouteError, shardForOps, type Placements } from "../shards/route-tx";
+import { movedEpoch } from "../shards/moved";
 import {
   authenticateEngineRequest,
   ClaimError,
@@ -297,18 +299,53 @@ async function takeClaimToken(
 }
 
 /**
- * Routes workspace traffic to shards (ADR 0002). Until splits exist every
- * workspace has one shard, the Durable Object named after it, so this is the
- * same object every request reached before; the seam is in place for when it
- * is not.
+ * Sends a workspace request to its control shard (ADR 0002), following one
+ * `moved`. Until splits exist every workspace has one shard, the Durable
+ * Object named after it, so this is the object every request reached before.
  */
-const shardRouter = new ShardRouter();
-
-/** Sends a workspace request to the shard that owns it, following one `moved`. */
 function shardFetch(env: Env, workspaceId: string, request: Request): Promise<Response> {
-  return sendToShard(shardRouter, workspaceId, (shard) => workspaceStub(env, shard).fetch(request), {
+  return sendToShard(workerRouter(), workspaceId, (shard) => workspaceStub(env, shard).fetch(request), {
     replayable: request.body === null,
   });
+}
+
+/**
+ * A transaction, sent to the shard its rows live on. With one shard it goes
+ * on unread, as it always did. With several, the Worker reads the ops, finds
+ * the one shard they all land on, and refuses a transaction that spans
+ * shards, or that would move a row's partition key, before any shard sees it.
+ */
+async function transactFetch(env: Env, workspaceId: string, request: Request, placements: Placements): Promise<Response> {
+  const directory = await workerRouter().directory(workspaceId);
+  if (directory.ranges.length === 1) return shardFetch(env, workspaceId, request);
+  const body = await request.text();
+  let ops: unknown[];
+  try {
+    const parsed = JSON.parse(body) as { ops?: unknown };
+    if (!Array.isArray(parsed.ops)) return apiError(400, "invalid_body", "A transaction needs an ops array.");
+    ops = parsed.ops;
+  } catch {
+    return apiError(400, "invalid_body", "Request body must be JSON.");
+  }
+  let shard: string;
+  try {
+    shard = shardForOps(directory, placements, ops);
+  } catch (error) {
+    if (!(error instanceof RouteError)) throw error;
+    return apiError(error.code === "cross_shard_transaction" ? 409 : 400, error.code, error.message);
+  }
+  const send = (to: string) => workspaceStub(env, to).fetch(new Request(request.url, { method: "POST", headers: request.headers, body }));
+  const first = await send(shard);
+  const epoch = movedEpoch(first);
+  if (epoch === null) return first;
+  // The range moved between our directory and the shard's: route again once.
+  workerRouter().invalidate(workspaceId, epoch);
+  try {
+    return send(shardForOps(await workerRouter().directory(workspaceId), placements, ops));
+  } catch (error) {
+    if (!(error instanceof RouteError)) throw error;
+    return apiError(error.code === "cross_shard_transaction" ? 409 : 400, error.code, error.message);
+  }
 }
 
 function workspaceStub(env: Env, workspaceId: string): DurableObjectStub<WorkspaceRoom> {
@@ -410,6 +447,10 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
   if(options.auth && options.identity)throw new Error("Use auth or identity, not both.");
   // Validated once, when the Worker is defined.
   const claimLimits = resolveClaimLimits(options.identity?.limits);
+  // Each model's partition column, for routing transactions (ADR 0002). A
+  // schema from before partitionBy has no graph entry for it: placed by id.
+  const graph = (schema as { graph?: Record<string, { partitionColumn?: string }> }).graph ?? {};
+  const placements: Placements = Object.fromEntries(Object.entries(graph).map(([key, info]) => [key, { partitionColumn: info.partitionColumn ?? "id" }]));
 
   // One schema per Worker instance. Installed at module evaluation, before any
   // request or Durable Object is constructed.
@@ -649,6 +690,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       const forwarded = roomRequest(request, roomPath);
       if (trustedClaim !== null) forwarded.headers.set(TRUSTED_CLAIM_HEADER, trustedClaim);
 
+      if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
       return shardFetch(env, workspaceId, forwarded);
     },
   };

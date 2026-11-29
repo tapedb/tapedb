@@ -277,6 +277,11 @@ interface TxOpBase {
   op: TxOpKind;
   namespace: string;
   id: string;
+  /**
+   * The row's partition key, for a model with `partitionBy` (ADR 0002): what
+   * the Worker routes the write by. A model placed by its id sends none.
+   */
+  key?: string;
 }
 
 export interface TxUpdateOp extends TxOpBase {
@@ -332,6 +337,8 @@ export interface TxPatchManyOp {
   values: Record<string, unknown>;
   /** Resume after this id (engines before one-transaction bulk writes returned a cursor). */
   after?: string;
+  /** Set when `where` pins the partition key to one value; without it the write may span shards. */
+  key?: string;
 }
 
 export interface TxDeleteManyOp {
@@ -339,6 +346,7 @@ export interface TxDeleteManyOp {
   namespace: string;
   where: Record<string, unknown>;
   after?: string;
+  key?: string;
 }
 
 export type TxOp =

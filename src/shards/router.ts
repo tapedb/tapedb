@@ -91,3 +91,19 @@ export async function sendToShard(
   await first.body?.cancel();
   return send(await router.shardFor(workspaceId, options.key));
 }
+
+/**
+ * The router the Worker uses. Until splits exist its source answers one shard
+ * per workspace without a lookup; tests, and the stored directory once splits
+ * ship, put another source in its place.
+ */
+let current = new ShardRouter();
+
+export function workerRouter(): ShardRouter {
+  return current;
+}
+
+/** Replaces the Worker's directory source; for tests and the split machinery. */
+export function useDirectorySource(source: DirectorySource): void {
+  current = new ShardRouter(source);
+}

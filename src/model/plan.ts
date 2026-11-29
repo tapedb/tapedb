@@ -141,6 +141,54 @@ function requireId(model: ModelInfo, where: { id?: unknown } | undefined): strin
   return where.id;
 }
 
+// ---- Placement (ADR 0002) ---------------------------------------------------
+
+/**
+ * The partition key a write carries, so the Worker can send it to the shard
+ * that holds the row. A model placed by its id needs none: the id is its key.
+ * A model with `partitionBy` must say its key in every single-row write,
+ * because the Worker cannot find the row's shard from the id alone.
+ */
+function partitionKey(model: ModelInfo, source: Args | undefined, action: string): string | undefined {
+  const column = model.partitionColumn;
+  if (column === "id") return undefined;
+  const value = source?.[column];
+  if (typeof value === "string" && value.length > 0) return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  throw new Error(`"${model.key}" is partitioned by ${column}: ${action} needs ${column} in ${action === "create" ? "data" : "where"}, so the write goes to the shard that holds the row.`);
+}
+
+/** A partitioned model's key cannot change: the row would sit on the wrong shard. */
+function refusePartitionChange(model: ModelInfo, data: Args | undefined, key: string | undefined): void {
+  const column = model.partitionColumn;
+  if (column === "id" || data === undefined) return;
+  const relation = Object.entries(model.relations).find(([, r]) => r.kind === "belongsTo" && r.foreignKey === column)?.[0];
+  const given = column in data ? data[column] : relation !== undefined && relation in data ? data[relation] : undefined;
+  if (given === undefined) return;
+  if ((typeof given === "string" || typeof given === "number") && String(given) === key) return;
+  throw new Error(`"${model.key}" is partitioned by ${column}, which cannot change after a row is created; create a new row instead.`);
+}
+
+/** Sets `key` on the ops a single-row write makes for `model`'s row, and on child inserts placed by a field. */
+function placed(graph: Record<string, ModelInfo>, model: ModelInfo, rowId: string, key: string | undefined, ops: TxOp[]): TxOp[] {
+  return ops.map((op) => {
+    if (op.op === "patchMany" || op.op === "deleteMany") return op;
+    if (op.namespace === model.key && op.id === rowId) return key === undefined ? op : { ...op, key };
+    const target = graph[op.namespace];
+    if (op.op === "insert" && target && target.partitionColumn !== "id") {
+      return { ...op, key: partitionKey(target, op.values as Args, "create") };
+    }
+    return op;
+  });
+}
+
+/** A bulk write's key when its where pins the partition column to one value; otherwise it spans shards. */
+function bulkKey(model: ModelInfo, where: Args | undefined): string | undefined {
+  const column = model.partitionColumn;
+  const value = column === "id" ? undefined : where?.[column];
+  return typeof value === "string" || (typeof value === "number" && Number.isFinite(value)) ? String(value) : undefined;
+}
+
 // ---- Aggregates ------------------------------------------------------------
 
 function requireGroupKey(model: ModelInfo, field: unknown): string {
@@ -356,45 +404,56 @@ export function plan(graph: Record<string, ModelInfo>, model: ModelInfo, method:
       const data = (args.data ?? {}) as Args;
       const rowId = typeof data.id === "string" ? data.id : newId();
       const { values, before, after } = splitData(graph, model, rowId, data, true);
+      const key = partitionKey(model, values, "create");
       return {
         kind: "write",
-        ops: [...before, { op: "insert", namespace: model.key, id: rowId, values: withDefaults(model, values) }, ...after],
+        ops: placed(graph, model, rowId, key, [...before, { op: "insert", namespace: model.key, id: rowId, values: withDefaults(model, values) }, ...after]),
         id: rowId,
       };
     }
     case "update": {
       const rowId = requireId(model, args.where as { id?: unknown });
+      const key = partitionKey(model, args.where as Args, "update");
+      refusePartitionChange(model, args.data as Args, key);
       const { values, before, after } = splitData(graph, model, rowId, (args.data ?? {}) as Args, true);
-      return { kind: "write", ops: [...before, { op: "patch", namespace: model.key, id: rowId, values }, ...after], id: rowId };
+      return { kind: "write", ops: placed(graph, model, rowId, key, [...before, { op: "patch", namespace: model.key, id: rowId, values }, ...after]), id: rowId };
     }
     case "upsert": {
       const rowId = requireId(model, args.where as { id?: unknown });
+      const key = partitionKey(model, args.where as Args, "upsert");
+      refusePartitionChange(model, args.update as Args, key);
       const created = splitData(graph, model, rowId, (args.create ?? {}) as Args, false);
+      if (key !== undefined && partitionKey(model, created.values, "create") !== key) {
+        throw new Error(`"${model.key}.upsert": create.${model.partitionColumn} must match where.${model.partitionColumn}.`);
+      }
       const updated = splitData(graph, model, rowId, (args.update ?? {}) as Args, false);
       return {
         kind: "write",
-        ops: [{ op: "upsert", namespace: model.key, id: rowId, values: updated.values, create: withDefaults(model, created.values) }],
+        ops: placed(graph, model, rowId, key, [{ op: "upsert", namespace: model.key, id: rowId, values: updated.values, create: withDefaults(model, created.values) }]),
         id: rowId,
       };
     }
     case "delete": {
       const rowId = requireId(model, args.where as { id?: unknown });
-      return { kind: "write", ops: [{ op: "delete", namespace: model.key, id: rowId }], id: rowId };
+      const key = partitionKey(model, args.where as Args, "delete");
+      return { kind: "write", ops: placed(graph, model, rowId, key, [{ op: "delete", namespace: model.key, id: rowId }]), id: rowId };
     }
     case "updateMany": {
       const { values, after } = splitData(graph, model, "", (args.data ?? {}) as Args, false);
       if (after.length > 0) {
         throw new Error(`"${model.key}.updateMany" cannot connect or disconnect relations.`);
       }
+      refusePartitionChange(model, args.data as Args, undefined);
+      const key = bulkKey(model, args.where as Args);
       return {
         kind: "bulk",
-        op: { op: "patchMany", namespace: model.key, where: toEngineWhere(model, args.where as never, graph) as Args, values },
+        op: { op: "patchMany", namespace: model.key, where: toEngineWhere(model, args.where as never, graph) as Args, values, ...(key === undefined ? {} : { key }) },
       };
     }
     case "deleteMany":
       return {
         kind: "bulk",
-        op: { op: "deleteMany", namespace: model.key, where: toEngineWhere(model, args.where as never, graph) as Args },
+        op: { op: "deleteMany", namespace: model.key, where: toEngineWhere(model, args.where as never, graph) as Args, ...(bulkKey(model, args.where as Args) === undefined ? {} : { key: bulkKey(model, args.where as Args) }) },
       };
     default:
       throw new Error(`"${model.key}" has no method "${method}".`);

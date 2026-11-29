@@ -86,6 +86,31 @@ string field, or a generated belongs-to foreign key. Diagnostics identify the
 model and field. Widened or dynamically built definitions still use runtime
 validation. These checks do not change runtime behavior.
 
+### Placement
+
+`model(fields).partitionBy(key)` declares where rows live once a workspace has
+more than one shard ([ADR 0002](docs/adr/0002-scale-past-one-writer.md)). The
+key is a required string or number field, or a required `belongsTo` relation;
+a model partitioned by a relation is placed by its parent's id, so it lands
+with the parent, and the parent must then be placed by its id. Without
+`partitionBy` a model is placed by its id. A partitioned model's key cannot
+change after a row is created.
+
+Single-row writes to a partitioned model name the key in `where`, so the
+write goes to the shard that holds the row:
+
+```ts
+await db.seat.update({ where: { id, sectionId }, data: { heldBy: me } });
+await db.message.delete({ where: { id, room: "lobby" } });
+```
+
+`create` takes the key from `data`; `upsert`'s `create` must carry the same
+key as its `where`; `updateMany` and `deleteMany` stay on one shard when their
+`where` pins the key to one value. A workspace still has one shard today, so
+placement changes no result; until multi-shard transactions ship, a
+transaction whose rows land on more than one shard is refused with
+`cross_shard_transaction`.
+
 ### Vectors
 
 `t.vector({ dimensions })` is an embedding: a fixed-length list of numbers.
@@ -1442,6 +1467,9 @@ usually handles:
 | `invalid_as` | 400 | the admin HTTP API's `as` is not `{ sub, role }` |
 | `api_token_misconfigured` | 500 | `http.token` resolved to nothing, or to fewer than 32 bytes |
 | `jurisdiction_mismatch` | 500 | the Worker reached a room outside `TAPEDB_JURISDICTION` |
+| `moved` | 421 | the rows moved to another shard; the Worker asks again once when it can, and the client retries a write. Socket close code 4421 means the same |
+| `cross_shard_transaction` | 409 | a transaction's rows land on more than one shard; keep them together with `partitionBy`, or write them separately |
+| `partition_key_missing`, `partition_key_immutable` | 400 | a write to a partitioned model without its key, or one changing it |
 
 Socket refusals use their own codes rather than a status: `presence_denied`,
 `presence_rooms_exceeded`, `presence_state_too_large` and

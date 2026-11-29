@@ -302,9 +302,9 @@
           "create": "(args: { data: CreateData<F, M>; }) => Write",
           "updateMany": "(args: { where: Where<F, M>; data: UpdateData<F, M>; }) => Promise<BulkResult>",
           "deleteMany": "(args: { where: Where<F, M>; }) => Promise<BulkResult>",
-          "update": "(args: { where: { id: string; }; data: UpdateData<F, M>; }) => Write",
-          "upsert": "(args: { where: { id: string; }; create: CreateData<F, M>; update: UpdateData<F, M>; }) => Write",
-          "delete": "(args: { where: { id: string; }; }) => Write",
+          "update": "(args: { where: RowAddress<F>; data: UpdateData<F, M>; }) => Write",
+          "upsert": "(args: { where: RowAddress<F>; create: CreateData<F, M>; update: UpdateData<F, M>; }) => Write",
+          "delete": "(args: { where: RowAddress<F>; }) => Write",
           "(declaration)": "<M extends Models, F extends Fields>"
         }
       },
@@ -841,6 +841,16 @@
         "kind": "type",
         "shape": "<F> | Partial<Record<FilterKeys<F> | SystemKey, \"asc\" | \"desc\">> | Partial<Record<FilterKeys<F> | SystemKey, \"asc\" | \"desc\">>[]"
       },
+      "PartitionKey": {
+        "kind": "type",
+        "shape": "<F> ScalarKeys<F> | BelongsToKeys<F>"
+      },
+      "Placement": {
+        "kind": "interface",
+        "shape": {
+          "by": "string"
+        }
+      },
       "QueryColumns": {
         "kind": "type",
         "shape": "Record<string, QueryField>"
@@ -864,6 +874,10 @@
       "Row": {
         "kind": "type",
         "shape": "<F> { id: string; createdAt: number; updatedAt: number; $erased?: string[] } & { [K in Exclude<ScalarKeys<F>, VectorKeys<F>>]: OutputOf<F[K]>; } & { [K in VectorKeys<F>]?: OutputOf<F[K]>; } & { [K in BelongsToKeys<F> as `${K}Id`]: ForeignKeyOf<F[K]>; }"
+      },
+      "RowAddress": {
+        "kind": "type",
+        "shape": "<F> { id: string } & Partial<Omit<Row<F>, \"id\" | \"createdAt\" | \"updatedAt\" | \"$erased\">>"
       },
       "ScalarKind": {
         "kind": "type",
@@ -2466,7 +2480,8 @@
           "op": "\"deleteMany\"",
           "namespace": "string",
           "where": "Record<string, unknown>",
-          "after": "string | undefined"
+          "after": "string | undefined",
+          "key": "string | undefined"
         }
       },
       "TxDeleteOp (src/client/types.ts)": {
@@ -2475,6 +2490,7 @@
           "op": "\"delete\"",
           "namespace": "string",
           "id": "string",
+          "key": "string | undefined",
           "(declaration)": "extends TxOpBase"
         }
       },
@@ -2485,6 +2501,7 @@
           "values": "Record<string, unknown>",
           "namespace": "string",
           "id": "string",
+          "key": "string | undefined",
           "(declaration)": "extends TxOpBase"
         }
       },
@@ -2496,6 +2513,7 @@
           "targetId": "string",
           "namespace": "string",
           "id": "string",
+          "key": "string | undefined",
           "(declaration)": "extends TxOpBase"
         }
       },
@@ -2506,6 +2524,7 @@
           "values": "Record<string, unknown>",
           "namespace": "string",
           "id": "string",
+          "key": "string | undefined",
           "(declaration)": "extends TxOpBase"
         }
       },
@@ -2518,7 +2537,8 @@
         "shape": {
           "op": "TxOpKind",
           "namespace": "string",
-          "id": "string"
+          "id": "string",
+          "key": "string | undefined"
         }
       },
       "TxOpKind (src/client/types.ts)": {
@@ -2532,7 +2552,8 @@
           "namespace": "string",
           "where": "Record<string, unknown>",
           "values": "Record<string, unknown>",
-          "after": "string | undefined"
+          "after": "string | undefined",
+          "key": "string | undefined"
         }
       },
       "TxPatchOp (src/client/types.ts)": {
@@ -2542,6 +2563,7 @@
           "values": "Record<string, unknown>",
           "namespace": "string",
           "id": "string",
+          "key": "string | undefined",
           "(declaration)": "extends TxOpBase"
         }
       },
@@ -2553,6 +2575,7 @@
           "targetId": "string",
           "namespace": "string",
           "id": "string",
+          "key": "string | undefined",
           "(declaration)": "extends TxOpBase"
         }
       },
@@ -2563,6 +2586,7 @@
           "values": "Record<string, unknown>",
           "namespace": "string",
           "id": "string",
+          "key": "string | undefined",
           "(declaration)": "extends TxOpBase"
         }
       },
@@ -2574,6 +2598,7 @@
           "create": "Record<string, unknown>",
           "namespace": "string",
           "id": "string",
+          "key": "string | undefined",
           "(declaration)": "extends TxOpBase"
         }
       },
@@ -2685,6 +2710,7 @@
     "claim_expired",
     "claim_secret_missing",
     "conflict",
+    "cross_shard_transaction",
     "dev_token_required",
     "engine_not_configured",
     "erase_failed",
@@ -2743,10 +2769,13 @@
     "move_flush_failed",
     "move_not_started",
     "move_snapshot_failed",
+    "moved",
     "no_route",
     "not_a_member",
     "not_found",
     "not_signed_in",
+    "partition_key_immutable",
+    "partition_key_missing",
     "permission_denied",
     "presence_denied",
     "presence_rooms_exceeded",

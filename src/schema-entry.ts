@@ -9,6 +9,9 @@ export { schema, model, t, role, filter, check, fileCheck, attachedTo, sqlQuery 
 export { encodeVector, decodeVector, VECTOR_TAG, VECTOR_MAX_DIMENSIONS } from "./schema";
 export type {
   ModelOptions,
+  Placement,
+  PartitionKey,
+  RowAddress,
   SchemaExtension,
   ExtensionModels,
   Access,
