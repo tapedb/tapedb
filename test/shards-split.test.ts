@@ -284,6 +284,55 @@ describe("splitting a shard", () => {
     expect(got).toEqual(expected);
   });
 
+  test("while the moved rows are deleted the shard serves: every read counts each row once, and writes land", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    const total = 2_400;
+    for (let start = 0; start < total; start += 200) {
+      const ops = Array.from({ length: 200 }, (_, i) => ({ op: "insert", namespace: "message", id: `d${String(start + i).padStart(4, "0")}`, key: `key-${(start + i) % 300}`, values: { room: `key-${(start + i) % 300}`, body: "b", n: start + i } }));
+      expect((await h.call("/transact", { txId: crypto.randomUUID(), ops })).status).toBe(200);
+    }
+    const stateOf = () => {
+      try { return (JSON.parse((h.rooms.get(WS)!.db.query("SELECT data FROM _tapedb_split").get() as { data: string } | null)?.data ?? "{}") as { state?: string }).state ?? null; } catch { return null; }
+    };
+    let done = false;
+    let whileDropping = 0;
+    let written = 0;
+    const statuses = new Set<number>();
+    const reader = (async () => {
+      while (!done) {
+        const state = stateOf();
+        const response = await h.call("/query", { query: { message: { $: { order: { id: "asc" }, limit: 5_000, count: true } } } });
+        statuses.add(response.status);
+        if (response.status === 200) {
+          const body = (await response.json()) as { data: { message: Array<{ id: string }> }; pageInfo: { message: { count: number } } };
+          // Never a row twice, never one missing, whatever the split is doing.
+          expect(body.pageInfo.message.count).toBe(total + written);
+          expect(new Set(body.data.message.map((m) => m.id)).size).toBe(total + written);
+          if (state === "dropping" && stateOf() === "dropping") {
+            whileDropping += 1;
+            const id = `mid-${written}`;
+            const insert = await h.insert(id, `key-${written % 300}`, written);
+            expect(insert.status).toBe(200);
+            written += 1;
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    })();
+    const response = await h.split();
+    done = true;
+    await reader;
+    expect(response.status).toBe(200);
+    // The deletion took several batches, and reads and writes went through between them.
+    expect(whileDropping).toBeGreaterThan(0);
+    expect([...statuses].filter((status) => status !== 200 && status !== 503)).toEqual([]);
+    expect(h.rowsOn(WS).length + h.rowsOn(shardName(WS, 1)).length).toBe(total + written);
+    expect(h.rooms.get(WS)!.db.query("SELECT COUNT(*) AS n FROM _tapedb_split_hidden").get()).toEqual({ n: 0 });
+    const stored = (await readStoredDirectory(h.data as never, WS))!.directory;
+    for (const row of h.rowsOn(WS)) expect(shardForKey(stored, row.room)).toBe(WS);
+  });
+
   test("the new shard rebuilds its rows from its own log in R2", async () => {
     useStoredDirectorySource();
     const h = harness();

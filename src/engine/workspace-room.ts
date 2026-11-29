@@ -2,7 +2,7 @@ import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } fro
 import { HASH_SPACE, shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
 import { PREPARE_TIMEOUT_MS, TX_LOCK_WAIT_MS, TX_PREPARED_TABLE, createTxTables, type TxOutcome, type TxPart, type TxPartResult, type TxVote } from "../shards/two-phase";
 import { StoreDirectoryError, readStoredDirectoryWithRetries, storeDirectory, type StoreDirectoryErrorCode } from "../shards/stored";
-import { SPLIT_BATCH_ROWS, acceptRows, auditOf, balancedSplitPoint, vectorStateOf, dirtyCount, installDirtyCapture, receiptsSince, removeDirtyCapture, takeDirty, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
+import { SPLIT_BATCH_ROWS, acceptRows, auditOf, balancedSplitPoint, dropHidden, hiddenBatch, hideMoving, noteMoving, resetMoving, vectorStateOf, dirtyCount, installDirtyCapture, removeDirtyCapture, takeDirty, takeReceipts, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
 import { EXTENSION_SCHEME } from "../worker/extensions";
 import { DurableObject } from "cloudflare:workers";
@@ -1282,9 +1282,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
       return fenced;
     }
     if (this.splitRecord?.state === "published") {
-      // The directory gave part of this shard's rows to another, and they are
-      // still here until the split deletes them: answering now could show a
-      // row twice. That takes moments; clients retry a 503.
+      // The directory just gave part of this shard's rows to another, and
+      // this shard is still telling the other shards. Moments; clients retry.
       await discardBody(request);
       const response = apiError(503, "shard_splitting", "This shard is finishing a split. Retry shortly.");
       response.headers.set("retry-after", "1");
@@ -1386,6 +1385,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       const send = async (rows: Array<{ table: string; row: SqlRow }>, deletes: Array<{ table: string; id: string }> = []) => {
         if (rows.length === 0 && deletes.length === 0) return;
         const ids = rows.map(({ table, row }) => ({ table, id: String(row.id) }));
+        noteMoving(sql, ids);
         // Read before the call: a row written during it is noted and sent again.
         const audit = this.config.audit ? auditOf(sql, ids) : [];
         await target.acceptSplitRows({ source: this.storageId, floor: highWater(), rows, deletes, vectorState: vectorStateOf(sql, ids) });
@@ -1406,14 +1406,17 @@ export class WorkspaceRoom extends DurableObject<Env> {
           // cut off here copies everything again when it resumes.
           save({ ...record!, passed: false });
           const taken = takeDirty(sql, split.at, split.to);
+          const receipts = takeReceipts(sql);
           await send(taken.rows, taken.deletes);
+          if (receipts.length > 0) await target.acceptSplitRows({ source: this.storageId, floor: highWater(), rows: [], receipts });
           save({ ...record!, passed: true });
         }
       };
 
-      if (split.state !== "published") {
+      if (split.state === "copying" || split.state === "fencing") {
         if (!record!.passed) {
           // The whole range, from the start: the new shard replaces what it holds.
+          resetMoving(sql);
           for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
             const batch = movingRows(sql, placements, split.at, split.to, cursor);
             await send(batch.rows);
@@ -1434,7 +1437,6 @@ export class WorkspaceRoom extends DurableObject<Env> {
         }
         const fencedAt = Date.now();
         await drain(0);
-        await sendReceipts((after) => receiptsSince(sql, split.startSeq ?? 0, after));
         const plan = planSplit(current, this.storageId, split.at);
         if (plan.target !== split.target || plan.from !== split.from || plan.to !== split.to) {
           return { ok: false, code: "split_conflict", message: "The shard directory changed while this split copied rows; nothing was published. Ask again to start over." };
@@ -1447,6 +1449,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
         }
         sql.transactionSync(() => {
           removeDirtyCapture(sql);
+          // From this commit the moved rows are out of this shard's reads.
+          hideMoving(sql);
           save({ ...record!, state: "published", epoch: plan.next.epoch });
         });
         fenceMs = Date.now() - fencedAt;
@@ -1455,27 +1459,45 @@ export class WorkspaceRoom extends DurableObject<Env> {
       const publishedAt = Date.now();
 
       // Published: every shard reads the directory, and this one's sockets
-      // reconnect through it, before the moved rows leave this shard.
+      // reconnect through it. Then this shard serves again.
       await this.reloadShardDirectory();
       const directory = this.shardDirectory ?? current;
-      for (const shard of shardsOf(directory)) {
-        if (shard !== this.storageId) await this.shardStub(shard).reloadShardDirectory();
+      if (record.state === "published") {
+        for (const shard of shardsOf(directory)) {
+          if (shard !== this.storageId) await this.shardStub(shard).reloadShardDirectory();
+        }
+        for (const socket of this.ctx.getWebSockets()) {
+          try { socket.close(MOVED_CLOSE_CODE, "This shard split; reconnect."); } catch { /* already closing */ }
+        }
+        save({ ...record, state: "dropping" });
+        this.subscriptionResults.clear();
+        // From the first write held to here: what a client waited.
+        fenceMs += Date.now() - publishedAt;
+        this.metrics.observe("splitFence", fenceMs);
       }
-      for (const socket of this.ctx.getWebSockets()) {
-        try { socket.close(MOVED_CLOSE_CODE, "This shard split; reconnect."); } catch { /* already closing */ }
-      }
+
+      // Dropping: the rows given away are hidden from every read, and go a
+      // batch at a time, each batch a write like any other, with requests
+      // served between them.
       let dropped = 0;
-      for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
-        const batch = movingRows(sql, placements, record.at, record.to, cursor, "drop");
-        dropRows(sql, this.config, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) })));
-        dropped += batch.rows.length;
-        cursor = batch.next;
+      for (;;) {
+        if (!(await this.enterWrite())) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          continue;
+        }
+        let batch: Array<{ table: string; id: string }>;
+        try {
+          batch = hiddenBatch(sql);
+          if (batch.length > 0) dropHidden(sql, this.config, batch);
+        } finally {
+          this.leaveWrite();
+        }
+        if (batch.length === 0) break;
+        dropped += batch.length;
+        await new Promise((resolve) => setTimeout(resolve, 0));
       }
       writeSplit(sql, null);
       this.splitRecord = null;
-      // From the first write held to the last moved row gone.
-      fenceMs += Date.now() - publishedAt;
-      this.metrics.observe("splitFence", fenceMs);
       this.subscriptionResults.clear();
       this.scheduleInvalidation(Object.keys(NAMESPACES));
       await this.scheduleNextDurabilityAlarm(Date.now());
@@ -1765,6 +1787,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
     }
 
     // A named SQL query from the schema (sql-query.ts).
+    if (url.pathname === "/sql" && this.splitRecord?.state === "dropping") {
+      // A named query reads the tables as they are, rows given away included.
+      await discardBody(request);
+      const response = apiError(503, "shard_splitting", "This shard is deleting rows it gave to a new shard; named queries resume when it is done. Retry shortly.");
+      response.headers.set("retry-after", "2");
+      return response;
+    }
     if (url.pathname === "/sql") {
       if (request.method !== "POST") {
         return apiError(405, "method_not_allowed", `${request.method} is not supported for ${url.pathname}.`);
@@ -2405,7 +2434,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
 
   /** A split is past the point where this shard takes writes (src/shards/split.ts). */
   private splitFenced(): boolean {
-    return this.splitRecord !== null && this.splitRecord.state !== "copying";
+    return this.splitRecord !== null && (this.splitRecord.state === "fencing" || this.splitRecord.state === "published");
   }
 
   /** Waits for writes in progress, and a prepared transaction, to finish. False when they did not in time. */

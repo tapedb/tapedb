@@ -1,6 +1,7 @@
 import { useLegacyFixture } from "../fixtures/registry";
 useLegacyFixture();
 
+import { ENGINE_MIGRATIONS } from "../../src/engine/migrations-bundle";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Database } from "bun:sqlite";
@@ -30,6 +31,9 @@ const SCHEMA = readdirSync(MIGRATIONS_DIR)
   .filter((file) => file.endsWith(".sql"))
   .sort()
   .map((file) => readFileSync(resolve(MIGRATIONS_DIR, file), "utf8"))
+  // The legacy fixture's own migrations stop before the engine's later ones;
+  // every read names this table (rows a split handed away), so it is here too.
+  .concat(ENGINE_MIGRATIONS.find((migration) => migration.id === "tapedb_0011_split_hidden")!.sql)
   .join("\n");
 
 interface TestStore {

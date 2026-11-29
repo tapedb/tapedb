@@ -157,9 +157,12 @@ the new shard takes; by default it is the control shard (the workspace id)
 and the middle of its range. The shard goes on taking reads and writes while its rows are copied;
 rows written meanwhile are sent again as they ended up. Writes wait (503
 `shard_splitting`, retried by the client) only for the last step: the last
-of those rows, the new directory, and deleting the moved rows from the old
-shard, during which reads of that shard wait too. The answer's `fenceMs` is
-how long that was. A split that stops part-way goes on by itself from the
+of those rows and the new directory. That step costs the same however many
+rows move; the answer's `fenceMs` is how long it took. The old shard then
+serves again and deletes the rows it gave away in the background, a batch
+at a time; until they are gone they are left out of every read on that
+shard. Named SQL queries on that shard wait (503) until the deletion is
+done, since a statement reads the tables as they are. A split that stops part-way goes on by itself from the
 shard's alarm, and asking again does the same. Personal fields move as
 ciphertext and open on the new shard, and erasing a subject
 (`DELETE /subjects/:id`, or deleting the auth user) reaches every shard.

@@ -741,3 +741,54 @@ shard with many keys and leaves one with a single key alone.
 not ask for: a top-level query of `$users` beside another model, the
 operator routes that need `?shard=`, and optimistic writes not showing in
 live queries that read other shards.
+
+**Phase 3, step 3: the delete is out of the fence (2026-11-29).** The last
+step of a split used to delete the moved rows while the shard answered
+everything 503, which grew with the rows moved. Now:
+
+- While it copies, the split keeps the ids of the rows it sent
+  (`_tapedb_split_moving`), kept exact by the same notes that re-send
+  changed rows.
+- Storing the directory and recording the split as published is one SQLite
+  transaction that also renames that table to `_tapedb_split_hidden`. Every
+  top-level read compiles with `id NOT IN (hidden ids of this table)`, so
+  from that commit the old shard's reads, counts, aggregates, bulk writes,
+  exports, subscriptions and search hydration leave the moved rows out. A
+  rename costs the same for ten rows or ten million.
+- The shard tells the others, closes its sockets, and serves again
+  (`dropping`). It deletes hidden rows 500 at a time, children's tables
+  first, each batch entering as a write and yielding to requests after.
+
+The hidden table is an engine table (migration `tapedb_0011`), empty except
+during that deletion, and the condition is on every top-level read of every
+workspace. That was chosen over a flag the room would have to thread to
+each of the seven places a query is compiled: a missed place would show a
+row twice. Rows reached through a relation are not filtered again; they
+share their parent's partition key and so its side of the split.
+
+Considered and not done: a stored, indexed hash of each row's partition key
+on every model table, which would also let the copy read only its range
+instead of every row. It needs a column on user tables, a migration and a
+backfill for every deployed schema.
+
+What the fence now holds writes for: writes in progress finishing, at most
+200 noted rows and the receipts noted since the last drain, one R2 write.
+Receipts written during the copy are noted by a trigger on `_tx_receipts`;
+searching for them by sequence at the fence would have read every receipt,
+as that table has no index on it.
+
+Known gaps while a shard is dropping:
+- Named SQL reads the tables as they are, so `/sql` on that shard answers
+  503 until the deletion is done.
+- A unique value held by a hidden row still refuses a new row with the same
+  value on that shard until the hidden row is deleted.
+- `/history` shows a moved row's entries from both shards until then.
+- A shard that loses its storage while dropping and recovers from R2 comes
+  back with the rows not yet deleted and without the split's record or the
+  hidden list, which are not on the tape. It then holds rows it does not
+  own. Nothing detects that yet.
+
+Test: 2,400 rows, half moved; while the split runs, a reader checks on every
+answer that the workspace's count and its distinct ids are exact, and
+writes a row whenever it sees the shard dropping. With the condition taken
+out of the compiler, the same test counts 3,132.
