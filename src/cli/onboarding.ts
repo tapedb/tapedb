@@ -212,7 +212,7 @@ export async function provisionAndDeploy(root: string, config: DeployConfig, env
   if(existsSync(join(root,"auth.ts"))){
     const sender=selected.vars?.EMAIL_FROM??config.vars?.EMAIL_FROM;
     if(!sender||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sender))throw new Error("EMAIL_FROM must be an address on your sending domain.");
-    requireSuccess(command(["email","sending","enable",sender.split("@")[1]!]),"Email sending domain setup");
+    ensureEmailSending(command, sender.split("@")[1]!);
   }
   const ensured = new Set<string>();
   for (const bucket of buckets) {
@@ -270,6 +270,19 @@ function workerNotFound(output: string, name: string): boolean {
  * `wrangler r2 bucket list` shows only the first page of 20 buckets and would miss it on a
  * larger account. A bucket another account owns, or any other failure, stops deployment.
  */
+/** Enables Email Service sending for the domain, or keeps it when the zone already sends from it. */
+function ensureEmailSending(command: WranglerCommand, domain: string): void {
+  const enabled = command(["email", "sending", "enable", domain], true);
+  const output = stripVTControlCharacters(enabled.stderr + enabled.stdout);
+  if (enabled.status === 0) {
+    console.log(`  enabled  email sending from ${domain}`);
+  } else if (/\b2040\b/.test(output) && /already exists/i.test(output)) {
+    console.log(`  kept     email sending from ${domain}`);
+  } else {
+    requireSuccess(enabled, "Email sending domain setup");
+  }
+}
+
 function ensureBucket(command: WranglerCommand, name: string, jurisdiction: string): void {
   const created = command(["r2", "bucket", "create", name, ...(jurisdiction ? ["--jurisdiction", jurisdiction] : []), "--update-config=false"], true);
   const output = stripVTControlCharacters(created.stderr + created.stdout);

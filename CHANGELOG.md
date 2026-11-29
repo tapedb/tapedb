@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `tapedb deploy` keeps an email sending domain the zone already has. It ran `wrangler email sending enable` on every deploy with auth, and Cloudflare answers "Subdomain already exists" (code 2040) the second time, so a project whose domain was already set up stopped before deploying. That answer is now reported as `kept`, like an existing bucket; any other failure still stops the deploy.
+
 ## 0.5.4 - 2026-11-29
 
 - The client reuses a claim until 30 seconds before its `exp`, and calls waiting at the same time share one `getToken` call. It used to ask `getToken` again for every write and read, so an app past 30 writes a minute per user ran into the claim route's per-subject limit, and those writes failed with an invalid token. A `401` on a write now asks for a fresh token and sends the same write once more; a second `401` is a refusal. A token without a readable `exp` is still asked for each time.
