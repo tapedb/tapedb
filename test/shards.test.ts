@@ -31,10 +31,20 @@ describe("directories", () => {
     expect(shardsOf(directory)).toEqual([WS]);
   });
 
-  test("the hash is FNV-1a over UTF-8, the same in every runtime", () => {
-    expect(hashKey("")).toBe(0x811c9dc5);
-    expect(hashKey("a")).toBe(0xe40c292c);
-    expect(hashKey("foobar")).toBe(0xbf9cf968);
+  test("the hash is FNV-1a over UTF-8 with Murmur3's finaliser, the same in every runtime", () => {
+    expect(hashKey("")).toBe(2872998923);
+    expect(hashKey("a")).toBe(444641715);
+    expect(hashKey("foobar")).toBe(202221276);
+  });
+
+  test("short keys that differ in one character still spread over the ranges", () => {
+    // Plain FNV-1a put r0..r9 all in the first quarter: its high bits barely
+    // move for a change in the last byte, and ranges split on the high bits.
+    const directory = quarters();
+    for (const prefix of ["r", "room-", "s", "section-1"]) {
+      const shards = new Set(Array.from({ length: 16 }, (_, i) => shardForKey(directory, `${prefix}${i}`)));
+      expect(shards.size).toBe(4);
+    }
   });
 
   test("a hash goes to the range that starts at or before it", () => {

@@ -55,6 +55,34 @@ export function isWorkspaceId(value: string): boolean {
   return UUID_PATTERN.test(value);
 }
 
+/**
+ * A shard's Durable Object name (ADR 0002): the workspace id for its first
+ * shard, the control shard, and `<workspace id>.s<n>` for shard n from 1. A
+ * shard is the workspace to claims and rules, and has its own storage: its log
+ * and snapshots live under `ws/<workspace id>/s/<n>/`, inside the workspace's
+ * prefix (erasing the workspace removes them) and apart from the control
+ * shard's own files.
+ */
+const SHARD_NAME_PATTERN = /^(.+)\.s([1-9][0-9]{0,8})$/;
+
+export function parseShardName(name: string): { workspaceId: string; shard: number } | null {
+  if (isWorkspaceId(name)) return { workspaceId: name, shard: 0 };
+  const match = SHARD_NAME_PATTERN.exec(name);
+  if (!match || !isWorkspaceId(match[1]!)) return null;
+  return { workspaceId: match[1]!, shard: Number(match[2]) };
+}
+
+export function isShardName(name: string): boolean {
+  return parseShardName(name) !== null;
+}
+
+/** The Durable Object name of a workspace's shard n; 0 is the workspace id itself. */
+export function shardName(workspaceId: string, shard: number): string {
+  assertWorkspaceId(workspaceId);
+  if (!Number.isInteger(shard) || shard < 0 || shard > 999_999_999) throw new Error("A shard number is a whole number from 0.");
+  return shard === 0 ? workspaceId : `${workspaceId}.s${shard}`;
+}
+
 export function assertWorkspaceId(value: string): string {
   if (!isWorkspaceId(value)) {
     throw new Error("Workspace id must be a UUID.");
@@ -88,8 +116,14 @@ export function filesPrefix(workspaceId: string): string {
   return `workspaces/${workspaceId}/files/`;
 }
 
-export function workspacePrefix(workspaceId: string): string {
-  return `ws/${assertWorkspaceId(workspaceId)}`;
+/**
+ * Where a shard's durable copy lives in DATA. The control shard, named by the
+ * workspace id, keeps the prefix every workspace always had.
+ */
+export function workspacePrefix(storageId: string): string {
+  const parsed = parseShardName(storageId);
+  if (!parsed) throw new Error("Workspace id must be a UUID.");
+  return parsed.shard === 0 ? `ws/${parsed.workspaceId}` : `ws/${parsed.workspaceId}/s/${parsed.shard}`;
 }
 
 export function manifestKey(workspaceId: string): string {

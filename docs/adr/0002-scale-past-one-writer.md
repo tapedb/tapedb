@@ -324,3 +324,20 @@ pinned to one key reads that shard alone; a refused read shows as the
 query's `error`; the query re-attaches when the directory changes. Not yet:
 `loadMore` across shards, and optimistic writes in a live query read through
 shard sockets (the write shows when its shard pushes it).
+
+**Phase 1, step 4a-1: shards are real rooms (2026-11-29).** A workspace's
+shard *n* is the Durable Object named `<workspace id>.s<n>`; shard 0 keeps the
+bare workspace id, so every existing workspace is already its own control
+shard and nothing is renamed. A shard room answers as its workspace (claims,
+moves and erasure checks use the workspace id) but keeps its log and
+snapshots under `ws/<id>/s/<n>/`, which the control shard's `log/` and
+`snapshots/` listings never reach. A test runs four real rooms behind the
+real Worker: writes land on the shard that owns their key, merged reads see
+all of them in order, and each shard ships its log to its own folder. That
+test showed plain FNV-1a placed short keys that differ in their last
+character ("r0" to "r9") in the same quarter of the hash space, because
+ranges split on the high bits; the hash now ends with Murmur3's 32-bit
+finaliser. No release carried the old hash and no directory had more than
+one shard, so no row moves. Next, 4a-2: the directory is stored in the
+control shard with its epoch, and shards fence requests that carry an older
+epoch.
