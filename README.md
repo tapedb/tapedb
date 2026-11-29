@@ -397,6 +397,11 @@ apply optimistically, queue in an IndexedDB outbox while offline, and resolve
 to `{ id, status: "applied" | "queued" }`. A write the engine refuses for
 good during a background flush reaches `onWriteRejected`.
 
+`db.$disconnect()` goes offline on purpose, for a "work offline" switch or to
+show what an app does without a network: the socket closes and writes queue
+as they would offline. `db.$reconnect()` opens a new socket, resubscribes and
+sends the queue in order.
+
 Retries are deduplicated by client transaction id without an age limit.
 Receipts survive snapshots, replay-log pruning and recovery from R2. Each
 transaction keeps a small row containing its random id, sequence and time for

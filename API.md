@@ -205,6 +205,8 @@ resumes exactly leaves `gap` null.
 | `$history({ model, id })` | `Promise<HistoryEntry[]>`: each recorded change to the row, oldest first, as `{ seq, at, sub, role, action }` with `action` `"insert"`, `"update"` or `"delete"`; ADMIN or higher; needs `audit: true` on the Worker |
 | `$query(name, params?)` | `Promise<rows>`: runs a named SQL query from the schema as the signed-in caller; `params` and the rows are typed from the query's `params` and `returns`. See [HTTP](#http) (`/sql`) for its errors |
 | `$flush()` | makes one delivery attempt for the queued writes and resolves when that attempt finishes. It does **not** wait for acknowledgement: an unreachable server leaves the entry queued and a retry is scheduled, so read it as "try now", not "is synced". a caller that must know a write landed has to track that itself |
+| `$disconnect()` | goes offline on purpose, as when the network is gone: closes the socket and keeps writes in the outbox, applied optimistically and resolving as `queued`, until `$reconnect()`. Live reads keep the rows they had; queries opened meanwhile wait. Coming back `online` does not end it |
+| `$reconnect()` | ends `$disconnect()`: a new socket resubscribes every live query, rejoins presence rooms and topics, and sends the queued writes in order |
 | `clientId` | this socket's session id, assigned by the server on `session:ready` and the id a `PresencePeer` carries. `undefined` until the socket opens, and against a Worker that predates multiple presence rooms |
 | `$close()` | closes the socket |
 

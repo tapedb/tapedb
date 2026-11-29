@@ -580,6 +580,8 @@ class DataClientImpl {
   >();
   private onlineHandler: (() => void) | null = null;
   private closed = false;
+  /** Set by disconnect(): no socket and no sends until reconnect(). */
+  private offline = false;
 
   constructor(config: InitConfig, deps: ClientDeps = {}) {
     this.config = resolveConfig(config);
@@ -594,6 +596,8 @@ class DataClientImpl {
       typeof window.addEventListener === "function"
     ) {
       this.onlineHandler = () => {
+        // Offline by choice stays offline until reconnect().
+        if (this.offline) return;
         this.retryAttempt = 0;
         // Coming back online is the user's chance to recover from an auth stop.
         this.authFailures = 0;
@@ -669,6 +673,8 @@ class DataClientImpl {
     this.ensureSocket();
 
     try {
+      // Disconnected: the write waits in the outbox; reconnect() sends it.
+      if (this.offline) return { status: "queued" };
       const result = await this.sendTransaction(outboxEntry);
       await this.outbox.remove(clientTxId);
       this.pendingOps.delete(clientTxId);
@@ -1297,7 +1303,7 @@ class DataClientImpl {
   }
 
   async flushOutbox(): Promise<void> {
-    if (this.closed) return;
+    if (this.closed || this.offline) return;
     if (this.configProblem()) return;
     if (this.flushing) return this.flushing;
 
@@ -1311,6 +1317,29 @@ class DataClientImpl {
     await this.outbox.clear(this.config.workspaceId);
     this.retryAttempt = 0;
     this.clearRetryTimer();
+  }
+
+  /**
+   * Goes offline on purpose: closes the socket and holds writes in the outbox,
+   * applied optimistically, as when the network is gone. Reads keep the rows
+   * they had. reconnect() opens a new socket, resubscribes and sends the queue.
+   */
+  disconnect(): void {
+    if (this.closed || this.offline) return;
+    this.offline = true;
+    this.clearRetryTimer();
+    this.socket?.close();
+    this.socket = null;
+    this.sessionClientId = undefined;
+  }
+
+  reconnect(): void {
+    if (this.closed || !this.offline) return;
+    this.offline = false;
+    this.retryAttempt = 0;
+    this.authFailures = 0;
+    // The new socket's session:ready resubscribes, republishes presence and flushes the outbox.
+    this.ensureSocket();
   }
 
   close(): void {
@@ -1553,7 +1582,7 @@ class DataClientImpl {
   }
 
   private ensureSocket(): void {
-    if (this.closed) return;
+    if (this.closed || this.offline) return;
 
     const problem = this.configProblem();
     if (problem) {
@@ -2016,7 +2045,7 @@ class DataClientImpl {
   }
 
   private scheduleRetry(): void {
-    if (this.closed || this.retryTimer !== null) return;
+    if (this.closed || this.offline || this.retryTimer !== null) return;
 
     const delay = Math.min(
       MAX_RETRY_DELAY_MS,
@@ -2099,6 +2128,8 @@ export function createClientParts(
     subscribePresence: (target, listener, options) =>
       impl.subscribePresence(target, listener, options),
     connect: () => impl.connect(),
+    disconnect: () => impl.disconnect(),
+    reconnect: () => impl.reconnect(),
     close: () => impl.close(),
   };
 

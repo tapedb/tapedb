@@ -495,6 +495,13 @@ export interface DataClient {
     options?: PresencePeersOptions
   ): Promise<PresencePeer[]>;
 
+  /**
+   * Goes offline on purpose: closes the socket and keeps writes in the outbox,
+   * applied optimistically, until reconnect().
+   */
+  disconnect(): void;
+  /** Ends disconnect(): a new socket resubscribes and sends the queued writes. */
+  reconnect(): void;
   /** Stops reconnection timers and closes the socket. */
   close(): void;
 }

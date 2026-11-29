@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3 - 2026-11-29
+
+- `db.$disconnect()` and `db.$reconnect()` take a client offline and back on purpose. While disconnected the socket is closed, writes apply optimistically and wait in the outbox (they resolve as `queued`), live reads keep their rows and queries opened meanwhile wait; the browser's `online` event does not end it. `$reconnect()` opens a new socket, which resubscribes, rejoins presence rooms and topics, and sends the queued writes in order. For a "work offline" switch, or to show what an app does without a network.
+
 ## 0.5.2 - 2026-11-28
 
 - Extensions are stable: `schema(models, { extensions })`, `defineTapeDB({ extensions })`, `@tapedb/tapedb/extension` and their types (`SchemaExtension`, `ExtensionModels`, `TapeDBExtension`, `ExtensionContext`, `ExtensionChanges`, `TapeDBCliExtension`, `ExtensionProject`, `ExtensionCommand`). They change only in a major release from here, as the rest of the stable API does; before 1.0 a breaking change bumps the minor version and is listed under "Breaking". `@tapedb/cms` is built on exactly this contract and runs on it deployed. No code changes.

@@ -1840,6 +1840,8 @@
           "$webhookRetry": "(request: WebhookRetryRequest) => Promise<WebhookRetryOutcome>",
           "$queryProfile": "(options?: { sort?: QueryProfile[\"sort\"]; limit?: number; reset?: boolean; }) => Promise<QueryProfile | null>",
           "$flush": "() => Promise<void>",
+          "$disconnect": "() => void",
+          "$reconnect": "() => void",
           "$close": "() => void"
         }
       },
