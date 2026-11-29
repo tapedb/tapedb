@@ -168,6 +168,8 @@ export interface SessionReadyMessage {
    * rooms, in which case a client cannot tell which peer it is.
    */
   clientId?: string;
+  /** The workspace's shard count and directory epoch (ADR 0002); absent from older Workers. */
+  shards?: { count: number; epoch: number };
 }
 
 export interface SessionErrorMessage {

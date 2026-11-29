@@ -42,7 +42,8 @@ import type { BundledWorkspaceMigration } from "../engine/migrations-bundle";
 import type { Env } from "../types";
 import { sendToShard, workerRouter } from "../shards/router";
 import { RouteError, shardForOps, type Placements } from "../shards/route-tx";
-import { movedEpoch } from "../shards/moved";
+import { SHARDS_HEADER, movedEpoch } from "../shards/moved";
+import { shardsOf } from "../shards/directory";
 import { ReadRouteError, checkReadAcrossShards, mergeAnswers, shardDocument, shardsForQuery, type ReadGraph, type ShardAnswer } from "../shards/read-fanout";
 import {
   authenticateEngineRequest,
@@ -726,6 +727,24 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
 
       const forwarded = roomRequest(request, roomPath);
       if (trustedClaim !== null) forwarded.headers.set(TRUSTED_CLAIM_HEADER, trustedClaim);
+
+      // Shards (ADR 0002). Every shard learns the workspace's shard count, and
+      // a client that wants one shard (its live query covers several) names it.
+      const directory = await workerRouter().directory(workspaceId);
+      forwarded.headers.set(SHARDS_HEADER, `${directory.ranges.length}:${directory.epoch}`);
+      if (roomPath === "/shards") {
+        await discardBody(request);
+        if (request.method !== "GET") return apiError(405, "method_not_allowed", "Read the shard directory with GET.");
+        return json({ ok: true, workspaceId, epoch: directory.epoch, ranges: directory.ranges });
+      }
+      const pinned = url.searchParams.get("shard");
+      if (pinned !== null) {
+        if (!shardsOf(directory).includes(pinned)) {
+          await discardBody(request);
+          return apiError(400, "unknown_shard", `"${pinned}" is not a shard of this workspace (directory epoch ${directory.epoch}); read /shards again.`);
+        }
+        return workspaceStub(env, pinned).fetch(forwarded);
+      }
 
       if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
       if (roomPath === "/query" && request.method === "POST") return queryFetch(env, workspaceId, forwarded, readGraph);

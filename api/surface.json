@@ -2802,6 +2802,7 @@
     "unknown_link",
     "unknown_namespace",
     "unknown_query",
+    "unknown_shard",
     "unsupported_message_type",
     "upgrade_required",
     "upload_too_large",
