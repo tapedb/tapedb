@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The steps of a transaction across shards are on the tape: the part a shard holds, an abort, and an attempt a deciding shard declared aborted are log entries, and a shard's own entry for the transaction is its record that it committed. A shard rebuilt from R2 in the middle of such a transaction holds its part again and finishes it. Not for workspaces with personal fields, whose held part would put personal values on the tape in the clear; there the steps stay in the shard's SQLite.
+
 - A transaction whose rows land on several shards commits on all of them or none. The Worker splits its ops by shard; every shard but the last checks its part and holds its other writes; the last shard's commit is the decision; the rest then apply. A shard left waiting asks the deciding shard for the outcome, so a Worker that dies mid-commit leaves no shard half-done or locked. A retry with the same `clientTxId` applies nothing twice. New error codes: `transaction_pending` and `transaction_aborted` (503, retried by the client), `commit_failed`. A query across shards can see one shard's part a few milliseconds before another's.
 
 - `/export` of a workspace with several shards is one stream again: every shard's export joined in the usual format, each row once (auth profiles from the control shard only), so `tapedb export`, `backup` and `restore` cover the whole workspace. New command: `tapedb shards --workspace <uuid>` shows a workspace's shards, and `tapedb shards split` splits one, waiting while rows are copied and resuming a split that was cut off.

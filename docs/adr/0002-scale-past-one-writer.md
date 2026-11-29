@@ -608,3 +608,30 @@ Not yet:
 - `commit_failed`: a prepared part that cannot be applied after the
   decision. Nothing known causes it; the shard logs it and unlocks rather
   than stay held.
+
+**Phase 2, step 2: the transaction's steps on the tape (2026-11-29).** A
+prepared part, an abort of it, and an attempt a deciding shard declared
+aborted are now log entries (`state:tx-prepare`, `state:tx-abort`,
+`state:tx-aborted`), written in the same SQLite transaction as the state
+they record, and shipped to R2 with the rest of the log. "Committed" needs
+no entry of its own: every part carries the transaction's id as its
+`clientTxId`, so a shard's receipt for that id is its record that the
+transaction committed, and the deciding shard answers from receipts as well
+as from its outcomes table. Recovery replays the steps, including from
+entries a snapshot already covers, because these tables are not in
+snapshots; an entry that commits a held part clears it. Two tests wipe a
+shard and rebuild it from R2: a prepared shard holds its part again, asks
+the deciding shard and commits; a deciding shard still answers `committed`
+for what it committed and still refuses a late decision for an attempt it
+declared aborted.
+
+What remains of the window: an entry reaches R2 when the shard's log is next
+flushed, seconds after it is written, exactly as for every other write. A
+shard that loses its storage inside that window loses its last entries, a
+prepared part among them. Closing it means flushing before voting, which
+costs every such transaction an R2 write; not done.
+
+Not on the tape: workspaces with personal fields. The held part is the
+client's ops, which carry personal values in the clear, and the tape never
+holds those. Their steps stay in the shard's SQLite, which is durable short
+of losing the object's storage.

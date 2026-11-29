@@ -138,3 +138,13 @@ export async function runAcrossShards(input: {
     },
   };
 }
+
+/** The part a shard checked and holds until it hears the outcome. One row at most. */
+export const TX_PREPARED_TABLE = "_tapedb_tx_prepared";
+/** What a deciding shard knows: `committed` under attempt '', or an attempt it declared aborted. */
+export const TX_OUTCOMES_TABLE = "_tapedb_tx_outcomes";
+
+export function createTxTables(sql: { exec(sql: string): unknown }): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS "${TX_PREPARED_TABLE}" (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)`);
+  sql.exec(`CREATE TABLE IF NOT EXISTS "${TX_OUTCOMES_TABLE}" (tx_id TEXT NOT NULL, attempt TEXT NOT NULL, outcome TEXT NOT NULL, result TEXT, at INTEGER NOT NULL, PRIMARY KEY (tx_id, attempt)) WITHOUT ROWID`);
+}

@@ -13,6 +13,7 @@
  */
 
 import { storeAuditRow, type AuditRow } from "../../shards/split";
+import { TX_OUTCOMES_TABLE, TX_PREPARED_TABLE, createTxTables } from "../../shards/two-phase";
 import { defaultDeploymentConfig, type DeploymentConfig } from "../config";
 import { applyFileOps, isFileOpList } from "../file-index";
 import {
@@ -921,6 +922,31 @@ function toTxSql(sql: RecoverySqlExecutor): TxSqlExecutor {
   };
 }
 
+/**
+ * A step of a transaction across shards, on the tape (src/shards/two-phase.ts):
+ * the part this shard held, an abort of it, or an attempt this shard declared
+ * aborted. A part that committed is cleared by its own entry, which carries
+ * the transaction's id (recordReplayedLine). These steps live outside the
+ * model tables, so a snapshot does not hold them and they are replayed from
+ * entries at or below its base as well. True when `raw` was such a step.
+ */
+function replayTxStep(sql: RecoverySqlExecutor, txSql: TxSqlExecutor, raw: { op?: unknown }, line: LogLine): boolean {
+  if (raw.op !== "state:tx-prepare" && raw.op !== "state:tx-abort" && raw.op !== "state:tx-aborted") return false;
+  const tx = raw as unknown as { prepared?: { txId?: string }; txId?: string; attempt?: string };
+  createTxTables(txSql);
+  if (raw.op === "state:tx-prepare" && typeof tx.prepared?.txId === "string") {
+    // Not when the part's own entry is already here: it committed.
+    if (sql.exec(`SELECT 1 FROM "_tx_receipts" WHERE id = ?`, tx.prepared.txId).toArray().length === 0) {
+      txSql.exec(`INSERT OR REPLACE INTO "${TX_PREPARED_TABLE}" (id, data) VALUES (1, ?)`, JSON.stringify(tx.prepared));
+    }
+  } else if (raw.op === "state:tx-abort" && typeof tx.txId === "string") {
+    txSql.exec(`DELETE FROM "${TX_PREPARED_TABLE}" WHERE json_extract(data, '$.txId') = ?`, tx.txId);
+  } else if (raw.op === "state:tx-aborted" && typeof tx.txId === "string" && typeof tx.attempt === "string") {
+    txSql.exec(`INSERT OR IGNORE INTO "${TX_OUTCOMES_TABLE}" (tx_id, attempt, outcome, result, at) VALUES (?, ?, 'aborted', NULL, ?)`, tx.txId, tx.attempt, line.at);
+  }
+  return true;
+}
+
 function replayLine(
   sql: RecoverySqlExecutor,
   txSql: TxSqlExecutor,
@@ -947,6 +973,7 @@ function replayLine(
         if (table && (raw as { moved?: boolean }).moved === true) txSql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, raw.id);
         continue;
       }
+      if (replayTxStep(sql, txSql, raw, line)) continue;
       // A split's copied rows are not writes to audit (src/shards/split.ts).
       if (raw.op === "state:audit-clear") { txSql.exec(`DELETE FROM "_tx_audit" WHERE seq = ?`, line.seq); continue; }
       if (raw.op === "state:audit") {
@@ -1022,6 +1049,10 @@ function recordReplayedLine(sql: RecoverySqlExecutor, line: LogLine, config: Dep
   if (line.clientTxId) {
     sql.exec(`INSERT OR IGNORE INTO "_tx_receipts" (id, seq, ops_hash, at) VALUES (?, ?, ?, ?)`,
       line.clientTxId, line.seq, line.opsHash ?? opsHash(ops), line.at);
+    // This entry is the commit of a part this shard was holding, if it held one.
+    if (sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, TX_PREPARED_TABLE).toArray().length > 0) {
+      sql.exec(`DELETE FROM "${TX_PREPARED_TABLE}" WHERE json_extract(data, '$.txId') = ?`, line.clientTxId);
+    }
   }
 
   sql.exec(
@@ -1113,6 +1144,7 @@ async function replayLogs(
         // them, so this line is the only copy left.
         if (line.seq <= baseSeq) {
           recordReplayedLine(sql, line, config);
+          for (const op of line.ops) if (isPlainRecord(op)) replayTxStep(sql, txSql, op, line);
           // Snapshots taken before the file index was snapshotted do not
           // hold it, so the segments are its only copy below the base. File
           // ops are last-writer-wins on path, so applying them is safe.
