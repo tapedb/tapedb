@@ -40,6 +40,7 @@ import { EXTENSION_SCHEME, resolveExtensions, type ExtensionContext, type TapeDB
 import type { TapeDBSchema } from "../schema";
 import type { BundledWorkspaceMigration } from "../engine/migrations-bundle";
 import type { Env } from "../types";
+import { ShardRouter, sendToShard } from "../shards/router";
 import {
   authenticateEngineRequest,
   ClaimError,
@@ -295,6 +296,21 @@ async function takeClaimToken(
   }
 }
 
+/**
+ * Routes workspace traffic to shards (ADR 0002). Until splits exist every
+ * workspace has one shard, the Durable Object named after it, so this is the
+ * same object every request reached before; the seam is in place for when it
+ * is not.
+ */
+const shardRouter = new ShardRouter();
+
+/** Sends a workspace request to the shard that owns it, following one `moved`. */
+function shardFetch(env: Env, workspaceId: string, request: Request): Promise<Response> {
+  return sendToShard(shardRouter, workspaceId, (shard) => workspaceStub(env, shard).fetch(request), {
+    replayable: request.body === null,
+  });
+}
+
 function workspaceStub(env: Env, workspaceId: string): DurableObjectStub<WorkspaceRoom> {
   let namespace = env.WORKSPACE;
   if (env.TAPEDB_JURISDICTION) {
@@ -329,7 +345,7 @@ async function callRoom(
     headers,
   });
 
-  return workspaceStub(env, workspaceId).fetch(request);
+  return shardFetch(env, workspaceId, request);
 }
 
 /**
@@ -633,7 +649,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       const forwarded = roomRequest(request, roomPath);
       if (trustedClaim !== null) forwarded.headers.set(TRUSTED_CLAIM_HEADER, trustedClaim);
 
-      return workspaceStub(env, workspaceId).fetch(forwarded);
+      return shardFetch(env, workspaceId, forwarded);
     },
   };
 

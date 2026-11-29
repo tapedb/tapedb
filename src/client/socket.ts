@@ -8,6 +8,7 @@
 
 import { randomUuid } from "./id";
 import { isClaimRefused } from "./claim-refused";
+import { MOVED_CLOSE_CODE } from "../shards/moved";
 import { MAX_SOCKET_MESSAGE_BYTES, MAX_SOCKET_PENDING_BYTES, MAX_SOCKET_MESSAGE_PARTS, socketProtocols } from "../socket-protocol";
 import type { ClientMessage, ServerMessage } from "./types";
 
@@ -365,7 +366,7 @@ export class QuerySocket {
         // `onclose` schedules the reconnect; avoid double-handling.
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (this.ws !== ws) return;
         // A peer's message half-received on this socket will not continue.
         this.topicParts.clear();
@@ -375,7 +376,11 @@ export class QuerySocket {
           settled = true;
           reject(new Error("tapedb-data: WebSocket closed before opening."));
         }
-        if (!this.manuallyClosed) this.scheduleReconnect();
+        if (this.manuallyClosed) return;
+        // The shard's rows moved: the next attempt is routed to the new owner,
+        // so reconnect at once instead of backing off.
+        if ((event as { code?: unknown } | null)?.code === MOVED_CLOSE_CODE) this.attempt = 0;
+        this.scheduleReconnect();
       };
     } catch (error) {
       if (generation !== this.generation) {
