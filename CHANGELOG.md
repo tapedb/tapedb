@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A refused claim stops the client from asking again. When `getToken` failed, the socket reconnected with a backoff capped at five seconds, forever, and a refusal was treated like a network error; the outbox retried on its own timer as well. A tab whose claims the route refused (a stale page, a person no longer in the workspace) asked about a dozen times a minute per client, every ask counted against the person's 30-a-minute claim limit, and the same person was locked out of every other app on the same sign-in with "Too many claim requests". Now a `ClaimRefusedError`, or any error from `getToken` with `status` 401 or 403, is asked once: live queries report `unauthenticated`, queued writes stay queued without a retry timer, and the client waits for `db.$reconnect()`, a new subscription, or the browser's `online` event. Network errors, 5xx and 429 still back off and retry. The dev token provider throws `ClaimRefusedError` for 401 and 403. New exports: `ClaimRefusedError`, `isClaimRefused`.
+
 ## 0.5.4 - 2026-11-29
 
 - The client reuses a claim until 30 seconds before its `exp`, and calls waiting at the same time share one `getToken` call. It used to ask `getToken` again for every write and read, so an app past 30 writes a minute per user ran into the claim route's per-subject limit, and those writes failed with an invalid token. A `401` on a write now asks for a fresh token and sends the same write once more; a second `401` is a refusal. A token without a readable `exp` is still asked for each time.
