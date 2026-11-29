@@ -37,7 +37,7 @@ const app = defineTapeDB({
 
 type Room = InstanceType<typeof app.WorkspaceRoom>;
 
-function harness(worker = app) {
+function harness(worker = app, extraEnv: Record<string, unknown> = {}) {
   const data = new FakeR2Bucket();
   const rooms = new Map<string, { context: FakeRoomContext; room: Room; db: Database }>();
   const hooks: { beforeAccept?: (shard: string) => void } = {};
@@ -56,6 +56,7 @@ function harness(worker = app) {
     FILES: new FakeR2Bucket(),
     TAPEDB_CLAIM_SECRET: SECRET,
     ENVIRONMENT: "development",
+    ...extraEnv,
     WORKSPACE: {
       idFromName: (name: string) => name,
       // A stub forwards fetch and RPC calls, as a Durable Object stub does.
@@ -73,11 +74,11 @@ function harness(worker = app) {
       }),
     },
   } as never;
-  const call = async (path: string, body?: unknown, level: number = WORKSPACE_ROLE_LEVELS.MEMBER) => {
+  const call = async (path: string, body?: unknown, level: number = WORKSPACE_ROLE_LEVELS.MEMBER, method?: string) => {
     const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: level });
     return worker.worker.fetch(
       new Request(`https://tapedb.test/engine/workspaces/${WS}${path}`, {
-        method: body === undefined ? "GET" : "POST",
+        method: method ?? (body === undefined ? "GET" : "POST"),
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }),
@@ -88,8 +89,9 @@ function harness(worker = app) {
   const insert = (id: string, room: string, n: number, clientTxId = `tx-${id}`) =>
     call("/transact", { txId: crypto.randomUUID(), clientTxId, ops: [{ op: "insert", namespace: "message", id, key: room, values: { room, body: `hello ${n}`, n } }] });
   const split = (body: unknown = {}) => call("/shards/split", body, WORKSPACE_ROLE_LEVELS.OWNER);
+  const room = (name: string) => { const entry = open(name); return entry.context.ready.then(() => entry.room); };
   const rowsOn = (name: string) => (rooms.get(name)?.db.query("SELECT id, room FROM message ORDER BY id").all() ?? []) as Array<{ id: string; room: string }>;
-  return { data, rooms, hooks, call, insert, split, rowsOn, open };
+  return { data, rooms, hooks, call, insert, split, rowsOn, open, room };
 }
 
 const roomKeys = Array.from({ length: 12 }, (_, i) => `room-${i}`);
@@ -204,6 +206,78 @@ describe("splitting a shard", () => {
     expect((await h.split({ at: 0 })).status).toBe(400);
     const missing = await h.split({ shard: shardName(WS, 4) });
     expect(((await missing.json()) as { error: { code: string } }).error.code).toBe("invalid_split");
+  });
+});
+
+describe("what a split carries", () => {
+  const KEY_SECRET = "split-personal-key-secret-at-least-32-chars";
+  afterEach(() => useStoredDirectorySource());
+
+  test("personal fields move as ciphertext, open on the new shard, and erasure reaches every shard", async () => {
+    useStoredDirectorySource();
+    const people = defineTapeDB({ schema: schema({ person: model({ name: t.string().personal({ subject: "self" }), n: t.number() }).access(anyone) }) });
+    const h = harness(people as never, { TAPEDB_KEY_SECRET: KEY_SECRET });
+    const ids = Array.from({ length: 24 }, (_, i) => `person-${i}`);
+    for (const [i, id] of ids.entries()) {
+      const response = await h.call("/transact", { txId: crypto.randomUUID(), ops: [{ op: "insert", namespace: "person", id, values: { name: `Secret ${i}`, n: i } }] });
+      expect(response.status).toBe(200);
+    }
+    expect((await h.split()).status).toBe(200);
+    const moved = h.rooms.get(shardName(WS, 1))!.db.query("SELECT id, name FROM person").all() as Array<{ id: string; name: string }>;
+    expect(moved.length).toBeGreaterThan(0);
+    expect(JSON.stringify(moved)).not.toContain("Secret");
+
+    const names = async () => {
+      const body = (await (await h.call("/query", { query: { person: { $: { order: { n: "asc" } } } } })).json()) as { data: { person: Array<{ id: string; name: string | null }> } };
+      return new Map(body.data.person.map((p) => [p.id, p.name]));
+    };
+    const before = await names();
+    expect(before.size).toBe(24);
+    for (const [i, id] of ids.entries()) expect(before.get(id)).toBe(`Secret ${i}`);
+
+    // The new shard has read (and holds in memory) the key of a person it
+    // now owns. Erasing that person through the control shard must reach it.
+    const victim = moved[0]!.id;
+    expect((await h.call(`/subjects/${victim}`, undefined, WORKSPACE_ROLE_LEVELS.OWNER, "DELETE")).status).toBe(200);
+    const after = await names();
+    expect(after.get(victim)).toBeNull();
+    expect(after.size).toBe(24);
+    expect([...after.values()].filter((name) => name === null)).toHaveLength(1);
+  });
+
+  test("auth profiles are on every shard: copied whole, kept by the source, and synced to all", async () => {
+    useStoredDirectorySource();
+    const linked = defineTapeDB({
+      schema: schema({ post: model({ title: t.string(), author: t.belongsTo("$users") }).access(anyone) }),
+      // Built-in auth owns $users; these requests carry signed claims, so it is never asked.
+      auth: { handler: () => new Response(null, { status: 404 }), api: {} } as never,
+    });
+    const h = harness(linked as never, { TAPEDB_KEY_SECRET: KEY_SECRET });
+    const control = await h.room(WS);
+    await control.syncAuthUsers([{ id: "ann", name: "Ann", image: null }, { id: "bob", name: "Bob", image: null }]);
+    for (let i = 0; i < 20; i++) {
+      const author = i % 2 === 0 ? "ann" : "bob";
+      expect((await h.call("/transact", { txId: crypto.randomUUID(), ops: [{ op: "insert", namespace: "post", id: `post-${i}`, values: { title: `t${i}`, authorId: author } }] })).status).toBe(200);
+    }
+    expect((await h.split()).status).toBe(200);
+    const usersOn = (name: string) => (h.rooms.get(name)!.db.query("SELECT id FROM tapedb_users ORDER BY id").all() as Array<{ id: string }>).map((u) => u.id);
+    expect(usersOn(WS)).toEqual(["ann", "bob"]);
+    expect(usersOn(shardName(WS, 1))).toEqual(["ann", "bob"]);
+
+    // A new member reaches every shard.
+    await control.syncAuthUsers([{ id: "cy", name: "Cy", image: null }]);
+    expect(usersOn(shardName(WS, 1))).toEqual(["ann", "bob", "cy"]);
+
+    // Reading profiles asks the control shard alone, so each is counted once;
+    // posts on either shard include their author from their own copy.
+    const users = (await (await h.call("/query", { query: { $users: { $: { count: true } } } })).json()) as { data: { $users: Array<{ name: string }> }; pageInfo: { $users: { count: number } } };
+    expect(users.pageInfo.$users.count).toBe(3);
+    const posts = (await (await h.call("/query", { query: { post: { author: {} } } })).json()) as { ok: boolean; data: { post: Array<{ author: { name: string } | null }> } };
+    expect(posts.ok).toBe(true);
+    expect(posts.data.post).toHaveLength(20);
+    for (const post of posts.data.post) expect(["Ann", "Bob"]).toContain(post.author?.name);
+    const mixed = await h.call("/query", { query: { $users: {}, post: {} } });
+    expect(((await mixed.json()) as { error: { code: string } }).error.code).toBe("replicated_across_shards");
   });
 });
 

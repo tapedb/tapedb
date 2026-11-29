@@ -122,10 +122,17 @@ curl -X POST "$URL/engine/workspaces/$ID/shards/split" \
 the new shard takes; by default it is the control shard (the workspace id)
 and the middle of its range. Writes to that shard wait (503 `shard_splitting`,
 retried by the client) while its rows are copied; reads go on. A split that
-stops part-way resumes when asked again. A split cannot yet carry personal
-fields, files, vector search, webhooks or extensions, the audit log, auth
-profiles, or a relation between models that are not placed together, and is
-refused with `split_unsupported` while a workspace uses one.
+stops part-way resumes when asked again. Personal fields move as
+ciphertext and open on the new shard, and erasing a subject
+(`DELETE /subjects/:id`, or deleting the auth user) reaches every shard.
+Auth profiles (`$users`) are kept whole on every shard, so a row on any shard
+can link to its author; a query of `$users` goes to the control shard, and
+one that reads `$users` beside another model at the top level is refused
+with `replicated_across_shards` (include it from the other model instead).
+Files stay on the control shard with their index. A split cannot yet carry
+vector search, webhooks or extensions, the audit log, files whose rules
+attach them to rows, or a relation between models that are not placed
+together, and is refused with `split_unsupported` while a workspace uses one.
 
 Reads span shards on their own: the Worker asks every shard a query may
 touch, or only the key's shard when `where` pins the partition key, and merges
@@ -1501,6 +1508,7 @@ usually handles:
 | `moved` | 421 | the rows moved to another shard; the Worker asks again once when it can, and the client retries a write. Socket close code 4421 means the same |
 | `cross_shard_transaction` | 409 | a transaction's rows land on more than one shard; keep them together with `partitionBy`, or write them separately |
 | `partition_key_missing`, `partition_key_immutable` | 400 | a write to a partitioned model without its key, or one changing it |
+| `replicated_across_shards` | 409 | a query reads `$users`, which every shard keeps whole, beside another model at the top level; read it alone, or include it from the other model |
 | `paging_across_shards`, `include_across_shards`, `sql_across_shards` | 409 | a read the Worker cannot yet answer across shards: a cursor page, an include between models not placed together, or a named SQL query. Filter on the partition key, or place the models together |
 | `unknown_shard` | 400 | `?shard=` names a shard the workspace's directory does not have; read `/shards` again |
 | `shard_splitting` | 503 | the shard is in a split: writes wait while rows are copied, everything waits for the moments after the new directory is stored. Retry after `retry-after`; asking `/shards/split` again resumes a split that stopped |

@@ -19,9 +19,14 @@
  * Every change on either side is a transaction in its shard's log, as raw
  * stored rows (`state:row`, `state:delete`), so recovery from R2 rebuilds it.
  *
- * Not yet carried across (step 4c): personal fields, files, vector search,
- * webhooks and extensions, the audit log, and relations between rows that are
- * not placed together. A workspace that uses any of them is refused.
+ * Personal fields move as the ciphertext they are stored as: their keys are
+ * the workspace's, in R2, so the new shard opens them, and erasing a subject
+ * reaches every shard (workspace-room.ts). Auth profiles are on every shard,
+ * so the new shard gets all of them and the source keeps its own.
+ *
+ * Not yet carried across: files attached to rows, vector search, webhooks
+ * and extensions, the audit log, and relations between rows that are not
+ * placed together. A workspace that uses any of them is refused.
  */
 
 import { appendLogEntry } from "../engine/tx-pipeline";
@@ -32,7 +37,7 @@ import type { DeploymentConfig } from "../engine/config";
 import type { SqlExecutor, SqlRow, SqlValue } from "../engine/tx-sql";
 import { parseShardName, shardName } from "../engine/r2-keys";
 import { HASH_SPACE, type ShardDirectory, hashKey, shardsOf } from "./directory";
-import type { ReadGraph } from "./read-fanout";
+import { REPLICATED_MODELS, type ReadGraph } from "./read-fanout";
 
 export type SplitErrorCode = "split_unsupported" | "invalid_split" | "split_conflict" | "shard_splitting";
 
@@ -73,6 +78,7 @@ export function colocationProblems(graph: ReadGraph): string[] {
   for (const [name, model] of Object.entries(graph)) {
     for (const [label, relation] of Object.entries(model.relations)) {
       if (relation.kind !== "belongsTo") continue;
+      if (REPLICATED_MODELS.has(relation.target)) continue;
       const target = graph[relation.target];
       if (model.partitionColumn === relation.foreignKey && target?.partitionColumn === "id") continue;
       problems.push(`${name}.${label} links to ${relation.target} rows that may live on another shard; partition ${name} by ${label} to keep them together`);
@@ -135,17 +141,21 @@ export interface MovingBatch {
 
 /**
  * The next batch of rows whose partition key hashes into [at, to), parents
- * first. Reads up to `SPLIT_BATCH_ROWS` rows per call, moving or not.
+ * first. Reads up to `SPLIT_BATCH_ROWS` rows per call, moving or not. A
+ * replicated model (auth profiles) is copied whole and never dropped.
  */
-export function movingRows(sql: SqlExecutor, placements: SplitPlacements, at: number, to: number, cursor: { table: number; after: string }): MovingBatch {
+export function movingRows(sql: SqlExecutor, placements: SplitPlacements, at: number, to: number, cursor: { table: number; after: string }, mode: "copy" | "drop" = "copy"): MovingBatch {
   const tables = parentFirst();
   const rows: Array<{ table: string; row: SqlRow }> = [];
   for (let index = cursor.table; index < tables.length; index += 1) {
     const { model, table } = tables[index]!;
+    const replicated = REPLICATED_MODELS.has(model);
+    if (replicated && mode === "drop") continue;
     const column = toSnakeCase(placements[model] ?? "id");
     const after = index === cursor.table ? cursor.after : "";
     const read = sql.all(`SELECT * FROM "${table}" WHERE id > ? ORDER BY id LIMIT ?`, after, SPLIT_BATCH_ROWS);
     for (const row of read) {
+      if (replicated) { rows.push({ table, row }); continue; }
       const key = row[column];
       if (key === null || key === undefined) continue;
       const hash = hashKey(String(key));
@@ -200,8 +210,19 @@ export function acceptRows(
     }
     log.push({ op: "state:end" });
     log.close();
+    forgetCapturedChanges(sql, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) })));
     return seq;
   });
+}
+
+/**
+ * A split's own writes are not changes for personal-field capture to log
+ * again: its rows are already logged as stored. Only the rows it wrote are
+ * forgotten; no other write runs on either shard during a split.
+ */
+function forgetCapturedChanges(sql: SqlExecutor, rows: ReadonlyArray<{ table: string; id: string }>): void {
+  if (!sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_personal_changes'`)) return;
+  for (const { table, id } of rows) sql.exec(`DELETE FROM "_personal_changes" WHERE table_name = ? AND id = ?`, table, id);
 }
 
 /** On the source, after the directory is published: deletes moved rows as one logged transaction. */
@@ -219,6 +240,7 @@ export function dropRows(sql: SqlExecutor, config: DeploymentConfig, rows: Reado
     }
     log.push({ op: "state:end" });
     log.close();
+    forgetCapturedChanges(sql, rows);
     return seq;
   });
 }

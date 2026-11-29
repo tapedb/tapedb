@@ -12,7 +12,14 @@
  * placed together (the related rows may be on another shard).
  */
 
-import { type ShardDirectory, shardForKey, shardsOf } from "./directory";
+import { type ShardDirectory, controlShard, shardForKey, shardsOf } from "./directory";
+
+/**
+ * Models every shard keeps a whole copy of. Auth profiles are written only by
+ * the auth server, which writes each change to every shard, so a row on any
+ * shard can link to them; a read of them goes to the control shard alone.
+ */
+export const REPLICATED_MODELS: ReadonlySet<string> = new Set(["$users"]);
 
 export interface ReadModel {
   readonly partitionColumn: string;
@@ -21,7 +28,7 @@ export interface ReadModel {
 export type ReadGraph = Readonly<Record<string, ReadModel>>;
 
 /** The codes a read across shards is refused with. */
-export type ReadRouteErrorCode = "paging_across_shards" | "include_across_shards" | "sql_across_shards";
+export type ReadRouteErrorCode = "paging_across_shards" | "include_across_shards" | "sql_across_shards" | "replicated_across_shards";
 
 export class ReadRouteError extends Error {
   constructor(readonly code: ReadRouteErrorCode, message: string) {
@@ -76,6 +83,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /** The shards a query must ask: the pinned key's shard, or every shard. */
 export function shardsForQuery(directory: ShardDirectory, graph: ReadGraph, document: Record<string, Node>): string[] {
   const shards = new Set<string>();
+  const names = Object.keys(document);
+  if (names.length > 0 && names.every((name) => REPLICATED_MODELS.has(name))) return [controlShard(directory)];
   for (const [namespace, node] of Object.entries(document)) {
     const column = graph[namespace]?.partitionColumn ?? "id";
     const pinned = node.$?.where?.[column];
@@ -91,6 +100,11 @@ export function shardsForQuery(directory: ShardDirectory, graph: ReadGraph, docu
  * other is placed by its id: then every related row is on the same shard.
  */
 export function checkReadAcrossShards(graph: ReadGraph, document: Record<string, Node>): void {
+  const names = Object.keys(document);
+  const replicated = names.filter((name) => REPLICATED_MODELS.has(name));
+  if (replicated.length > 0 && replicated.length < names.length) {
+    throw new ReadRouteError("replicated_across_shards", `${replicated.join(", ")} is on every shard, so reading it with ${names.filter((name) => !REPLICATED_MODELS.has(name)).join(", ")} in one query would count it once per shard; read it in a query of its own, or include it from the other model.`);
+  }
   const walk = (namespace: string, node: Node, top: boolean) => {
     if (top && node.$?.after !== undefined) {
       throw new ReadRouteError("paging_across_shards", `Paging "${namespace}" with a cursor reads one shard's order; until paging across shards ships, filter on ${namespace}'s partition key so the page comes from one shard.`);
@@ -103,7 +117,7 @@ export function checkReadAcrossShards(graph: ReadGraph, document: Record<string,
       const target = graph[relation.target];
       const together =
         relation.kind === "belongsTo"
-          ? model.partitionColumn === relation.foreignKey && target?.partitionColumn === "id"
+          ? REPLICATED_MODELS.has(relation.target) || (model.partitionColumn === relation.foreignKey && target?.partitionColumn === "id")
           : target?.partitionColumn === relation.foreignKey && model.partitionColumn === "id";
       if (!together) {
         throw new ReadRouteError("include_across_shards", `"${namespace}.${label}" includes ${relation.target} rows that may live on other shards. Partition ${relation.kind === "belongsTo" ? namespace : relation.target} by the relation so they live together, or read them separately.`);

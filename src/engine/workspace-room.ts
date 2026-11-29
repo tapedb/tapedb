@@ -1291,12 +1291,15 @@ export class WorkspaceRoom extends DurableObject<Env> {
 
   /** Why this workspace cannot be split yet, or null. */
   private splitUnsupported(sql: SqlExecutor): string | null {
-    if (hasPersonalFields()) return "it has personal fields";
     if (this.config.vectorize !== null) return "it uses vector search";
     if (this.config.webhooks.length > 0 || this.config.extensionHandlers.size > 0) return "it has webhooks or extensions";
     if (this.config.audit) return "it records an audit log";
-    if (findNamespace("$users")) return "it mirrors auth profiles";
-    if ((sql.one<{ n: number }>(`SELECT COUNT(*) AS n FROM "${ENGINE_TABLES.files}"`)?.n ?? 0) > 0) return "it has files";
+    // Files and their index stay on the control shard, which every file
+    // route reaches. A rule that attaches a file to a row reads the row
+    // there, and the row may have moved.
+    const rules = [this.config.files, ...(this.config.files.paths ?? [])];
+    const attached = rules.some((set) => [set.read, set.write, set.delete].some((rule) => rule?.decision === "attachedTo"));
+    if (attached && (sql.one<{ n: number }>(`SELECT COUNT(*) AS n FROM "${ENGINE_TABLES.files}"`)?.n ?? 0) > 0) return "its files follow the rules of rows they are attached to";
     return null;
   }
 
@@ -1370,7 +1373,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       }
       let dropped = 0;
       for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
-        const batch = movingRows(sql, input.placements, record.at, record.to, cursor);
+        const batch = movingRows(sql, input.placements, record.at, record.to, cursor, "drop");
         dropRows(sql, this.config, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) })));
         dropped += batch.rows.length;
         cursor = batch.next;
@@ -1415,21 +1418,60 @@ export class WorkspaceRoom extends DurableObject<Env> {
     return this.shardDirectory?.epoch ?? 0;
   }
 
-  /** Trusted RPC only, using the same personal-data erasure as DELETE /subjects/:id. */
-  async eraseAuthSubject(user: string): Promise<void> {
-    if (this.personal) {
-      try {
-        await this.ctx.storage.transaction(() => this.personal!.erase(user));
-      } finally {
-        this.personal.clearPlaintext();
-      }
-      this.subscriptionResults.clear();
-      this.scheduleInvalidation(Object.keys(NAMESPACES));
-    }
+  /**
+   * The workspace's other shards, from the stored directory read now, when
+   * this is the control shard; none otherwise. Erasure and auth profiles
+   * reach every shard through the control shard.
+   */
+  private async otherShards(fresh: boolean): Promise<string[]> {
+    if (parseShardName(this.ctx.id.name ?? "")?.shard !== 0) return [];
+    // A split tells the control shard as it publishes, so the directory read
+    // at boot or since is current; erasure reads it again regardless.
+    const directory = fresh ? (await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId))?.directory : this.shardDirectory;
+    return directory ? shardsOf(directory).filter((shard) => shard !== this.storageId) : [];
   }
 
-  /** Trusted RPC only: mirror member profiles through the normal taped transaction path. */
+  /**
+   * Erases a subject's personal data here, then on every other shard. The
+   * subject's key is the workspace's, so deleting it once makes the
+   * ciphertext on every shard unreadable; each shard still has to drop the
+   * key and plaintext it holds in memory. Fails if any shard does, so the
+   * caller asks again.
+   */
+  private async eraseEverywhere(subject: string): Promise<void> {
+    await this.eraseSubjectOnShard(subject);
+    for (const shard of await this.otherShards(true)) await this.shardStub(shard).eraseSubjectOnShard(subject);
+  }
+
+  /** Trusted RPC only: erases a subject on this shard alone; the control shard calls it on the others. */
+  async eraseSubjectOnShard(subject: string): Promise<void> {
+    if (!this.personal) return;
+    try {
+      await this.ctx.storage.transaction(() => this.personal!.erase(subject));
+    } finally {
+      this.personal.clearPlaintext();
+    }
+    this.subscriptionResults.clear();
+    this.scheduleInvalidation(Object.keys(NAMESPACES));
+  }
+
+  /** Trusted RPC only, using the same personal-data erasure as DELETE /subjects/:id. */
+  async eraseAuthSubject(user: string): Promise<void> {
+    await this.eraseEverywhere(user);
+  }
+
+  /**
+   * Trusted RPC only: mirror member profiles through the normal taped
+   * transaction path, here and on every other shard, since every shard keeps
+   * a whole copy of them for rows to link to.
+   */
   async syncAuthUsers(profiles: Array<{ id: string; name: string; image: string | null }>): Promise<void> {
+    await this.syncAuthUsersOnShard(profiles);
+    for (const shard of await this.otherShards(false)) await this.shardStub(shard).syncAuthUsersOnShard(profiles);
+  }
+
+  /** Trusted RPC only: mirrors member profiles on this shard alone. */
+  async syncAuthUsersOnShard(profiles: Array<{ id: string; name: string; image: string | null }>): Promise<void> {
     if (!findNamespace("$users")) return;
     if (this.erased || this.recovering) throw new Error("Workspace is not available for profile projection.");
     let changed = false;
@@ -1582,9 +1624,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       try { subject = decodeURIComponent(url.pathname.slice("/subjects/".length)); }
       catch { return apiError(400, "invalid_subject", "The subject must be URL encoded."); }
       if (!subject) return apiError(400, "invalid_subject", "A subject is required.");
-      await this.ctx.storage.transaction(() => this.personal!.erase(subject));
-      this.subscriptionResults.clear();
-      this.scheduleInvalidation(Object.keys(NAMESPACES));
+      await this.eraseEverywhere(subject);
       return json({ ok: true });
     }
 
