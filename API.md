@@ -129,10 +129,20 @@ Auth profiles (`$users`) are kept whole on every shard, so a row on any shard
 can link to its author; a query of `$users` goes to the control shard, and
 one that reads `$users` beside another model at the top level is refused
 with `replicated_across_shards` (include it from the other model instead).
-Files stay on the control shard with their index. A split cannot yet carry
-vector search, webhooks or extensions, the audit log, files whose rules
-attach them to rows, or a relation between models that are not placed
-together, and is refused with `split_unsupported` while a workspace uses one.
+Files stay on the control shard with their index. A moved row is not a
+change: webhooks and extensions hear nothing, `/log` skips it, and its audit
+history goes with it (`/history` asks every shard). The new shard's sequence
+starts above the source's, so a row's `updatedSeq` only goes up. A split
+cannot yet carry vector search, files whose rules attach them to rows, or a
+relation between models that are not placed together, and is refused with
+`split_unsupported` while a workspace uses one.
+
+Some routes answer for the one shard they reach: `/export`, `/import`,
+`/log`, `/metrics`, `/search` and the `/webhooks` routes. Once a workspace has
+several shards they are refused with `shard_required` unless the request
+names one with `?shard=<name>`; `GET /shards` lists them. Moving a workspace
+with several shards to another jurisdiction is refused with
+`move_across_shards` for now.
 
 Reads span shards on their own: the Worker asks every shard a query may
 touch, or only the key's shard when `where` pins the partition key, and merges
@@ -1508,6 +1518,8 @@ usually handles:
 | `moved` | 421 | the rows moved to another shard; the Worker asks again once when it can, and the client retries a write. Socket close code 4421 means the same |
 | `cross_shard_transaction` | 409 | a transaction's rows land on more than one shard; keep them together with `partitionBy`, or write them separately |
 | `partition_key_missing`, `partition_key_immutable` | 400 | a write to a partitioned model without its key, or one changing it |
+| `shard_required` | 409 | the route answers for one shard and the workspace has several; add `?shard=<name>` |
+| `move_across_shards` | 409 | a workspace with several shards cannot move to another jurisdiction yet |
 | `replicated_across_shards` | 409 | a query reads `$users`, which every shard keeps whole, beside another model at the top level; read it alone, or include it from the other model |
 | `paging_across_shards`, `include_across_shards`, `sql_across_shards` | 409 | a read the Worker cannot yet answer across shards: a cursor page, an include between models not placed together, or a named SQL query. Filter on the partition key, or place the models together |
 | `unknown_shard` | 400 | `?shard=` names a shard the workspace's directory does not have; read `/shards` again |

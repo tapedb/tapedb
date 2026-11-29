@@ -403,6 +403,27 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
 }
 
 /**
+ * Routes that answer for the shard they reach: an export, the log, metrics
+ * and the webhook outbox are each one shard's. With several shards, an
+ * answer from the control shard alone would pass for the whole workspace's,
+ * so the caller names the shard.
+ */
+const PER_SHARD_ROUTES: ReadonlySet<string> = new Set(["/export", "/import", "/log", "/metrics", "/webhooks", "/webhooks/deliveries", "/webhooks/retry", "/search"]);
+
+/** A row's audit history, from whichever shard holds the row (and so its history). */
+async function historyFetch(env: Env, request: Request, directory: ShardDirectory): Promise<Response> {
+  const responses = await Promise.all(shardsOf(directory).map((shard) => workspaceStub(env, shard).fetch(stampRequest(request, directory))));
+  const refused = responses.find((response) => !response.ok);
+  if (refused) {
+    await Promise.all(responses.filter((response) => response !== refused).map((response) => response.body?.cancel()));
+    return refused;
+  }
+  const entries: Array<{ seq: number; at: number }> = [];
+  for (const response of responses) entries.push(...((await response.json()) as { data: Array<{ seq: number; at: number }> }).data);
+  return json({ ok: true, data: entries.sort((a, b) => a.seq - b.seq || a.at - b.at) });
+}
+
+/**
  * Splits a shard (ADR 0002, step 4b): `{ shard?, at? }`, the control shard
  * and the middle of its range by default. The shard runs the split itself;
  * asked again after one stopped part-way, it resumes. The Worker first
@@ -737,6 +758,10 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
           if (roomPath === "/move") {
             if (request.method !== "POST") return apiError(405, "method_not_allowed", "Move a workspace with POST.");
             if (role < WORKSPACE_ROLE_LEVELS.OWNER) return apiError(403, "insufficient_role", "Only an owner can move a workspace.");
+            if ((await workerRouter(env).fresh(workspaceId)).ranges.length > 1) {
+              await discardBody(request);
+              return apiError(409, "move_across_shards", "Moving a workspace to another jurisdiction moves one shard, and this workspace has several; a move of every shard is not built yet.");
+            }
             return callRoom(env, workspaceId, "/move/run", { method: "POST", body: request.body, duplex: "half" } as RequestInit, trustedClaim);
           }
 
@@ -798,23 +823,47 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
         const fresh = await workerRouter(env).fresh(workspaceId);
         return json({ ok: true, workspaceId, epoch: fresh.epoch, ranges: fresh.ranges });
       }
-      const directory = await workerRouter(env).directory(workspaceId);
+      const router = workerRouter(env);
+      let directory = await router.directory(workspaceId);
       const pinned = url.searchParams.get("shard");
-      if (pinned !== null) {
+      if (pinned !== null && !shardsOf(directory).includes(pinned)) {
+        // This isolate may still assume one shard; read the stored directory before refusing.
+        directory = await router.fresh(workspaceId);
         if (!shardsOf(directory).includes(pinned)) {
           await discardBody(request);
           return apiError(400, "unknown_shard", `"${pinned}" is not a shard of this workspace (directory epoch ${directory.epoch}); read /shards again.`);
         }
-        return workspaceStub(env, pinned).fetch(stampRequest(forwarded, directory));
       }
 
-      if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
-      if (roomPath === "/query" && request.method === "POST") return queryFetch(env, workspaceId, forwarded, readGraph);
-      if (roomPath === "/sql" && directory.ranges.length > 1) {
-        await discardBody(request);
-        return apiError(409, "sql_across_shards", "A named SQL query reads one shard, and this workspace has several; until SQL across shards ships, use model queries.");
-      }
-      return shardFetch(env, workspaceId, forwarded);
+      const dispatch = async (routed: ShardDirectory): Promise<Response> => {
+        if (pinned !== null) return workspaceStub(env, pinned).fetch(stampRequest(forwarded, routed));
+        if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
+        if (roomPath === "/query" && request.method === "POST") return queryFetch(env, workspaceId, forwarded, readGraph);
+        if (routed.ranges.length > 1) {
+          if (roomPath === "/sql") {
+            await discardBody(request);
+            return apiError(409, "sql_across_shards", "A named SQL query reads one shard, and this workspace has several; until SQL across shards ships, use model queries.");
+          }
+          if (roomPath === "/history" && request.method === "GET") return historyFetch(env, forwarded, routed);
+          if (PER_SHARD_ROUTES.has(roomPath) || roomPath.startsWith("/vector/")) {
+            await discardBody(request);
+            return apiError(409, "shard_required", `${roomPath} answers for one shard, and this workspace has ${shardsOf(routed).length}. Add ?shard=<name> for each shard that GET /shards lists.`);
+          }
+        }
+        return workspaceStub(env, controlShard(routed)).fetch(stampRequest(forwarded, routed));
+      };
+
+      // A shard that answers `moved` knows a newer directory than this
+      // isolate: read it and decide again, since the newer one may route the
+      // request elsewhere or refuse it. Only a request without a body can be
+      // sent twice; the client retries the others.
+      const first = await dispatch(directory);
+      const epoch = movedEpoch(first);
+      if (epoch === null) return first;
+      router.invalidate(workspaceId, epoch);
+      if (forwarded.body !== null) return first;
+      await first.body?.cancel();
+      return dispatch(await router.directory(workspaceId));
     },
   };
 

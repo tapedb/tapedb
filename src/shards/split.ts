@@ -24,9 +24,14 @@
  * reaches every shard (workspace-room.ts). Auth profiles are on every shard,
  * so the new shard gets all of them and the source keeps its own.
  *
- * Not yet carried across: files attached to rows, vector search, webhooks
- * and extensions, the audit log, and relations between rows that are not
- * placed together. A workspace that uses any of them is refused.
+ * A moved row is not a change. Webhooks and extensions hear nothing of it,
+ * the log's readers skip it (`moved`), and its audit history goes with it.
+ * The new shard counts its sequence from above the source's, so a row's
+ * `updatedSeq` only ever goes up.
+ *
+ * Not yet carried across: files attached to rows, vector search, and
+ * relations between rows that are not placed together. A workspace that
+ * uses any of them is refused.
  */
 
 import { appendLogEntry } from "../engine/tx-pipeline";
@@ -172,21 +177,46 @@ export function receiptBatch(sql: SqlExecutor, after: string): Array<{ id: strin
   return sql.all<{ id: string; ops_hash: SqlValue; at: SqlValue }>(`SELECT id, ops_hash, at FROM "_tx_receipts" WHERE id > ? ORDER BY id LIMIT ?`, after, SPLIT_BATCH_ROWS);
 }
 
+export interface AuditRow extends SqlRow {
+  id: string; table_name: string; row_id: string; seq: number; at: number; user_id: string | null; role: number | null; action: string;
+}
+
+export interface SplitBatch {
+  readonly rows: ReadonlyArray<{ table: string; row: SqlRow }>;
+  readonly receipts?: ReadonlyArray<{ id: string; ops_hash: SqlValue; at: SqlValue }>;
+  /** The audit history of rows already copied (`defineTapeDB({ audit: true })`). */
+  readonly audit?: ReadonlyArray<AuditRow>;
+  /**
+   * The source's sequence when the split began. The new shard counts from
+   * above it, so a moved row's `updatedSeq` never goes backwards and its
+   * audit entries, which keep the sequence they were written at, cannot
+   * collide with a later write here.
+   */
+  readonly floor?: number;
+}
+
+/** A moving row is not a change: nothing a write would report is kept for the split's own writes. */
+function forgetSplitWrites(sql: SqlExecutor, seq: number): void {
+  sql.exec(`DELETE FROM "_tx_audit" WHERE seq = ?`, seq);
+  if (sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_webhook_changes'`)) sql.exec(`DELETE FROM "_webhook_changes" WHERE seq = ?`, seq);
+}
+
 /**
- * On the new shard: stores copied rows and receipts as one logged
- * transaction. Rows take this transaction's sequence, so the new shard's
- * subscriptions and history count from its own log; a receipt points at it
- * too, so a retried write is recognised here and answered with a sequence
- * this shard has reached. Copying the same batch again replaces it.
+ * On the new shard: stores copied rows, receipts and audit history as one
+ * logged transaction. Rows take this transaction's sequence, so the new
+ * shard's subscriptions and history count from its own log; a receipt points
+ * at it too, so a retried write is recognised here and answered with a
+ * sequence this shard has reached. Copying the same batch again replaces it.
+ * Ops carry `moved`, so a reader of the log does not report an insert.
  */
-export function acceptRows(
-  sql: SqlExecutor,
-  config: DeploymentConfig,
-  batch: { rows: ReadonlyArray<{ table: string; row: SqlRow }>; receipts?: ReadonlyArray<{ id: string; ops_hash: SqlValue; at: SqlValue }> }
-): number {
+export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: SplitBatch): number {
   const tables = new Set(Object.values(NAMESPACES).map((namespace) => namespace.table));
   return sql.transactionSync(() => {
     sql.exec("PRAGMA defer_foreign_keys = ON");
+    if (batch.floor !== undefined && batch.floor > 0) {
+      sql.exec(`INSERT OR IGNORE INTO "_tx_state" ("id", high_water_seq) VALUES (1, 0)`);
+      sql.exec(`UPDATE "_tx_state" SET high_water_seq = MAX(high_water_seq, ?) WHERE "id" = 1`, batch.floor);
+    }
     const now = Date.now();
     const seq = appendLogEntry(sql, { clientTxId: null, ops: "[]", opsHash: opsHash([]), at: now }, config);
     const log = new LogWriter(sql, seq, config.logPartBytes);
@@ -202,8 +232,17 @@ export function acceptRows(
       const stored: SqlRow = { ...row, updated_seq: seq };
       const columns = Object.keys(stored);
       for (const column of columns) if (!allowed.has(column)) throw new SplitError("invalid_split", `"${table}" has no column "${column}"; the shards run different schemas.`);
-      log.push({ op: "state:row", table, row: stored, created: true });
+      log.push({ op: "state:row", table, row: stored, created: true, moved: true });
       sql.exec(`INSERT OR REPLACE INTO "${table}" (${columns.map((c) => `"${c}"`).join(",")}) VALUES (${columns.map(() => "?").join(",")})`, ...columns.map((c) => stored[c]!));
+    }
+    if (batch.rows.length > 0) {
+      // Recovery replays the rows with capture on, so it is told to forget too.
+      log.push({ op: "state:audit-clear" });
+      forgetSplitWrites(sql, seq);
+    }
+    for (const entry of batch.audit ?? []) {
+      log.push({ op: "state:audit", entry });
+      storeAuditRow(sql, entry);
     }
     for (const receipt of batch.receipts ?? []) {
       sql.exec(`INSERT OR IGNORE INTO "_tx_receipts" (id, seq, ops_hash, at) VALUES (?, ?, ?, ?)`, receipt.id, seq, receipt.ops_hash, receipt.at);
@@ -213,6 +252,19 @@ export function acceptRows(
     forgetCapturedChanges(sql, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) })));
     return seq;
   });
+}
+
+/** One copied audit entry, as stored; also how recovery replays `state:audit`. */
+export function storeAuditRow(sql: { exec(sql: string, ...params: SqlValue[]): unknown }, entry: AuditRow): void {
+  sql.exec(
+    `INSERT OR REPLACE INTO "_tx_audit" (id, table_name, row_id, seq, at, user_id, role, action) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    String(entry.id), String(entry.table_name), String(entry.row_id), Number(entry.seq), Number(entry.at), entry.user_id ?? null, entry.role ?? null, String(entry.action)
+  );
+}
+
+/** The audit history of these rows, for the new shard. */
+export function auditOf(sql: SqlExecutor, rows: ReadonlyArray<{ table: string; id: string }>): AuditRow[] {
+  return rows.flatMap(({ table, id }) => sql.all<AuditRow>(`SELECT id, table_name, row_id, seq, at, user_id, role, action FROM "_tx_audit" WHERE table_name = ? AND row_id = ? ORDER BY seq`, table, id));
 }
 
 /**
@@ -235,9 +287,12 @@ export function dropRows(sql: SqlExecutor, config: DeploymentConfig, rows: Reado
     log.push({ op: "state:begin" });
     // Children before parents.
     for (const { table, id } of [...rows].reverse()) {
-      log.push({ op: "state:delete", table, id });
+      log.push({ op: "state:delete", table, id, moved: true });
       sql.exec(`DELETE FROM "${table}" WHERE id = ?`, id);
+      // The row's audit history went with it to the new shard.
+      sql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, id);
     }
+    if (sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_webhook_changes'`)) sql.exec(`DELETE FROM "_webhook_changes" WHERE seq = ?`, seq);
     log.push({ op: "state:end" });
     log.close();
     forgetCapturedChanges(sql, rows);

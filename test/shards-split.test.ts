@@ -37,7 +37,7 @@ const app = defineTapeDB({
 
 type Room = InstanceType<typeof app.WorkspaceRoom>;
 
-function harness(worker = app, extraEnv: Record<string, unknown> = {}) {
+function harness(worker = app, extraEnv: Record<string, unknown> = {}, roomOptions: Record<string, unknown> = {}) {
   const data = new FakeR2Bucket();
   const rooms = new Map<string, { context: FakeRoomContext; room: Room; db: Database }>();
   const hooks: { beforeAccept?: (shard: string) => void } = {};
@@ -46,7 +46,7 @@ function harness(worker = app, extraEnv: Record<string, unknown> = {}) {
     if (entry === undefined) {
       const db = new Database(":memory:");
       const context = new FakeRoomContext(db, name);
-      entry = { context, db, room: new worker.WorkspaceRoom(context as never, env as never) as Room };
+      entry = { context, db, room: new worker.WorkspaceRoom(context as never, env as never, roomOptions as never) as Room };
       rooms.set(name, entry);
     }
     return entry;
@@ -74,8 +74,8 @@ function harness(worker = app, extraEnv: Record<string, unknown> = {}) {
       }),
     },
   } as never;
-  const call = async (path: string, body?: unknown, level: number = WORKSPACE_ROLE_LEVELS.MEMBER, method?: string) => {
-    const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: level });
+  const call = async (path: string, body?: unknown, level: number = WORKSPACE_ROLE_LEVELS.MEMBER, method?: string, sub = "u") => {
+    const { token } = await signRoleClaim(SECRET, { sub, workspaceId: WS, role: level });
     return worker.worker.fetch(
       new Request(`https://tapedb.test/engine/workspaces/${WS}${path}`, {
         method: method ?? (body === undefined ? "GET" : "POST"),
@@ -278,6 +278,97 @@ describe("what a split carries", () => {
     for (const post of posts.data.post) expect(["Ann", "Bob"]).toContain(post.author?.name);
     const mixed = await h.call("/query", { query: { $users: {}, post: {} } });
     expect(((await mixed.json()) as { error: { code: string } }).error.code).toBe("replicated_across_shards");
+  });
+});
+
+describe("a moved row is not a change", () => {
+  afterEach(() => useStoredDirectorySource());
+  const upperKey = roomKeys.find((key) => hashKey(key) >= HASH_SPACE / 2)!;
+  const messages = { message: model({ room: t.string(), body: t.string(), n: t.number() }).partitionBy("room").access(anyone) };
+
+  test("its audit history goes with it, without an entry for the move, and survives recovery", async () => {
+    useStoredDirectorySource();
+    const audited = defineTapeDB({ schema: schema(messages), audit: true });
+    const h = harness(audited as never);
+    const write = (ops: unknown[], sub: string) => h.call("/transact", { txId: crypto.randomUUID(), ops }, WORKSPACE_ROLE_LEVELS.MEMBER, "POST", sub);
+    for (let i = 0; i < 12; i++) await write([{ op: "insert", namespace: "message", id: `a${i}`, key: roomKeys[i]!, values: { room: roomKeys[i]!, body: "b", n: i } }], "alice");
+    const id = `a${roomKeys.indexOf(upperKey)}`;
+    expect((await write([{ op: "update", namespace: "message", id, key: upperKey, values: { body: "edited" } }], "bob")).status).toBe(200);
+    const history = async () => ((await (await h.call(`/history?model=message&id=${id}`, undefined, WORKSPACE_ROLE_LEVELS.ADMIN)).json()) as { data: Array<{ sub: string | null; action: string; seq: number }> }).data;
+    const before = await history();
+    expect(before.map((e) => [e.sub, e.action])).toEqual([["alice", "insert"], ["bob", "update"]]);
+    const sourceSeq = (h.rooms.get(WS)!.db.query("SELECT high_water_seq AS seq FROM _tx_state").get() as { seq: number }).seq;
+
+    expect((await h.split()).status).toBe(200);
+    const name = shardName(WS, 1);
+    expect(await history()).toEqual(before);
+    expect(h.rooms.get(WS)!.db.query("SELECT COUNT(*) AS n FROM _tx_audit WHERE row_id = ?").get(id)).toEqual({ n: 0 });
+    expect(h.rooms.get(name)!.db.query("SELECT COUNT(*) AS n FROM _tx_audit WHERE user_id IS NULL").get()).toEqual({ n: 0 });
+    expect(h.rooms.get(WS)!.db.query("SELECT COUNT(*) AS n FROM _tx_audit WHERE action = 'delete'").get()).toEqual({ n: 0 });
+
+    // The new shard counts from above the source, so the row's sequence went up.
+    const moved = h.rooms.get(name)!.db.query("SELECT updated_seq AS seq FROM message WHERE id = ?").get(id) as { seq: number };
+    expect(moved.seq).toBeGreaterThan(sourceSeq);
+    expect((await write([{ op: "update", namespace: "message", id, key: upperKey, values: { body: "again" } }], "cy")).status).toBe(200);
+    const after = await history();
+    expect(after.map((e) => e.sub)).toEqual(["alice", "bob", "cy"]);
+    expect(after[2]!.seq).toBeGreaterThan(after[1]!.seq);
+
+    for (const entry of h.rooms.values()) await entry.room.alarm();
+    h.rooms.delete(name);
+    const reborn = h.open(name);
+    await reborn.context.ready;
+    for (let i = 0; i < 20 && (h.rooms.get(name)!.db.query("SELECT COUNT(*) AS n FROM message").get() as { n: number }).n === 0; i++) await reborn.room.alarm();
+    expect(await history()).toEqual(after);
+  });
+
+  test("webhooks hear nothing of the move, and the log's readers skip it", async () => {
+    useStoredDirectorySource();
+    const sent: unknown[] = [];
+    const hooked = defineTapeDB({ schema: schema(messages), webhooks: [{ url: "https://consumer.test/hook", events: ["create", "update", "delete"], secret: "webhook-signing-secret-of-32-chars-xx" }] });
+    const h = harness(hooked as never, { TAPEDB_KEY_SECRET: "split-webhook-key-secret-at-least-32-chars" }, { webhookTransport: async (request: unknown) => { sent.push(request); return { ok: true, status: 200 }; } });
+    for (let i = 0; i < 12; i++) await h.insert(`w${i}`, roomKeys[i]!, i);
+    for (const entry of h.rooms.values()) await entry.room.alarm();
+    const outbox = (name: string) => { try { return (h.rooms.get(name)!.db.query("SELECT COUNT(*) AS n FROM _webhook_outbox").get() as { n: number }).n; } catch { return 0; } };
+    const changes = (name: string) => { try { return (h.rooms.get(name)!.db.query("SELECT COUNT(*) AS n FROM _webhook_changes").get() as { n: number }).n; } catch { return 0; } };
+    const before = { outbox: outbox(WS), sent: sent.length };
+    expect(before.outbox).toBe(12);
+
+    expect((await h.split()).status).toBe(200);
+    for (const entry of h.rooms.values()) await entry.room.alarm();
+    expect(outbox(WS)).toBe(before.outbox);
+    expect(outbox(shardName(WS, 1))).toBe(0);
+    expect(changes(WS) + changes(shardName(WS, 1))).toBe(0);
+    expect(sent.length).toBe(before.sent);
+
+    // A write after the split is reported by the shard that took it.
+    expect((await h.insert("later", upperKey, 99)).status).toBe(200);
+    expect(outbox(shardName(WS, 1))).toBe(1);
+
+    for (const shard of [WS, shardName(WS, 1)]) {
+      const log = await (await h.call(`/log?shard=${shard}&since=0`, undefined, WORKSPACE_ROLE_LEVELS.OWNER)).text();
+      expect(log).not.toContain('"delete"');
+      if (shard !== WS) expect((JSON.parse(log) as { data: { entries: Array<{ ops: Array<{ id: string }> }> } }).data.entries.flatMap((e) => e.ops.map((op) => op.id))).toEqual(["later"]);
+    }
+  });
+
+  test("routes that answer for one shard ask which, and a new isolate finds a named shard", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 12; i++) await h.insert(`e${i}`, roomKeys[i]!, i);
+    expect((await h.call("/export", undefined, WORKSPACE_ROLE_LEVELS.OWNER)).status).toBe(200);
+    expect((await h.split()).status).toBe(200);
+    // A fresh isolate assumes one shard; the control shard's fence corrects it before the route is chosen.
+    useStoredDirectorySource();
+    const refused = await h.call("/export", undefined, WORKSPACE_ROLE_LEVELS.OWNER);
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("shard_required");
+    useStoredDirectorySource();
+    const one = await h.call(`/export?shard=${shardName(WS, 1)}`, undefined, WORKSPACE_ROLE_LEVELS.OWNER);
+    expect(one.status).toBe(200);
+    expect((await one.text()).split("\n").filter((line) => line.includes('"type":"row"')).length).toBe(h.rowsOn(shardName(WS, 1)).length);
+    const move = await h.call("/move", { to: "eu" }, WORKSPACE_ROLE_LEVELS.OWNER);
+    expect(((await move.json()) as { error: { code: string } }).error.code).toBe("move_across_shards");
   });
 });
 

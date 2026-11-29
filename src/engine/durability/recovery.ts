@@ -12,6 +12,7 @@
  * therefore safe.
  */
 
+import { storeAuditRow, type AuditRow } from "../../shards/split";
 import { defaultDeploymentConfig, type DeploymentConfig } from "../config";
 import { applyFileOps, isFileOpList } from "../file-index";
 import {
@@ -942,6 +943,15 @@ function replayLine(
         const changes = changesAfter(line.schemaVersion), table = evolveTable(raw.table, changes);
         if (typeof raw.id !== "string") throw new Error("Invalid state deletion.");
         if (table && namespaceTables().includes(table)) txSql.exec(`DELETE FROM "${table}" WHERE id = ? AND updated_seq <= ?`, raw.id, line.seq);
+        // A row a split moved away took its audit history with it.
+        if (table && (raw as { moved?: boolean }).moved === true) txSql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, raw.id);
+        continue;
+      }
+      // A split's copied rows are not writes to audit (src/shards/split.ts).
+      if (raw.op === "state:audit-clear") { txSql.exec(`DELETE FROM "_tx_audit" WHERE seq = ?`, line.seq); continue; }
+      if (raw.op === "state:audit") {
+        const entry = (raw as unknown as { entry?: AuditRow }).entry;
+        if (entry && typeof entry.id === "string") storeAuditRow(txSql, entry);
         continue;
       }
       if (raw.op !== "import:row" && raw.op !== "state:row") continue;
