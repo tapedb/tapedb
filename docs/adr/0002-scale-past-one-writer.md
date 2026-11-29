@@ -408,3 +408,37 @@ any shard name.
 Not yet: the copy is proportional to the shard's rows and holds writes for
 its length. A split taken from the tape instead, with writes held only for
 the tail, is the online split of phase 3.
+
+**Phase 1, step 4c-1: personal fields, erasure and auth profiles across
+shards (2026-11-29).** Most apps have auth, and `$users` has personal
+fields, so these two decide whether a real app can split at all.
+
+- **Personal fields** move as the ciphertext they are stored as. A subject's
+  key is the workspace's (`keys/<workspace>/…` in R2, sealed with the
+  workspace id in the AAD), so the new shard opens it. The split clears its
+  own rows from `_personal_changes`, since they are already logged as stored.
+- **Erasure** deletes the subject's key once, which makes the ciphertext on
+  every shard unreadable. But each shard also holds keys and plaintext in
+  memory. So `DELETE /subjects/:id` and `eraseAuthSubject` erase on the
+  control shard and then call `eraseSubjectOnShard` on every shard in the
+  directory, read from R2 at that moment. If any shard fails, the whole
+  erasure fails, so its caller (the auth server's durable erasure job, or
+  the owner) asks again. A test that leaves out the fan-out fails: the new
+  shard still shows the erased name from memory.
+- **Auth profiles** are the first replicated model (`REPLICATED_MODELS`).
+  Every shard keeps all of them:
+  - A split copies the table whole and the source keeps its own.
+  - `syncAuthUsers` on the control shard writes to every shard.
+  - A relation to `$users` counts as placed together, so a post on any shard
+    includes its author from its own copy.
+  - A read of `$users` goes to the control shard alone.
+  - A query that reads `$users` beside another model at the top level is
+    refused (`replicated_across_shards`), since a merge would count every
+    profile once per shard.
+- **Files** stay on the control shard with their index, which every file
+  route reaches, so a split no longer refuses a workspace for having files.
+  It still refuses files whose rules attach them to rows, because those
+  rules read the row on the control shard.
+
+Still refused, for 4c-2: vector search, webhooks and extensions, the audit
+log, and relations between models that are not placed together.
