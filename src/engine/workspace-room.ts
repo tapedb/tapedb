@@ -3279,20 +3279,41 @@ export class WorkspaceRoom extends DurableObject<Env> {
       return apiError(403, "insufficient_role", "Only an owner can erase a workspace.");
     }
 
-    this.erased = true;
-    this.erasurePending = true;
-    if (this.invalidationTimer !== null) clearTimeout(this.invalidationTimer);
-    this.invalidationTimer = null;
-    this.pendingInvalidationNamespaces.clear();
-    for (const ws of this.ctx.getWebSockets()) this.closeSocket(ws, 4410, "workspace erased");
     try {
-      const erased = await this.finishErase();
+      const erased = await this.eraseNow();
       return json({ ok: true, erased });
     } catch (error) {
       // Keep the durable intent and refuse new work until cleanup succeeds.
       await this.ctx.storage.setAlarm(Date.now() + DURABILITY_ALARM_DELAY_MS);
       console.error("workspace_erase_failed", { workspaceId: this.workspaceId, error: String(error) });
       return apiError(500, "erase_failed", `Erasing did not finish (${errorMessage(error)}); call it again.`);
+    }
+  }
+
+  /** Stops serving, then erases; a failure leaves the intent standing for the next call or alarm. */
+  private eraseNow(): Promise<{ historyObjects: number; files: number }> {
+    this.erased = true;
+    this.erasurePending = true;
+    if (this.invalidationTimer !== null) clearTimeout(this.invalidationTimer);
+    this.invalidationTimer = null;
+    this.pendingInvalidationNamespaces.clear();
+    for (const ws of this.ctx.getWebSockets()) this.closeSocket(ws, 4410, "workspace erased");
+    return this.finishErase();
+  }
+
+  /**
+   * Trusted RPC only, from the control shard erasing the workspace: erases
+   * this shard's rows and its own log and snapshots. Asked again, it answers
+   * once the erase is finished.
+   */
+  async eraseShard(): Promise<void> {
+    if (!(await this.bootAgain())) throw new Error("The shard could not read its state from storage.");
+    if (this.erased && !this.erasurePending) return;
+    try {
+      await this.eraseNow();
+    } catch (error) {
+      await this.ctx.storage.setAlarm(Date.now() + DURABILITY_ALARM_DELAY_MS);
+      throw error;
     }
   }
 
@@ -3317,15 +3338,26 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // so a batch already in flight finishes and nothing starts after it. A
     // purge that cannot write its marker throws, and the erase stops here
     // rather than deleting data it could not finish erasing from the index.
-    const vectorPurge = await this.beginVectorPurge();
+    // Only the control shard erases what is the workspace's rather than a
+    // shard's: the vector index, personal keys, files and the directory.
+    const control = parseShardName(this.ctx.id.name ?? "")?.shard === 0;
+    const vectorPurge = control ? await this.beginVectorPurge() : null;
 
     const workspaceId = this.workspaceId;
-    await this.roomEnv.DATA.delete(manifestKey(workspaceId));
-    const history = (await listAllR2(this.roomEnv.DATA, `${workspacePrefix(workspaceId)}/`)).map(object => object.key);
+    if (control) {
+      // Every other shard first, while the directory that names them is
+      // still stored: each wipes its rows and its own objects. If one fails
+      // the erase stops here and is asked again; this shard's deletes, which
+      // take the directory with them, come only after all of them finished.
+      for (const shard of await this.otherShards(true)) await this.shardStub(shard).eraseShard();
+    }
+    const storageId = this.storageId;
+    await this.roomEnv.DATA.delete(manifestKey(storageId));
+    const history = (await listAllR2(this.roomEnv.DATA, `${workspacePrefix(storageId)}/`)).map(object => object.key);
     await deleteR2Keys(this.roomEnv.DATA, history);
-    await deleteR2Keys(this.roomEnv.DATA, (await listAllR2(this.roomEnv.DATA, personalKeyPrefix(workspaceId))).map(object => object.key));
-    const files = this.roomEnv.FILES ? (await listAllR2(this.roomEnv.FILES, filesPrefix(workspaceId))).map(object => object.key) : [];
-    if (this.roomEnv.FILES) await deleteR2Keys(this.roomEnv.FILES, files);
+    if (control) await deleteR2Keys(this.roomEnv.DATA, (await listAllR2(this.roomEnv.DATA, personalKeyPrefix(workspaceId))).map(object => object.key));
+    const files = control && this.roomEnv.FILES ? (await listAllR2(this.roomEnv.FILES, filesPrefix(workspaceId))).map(object => object.key) : [];
+    if (control && this.roomEnv.FILES) await deleteR2Keys(this.roomEnv.FILES, files);
     await this.ctx.storage.deleteAlarm();
     // Clear application/engine tables and install the tombstone in ONE SQLite
     // transaction. deleteAll followed by CREATE leaves a crash window.

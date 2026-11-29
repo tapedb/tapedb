@@ -372,6 +372,44 @@ describe("a moved row is not a change", () => {
   });
 });
 
+describe("erasing a workspace with several shards", () => {
+  afterEach(() => useStoredDirectorySource());
+
+  test("wipes every shard's rows and objects, and resumes when a shard failed", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 30; i++) await h.insert(`z${i}`, `key-${i}`, i);
+    expect((await h.split()).status).toBe(200);
+    expect((await h.split({ shard: shardName(WS, 1) })).status).toBe(200);
+    for (const entry of h.rooms.values()) await entry.room.alarm();
+    const names = [WS, shardName(WS, 1), shardName(WS, 2)];
+    for (const name of names) expect([...h.data.objects.keys()].some((key) => key.startsWith(name === WS ? `ws/${WS}/log/` : `ws/${WS}/s/${name.split(".s")[1]}/`))).toBe(true);
+    const tables = (name: string) => (h.rooms.get(name)!.db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'message'").all()).length;
+
+    // The second shard fails once: nothing of the control shard is deleted yet.
+    const last = h.rooms.get(shardName(WS, 2))!.room as unknown as { eraseShard(): Promise<void> };
+    const real = last.eraseShard.bind(last);
+    let fail = true;
+    last.eraseShard = async () => { if (fail) throw new Error("shard unavailable"); return real(); };
+    const first = await h.call("/", undefined, WORKSPACE_ROLE_LEVELS.OWNER, "DELETE");
+    expect(first.status).toBe(500);
+    expect(tables(WS)).toBe(1);
+    expect(await readStoredDirectory(h.data as never, WS)).not.toBeNull();
+
+    fail = false;
+    const second = await h.call("/", undefined, WORKSPACE_ROLE_LEVELS.OWNER, "DELETE");
+    expect(second.status).toBe(200);
+    for (const name of names) expect(tables(name)).toBe(0);
+    expect([...h.data.objects.keys()].filter((key) => key.startsWith(`ws/${WS}/`))).toEqual([]);
+
+    // No shard writes anything back, and each answers that it is gone.
+    for (const entry of h.rooms.values()) await entry.room.alarm();
+    expect([...h.data.objects.keys()].filter((key) => key.startsWith(`ws/${WS}/`))).toEqual([]);
+    for (const name of names.slice(1)) expect((await h.call(`/status?shard=${name}`)).status).toBeGreaterThanOrEqual(400);
+    expect((await h.call("/query", { query: { message: {} } })).status).toBe(410);
+  });
+});
+
 describe("what a split cannot carry yet", () => {
   test("a relation between rows that may live on different shards", async () => {
     const linked = defineTapeDB({

@@ -476,3 +476,17 @@ Still refused: vector search (4c-3), files whose rules attach them to rows,
 and relations between models not placed together. Still open for step 5:
 erasing a whole workspace reaches only the control shard's SQLite, though it
 deletes every shard's objects in R2.
+
+**Phase 1, step 5a: erasing a workspace reaches every shard (2026-11-29).**
+`DELETE /engine/workspaces/<id>` reaches the control shard, which now asks
+every other shard in the stored directory to erase itself (`eraseShard`)
+before it deletes anything of its own. A shard wipes its SQLite to a
+tombstone and deletes its own log and snapshots under `ws/<id>/s/<n>/`. The
+control shard then deletes the rest: its log, the directory, personal keys,
+files and the vector index. The order matters: the directory names the
+shards, so it goes last, and a shard that fails stops the erase before the
+control shard has deleted anything. The intent is durable on each shard, so
+asking again, or the alarm, finishes it. Before this, the other shards kept
+their rows in SQLite and would have shipped new log segments after the
+erase. Left for step 5: moving a workspace with several shards, and one
+call for `/export` across shards.
