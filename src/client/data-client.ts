@@ -17,6 +17,7 @@ import { createOutbox, indexedDbAvailable, scopedOutboxName, type Outbox } from 
 import { applyOptimisticOps, applyQueryDiff, certainMatches } from "./query-cache";
 import { QuerySocket, type WebSocketFactory } from "./socket";
 import { ClaimRefusedError, asClaimRefused } from "./claim-refused";
+import { MOVED_CODE } from "../shards/moved";
 import { cloneJson, stableStringify } from "./stable";
 import type {
   DataClient,
@@ -343,7 +344,8 @@ function isServerError(error: unknown): error is ServerError {
  * refused and can be dropped.
  */
 function isRetryableServerError(error: ServerError): boolean {
-  if (error.status === 408 || error.status === 429 || error.code === "workspace_moving") return true;
+  // `moved`: the rows went to another shard; the next attempt is routed there.
+  if (error.status === 408 || error.status === 429 || error.code === "workspace_moving" || error.code === MOVED_CODE) return true;
   return error.status >= 500;
 }
 

@@ -243,3 +243,22 @@ released, splits happen under load, and the p99 hold latency is published in
 The "One writer per workspace" entry in `LIMITATIONS.md` and the website's
 Design & limits page change when phase 3 ships, not before: until then it is
 still true.
+
+## Progress
+
+**Phase 0, the shard seam (2026-11-29).** `src/shards/` holds the directory
+(hash ranges to shards, with an epoch), the router (directories cached per
+isolate, refreshed on `moved`) and the `moved` answer (HTTP 421, socket close
+4421). The Worker sends workspace traffic through the router, and follows one
+`moved` for a request without a body; a streamed body is not sent twice, so
+its `moved` goes back to the client, which retries it like any retryable
+answer. A socket closed as moved reconnects without backing off. Every
+workspace still has one shard named after itself, so each request reaches the
+object it reached before. `test/shards.test.ts` and
+`test/shards-worker.test.ts` cover it; the suite and `test:e2e` are unchanged.
+
+Still addressed straight to the workspace's object, which is right while it
+has one shard and must go through the router before any workspace gets a
+second: subject erasure (`src/auth/erasure.ts`), the auth server's workspace
+calls (`src/auth/server.ts`), and the room calling itself during a move
+(`src/engine/workspace-room.ts`). Erasure must then reach every shard.
