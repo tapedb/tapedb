@@ -43,6 +43,7 @@ import type { Env } from "../types";
 import { sendToShard, workerRouter } from "../shards/router";
 import { RouteError, shardForOps, type Placements } from "../shards/route-tx";
 import { movedEpoch } from "../shards/moved";
+import { ReadRouteError, checkReadAcrossShards, mergeAnswers, shardDocument, shardsForQuery, type ReadGraph, type ShardAnswer } from "../shards/read-fanout";
 import {
   authenticateEngineRequest,
   ClaimError,
@@ -310,6 +311,41 @@ function shardFetch(env: Env, workspaceId: string, request: Request): Promise<Re
 }
 
 /**
+ * A one-off read. With one shard it goes on unread, as it always did. With
+ * several, the Worker sends it to the shards it may touch and merges their
+ * answers into the one a single shard would give (read-fanout.ts).
+ */
+async function queryFetch(env: Env, workspaceId: string, request: Request, graph: ReadGraph): Promise<Response> {
+  const directory = await workerRouter().directory(workspaceId);
+  if (directory.ranges.length === 1) return shardFetch(env, workspaceId, request);
+  const body = await request.text();
+  let document: Record<string, Record<string, unknown>>;
+  try {
+    const parsed = JSON.parse(body) as { query?: unknown };
+    if (typeof parsed.query !== "object" || parsed.query === null || Array.isArray(parsed.query)) return apiError(400, "invalid_envelope", 'Query request body requires a "query" object.');
+    document = parsed.query as Record<string, Record<string, unknown>>;
+    checkReadAcrossShards(graph, document);
+  } catch (error) {
+    if (error instanceof ReadRouteError) return apiError(409, error.code, error.message);
+    return apiError(400, "invalid_envelope", "Request body must be valid JSON.");
+  }
+  const shards = shardsForQuery(directory, graph, document);
+  const ask = (shard: string, payload: string) => workspaceStub(env, shard).fetch(new Request(request.url, { method: "POST", headers: request.headers, body: payload }));
+  if (shards.length === 1) return ask(shards[0]!, body);
+  const payload = JSON.stringify({ query: shardDocument(document) });
+  const responses = await Promise.all(shards.map((shard) => ask(shard, payload)));
+  const answers: ShardAnswer[] = [];
+  for (const response of responses) {
+    // A refusal from any shard (a rule, a bad query, a moved range) is the answer.
+    if (!response.ok) return response;
+    const answer = (await response.json()) as { ok?: boolean } & ShardAnswer;
+    if (answer.ok !== true) return json(answer, 400);
+    answers.push(answer);
+  }
+  return json({ ok: true, ...mergeAnswers(document, answers) });
+}
+
+/**
  * A transaction, sent to the shard its rows live on. With one shard it goes
  * on unread, as it always did. With several, the Worker reads the ops, finds
  * the one shard they all land on, and refuses a transaction that spans
@@ -451,6 +487,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
   // schema from before partitionBy has no graph entry for it: placed by id.
   const graph = (schema as { graph?: Record<string, { partitionColumn?: string }> }).graph ?? {};
   const placements: Placements = Object.fromEntries(Object.entries(graph).map(([key, info]) => [key, { partitionColumn: info.partitionColumn ?? "id" }]));
+  const readGraph = Object.fromEntries(Object.entries(graph).map(([key, info]) => [key, { partitionColumn: info.partitionColumn ?? "id", relations: (info as { relations?: ReadGraph[string]["relations"] }).relations ?? {} }])) as ReadGraph;
 
   // One schema per Worker instance. Installed at module evaluation, before any
   // request or Durable Object is constructed.
@@ -691,6 +728,11 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       if (trustedClaim !== null) forwarded.headers.set(TRUSTED_CLAIM_HEADER, trustedClaim);
 
       if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
+      if (roomPath === "/query" && request.method === "POST") return queryFetch(env, workspaceId, forwarded, readGraph);
+      if (roomPath === "/sql" && (await workerRouter().directory(workspaceId)).ranges.length > 1) {
+        await discardBody(request);
+        return apiError(409, "sql_across_shards", "A named SQL query reads one shard, and this workspace has several; until SQL across shards ships, use model queries.");
+      }
       return shardFetch(env, workspaceId, forwarded);
     },
   };
