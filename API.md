@@ -401,9 +401,14 @@ What follows from the pools:
   written only by the engine and readable by admins. A split leaves them on
   the shard that holds them. `GET /metrics` counts `stock.borrowed` and
   `stock.given`.
-- Not done yet: an export of a workspace with several shards lists each
-  shard's `$stock` rows as they are, and an import does not put them back
-  together; deleting a row leaves its pools on the other shards.
+- An export carries each quantity whole, in its row, and leaves the pools
+  out, so an import into any workspace starts with the quantity in the row.
+  An amount that moves between shards while the export runs can be counted
+  twice or not at all: a quantity is exact when nothing sells during the
+  export.
+- Deleting a row removes its pools on every shard. A row removed by
+  `deleteMany` or a cascade leaves them; they hold nothing anyone can read,
+  and an export leaves them out.
 
 A `Query` is awaitable, and live through `subscribe(listener)`, which receives
 a `LiveState` (`{ data, isLoading, error }`) and returns an unsubscribe

@@ -1251,10 +1251,13 @@
           "syncAuthUsers": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
           "syncAuthUsersOnShard": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
           "txPrepare": "(part: TxPart) => Promise<TxVote>",
+          "stockDrop": "(rows: Array<{ model: string; row: string; }>) => Promise<void>",
           "stockRefilled": "(keys: string[]) => Promise<void>",
           "stockGive": "(input: { namespace: string; id: string; field: string; need: number; to: string; }) => Promise<StockGift>",
           "stockAccept": "(input: { namespace: string; id: string; field: string; amount: number; transferId: string; }) => Promise<boolean>",
           "stockSettle": "(transferId: string) => Promise<void>",
+          "stockLedger": "() => Promise<StockLedger>",
+          "stockAccepted": "(ids: string[]) => Promise<string[]>",
           "txDecide": "(part: TxPart) => Promise<TxVote>",
           "txCommit": "(txId: string) => Promise<TxVote>",
           "txAbort": "(txId: string, attempt: string) => Promise<void>",
@@ -2540,6 +2543,13 @@
           "amount": "number",
           "transferId": "string | undefined",
           "known": "boolean"
+        }
+      },
+      "StockLedger (src/engine/workspace-room.ts)": {
+        "kind": "interface",
+        "shape": {
+          "pools": "{ model: string; row: string; field: string; amount: number; }[]",
+          "flying": "{ id: string; model: string; row: string; field: string; amount: number; to: string; }[]"
         }
       },
       "StorageFetch (src/client/storage-client.ts)": {

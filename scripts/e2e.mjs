@@ -774,6 +774,9 @@ export default schema({
     assert.equal(lines[0].shards, 4);
     assert.equal(lines.filter((line) => line.type === "row" && line.model === "account").length, 370);
     assert.equal(lines.at(-1).consistent, true);
+    // The quantity is carried whole in its row, and the shards' pools are not exported.
+    assert.equal(lines.find((line) => line.type === "row" && line.model === "show").data.seats, 0);
+    assert.equal(lines.some((line) => line.model === "$stock"), false);
     db.$close();
     console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), one export`);
   } catch (error) {

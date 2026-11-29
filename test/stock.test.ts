@@ -88,6 +88,16 @@ async function harness(directory?: ShardDirectory) {
     const response = await app.worker.fetch(new Request(`https://tapedb.test/engine/workspaces/${WS}/shards/split`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }), env, {} as ExecutionContext);
     return (await response.json()) as { ok: boolean; epoch?: number };
   };
+  const exported = async () => {
+    const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.OWNER });
+    const response = await app.worker.fetch(new Request(`https://tapedb.test/engine/workspaces/${WS}/export`, { headers: { authorization: `Bearer ${token}` } }), env, {} as ExecutionContext);
+    return (await response.text()).split("\n").filter(Boolean).map((line) => JSON.parse(line) as { type: string; model?: string; data?: Record<string, unknown>; models?: string[]; counts?: Record<string, number> });
+  };
+  const importLines = async (body: string) => {
+    const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.OWNER });
+    const response = await app.worker.fetch(new Request(`https://tapedb.test/engine/workspaces/${WS}/import`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/x-ndjson" }, body }), env, {} as ExecutionContext);
+    return { status: response.status, text: await response.text() };
+  };
   const one = (shard: string, sql: string, ...args: string[]) => {
     try { return (rooms.get(shard)?.db.query(sql).get(...args) as { v: number | null } | null)?.v ?? null; } catch { return null; }
   };
@@ -103,7 +113,7 @@ async function harness(directory?: ShardDirectory) {
   const orders = () => [...rooms.keys()].reduce((n, shard) => n + (one(shard, `SELECT COUNT(*) AS v FROM "order"`) ?? 0), 0);
   const take = (event: string, by = -1) => ({ op: "adjust", namespace: "event", id: event, field: "seats", by });
   const buy = (event: string, order: string) => transact([{ op: "insert", namespace: "order", id: order, values: { buyer: "u", eventId: event } }, take(event)]);
-  return { transact, rooms, open, hooks, held, orders, take, buy, left, split };
+  return { transact, rooms, open, hooks, held, orders, take, buy, left, split, exported, importLines };
 }
 
 afterEach(() => useStoredDirectorySource());
@@ -306,6 +316,54 @@ describe("t.stock() across shards", () => {
     expect(h.rooms.get(moved)?.db.query("SELECT seats FROM event WHERE id = ?").get(event)).toEqual({ seats: 3 });
     expect(await h.left(event)).toEqual({ left: 3, moving: 0 });
     expect((await h.buy(event, stays("after"))).status).toBe(200);
+    expect(await h.left(event)).toEqual({ left: 2, moving: 0 });
+  });
+
+  test("an export carries each quantity whole in its row, and no pools; the import is the quantity", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "show");
+    const other = idOn(3, "other");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 40 } }]);
+    await h.transact([{ op: "insert", namespace: "event", id: other, values: { name: "Other", seats: 7 } }]);
+    for (const [index, label] of [[1, "a"], [2, "b"], [2, "c"], [3, "d"]] as const) expect((await h.buy(event, idOn(index, label))).status).toBe(200);
+    // One amount is left in flight: given, never confirmed.
+    const room = h.open(shards[1]!).room as never as { stockAccept: unknown };
+    const accept = h.open(shards[1]!).room.stockAccept.bind(h.open(shards[1]!).room);
+    room.stockAccept = async () => false;
+    expect((await h.buy(other, idOn(1, "e"))).code).toBe("bound_exceeded");
+    room.stockAccept = accept;
+    expect(h.held(event).total).toBe(36);
+    expect(h.held(other)).toMatchObject({ total: 7 });
+    expect(h.held(other).flying.reduce((x, y) => x + y, 0)).toBe(3);
+
+    const lines = await h.exported();
+    const rows = lines.filter((line) => line.type === "row" && line.model === "event");
+    expect(Object.fromEntries(rows.map((row) => [row.data!.id, row.data!.seats]))).toEqual({ [event]: 36, [other]: 7 });
+    expect(lines.some((line) => line.model === "$stock")).toBe(false);
+    expect(lines[0]!.models).not.toContain("$stock");
+    expect(lines.at(-1)!.counts!.event).toBe(2);
+    expect(lines.at(-1)!.counts!.$stock).toBeUndefined();
+
+    // Read into one shard, the quantity is all in the row.
+    const single = await harness();
+    const imported = await single.importLines(lines.map((line) => JSON.stringify(line)).join("\n"));
+    expect(imported.status).toBe(200);
+    expect(await single.left(event)).toEqual({ left: 36, moving: 0 });
+    expect(await single.left(other)).toEqual({ left: 7, moving: 0 });
+  });
+
+  test("deleting a row removes its pools on every shard", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "show");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 20 } }]);
+    for (const index of [1, 2, 3]) expect((await h.buy(event, idOn(index, "x"))).status).toBe(200);
+    expect(h.held(event).pools.filter((n) => n > 0).length).toBe(3);
+    expect((await h.transact([{ op: "delete", namespace: "event", id: event }])).status).toBe(200);
+    expect(h.held(event).total).toBe(0);
+    for (const shard of h.rooms.keys()) expect(h.rooms.get(shard)!.db.query(`SELECT COUNT(*) AS n FROM tapedb_stock WHERE "row" = ?`).get(event)).toEqual({ n: 0 });
+    expect(await h.left(event)).toBe("not_found");
+    // The same id made again starts from what it is given, not from old pools.
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Again", seats: 2 } }]);
     expect(await h.left(event)).toEqual({ left: 2, moving: 0 });
   });
 
