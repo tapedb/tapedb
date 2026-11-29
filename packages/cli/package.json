@@ -2,6 +2,18 @@
   "name": "@tapedb/cli",
   "version": "0.5.4",
   "description": "The tapedb command line: npx @tapedb/cli init, dev, deploy.",
+  "keywords": [
+    "tapedb",
+    "cloudflare",
+    "cloudflare-workers",
+    "durable-objects",
+    "typescript",
+    "cli",
+    "database",
+    "migrations",
+    "wrangler",
+    "orm"
+  ],
   "type": "module",
   "bin": {
     "tapedb-cli": "bin.mjs"

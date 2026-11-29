@@ -2,6 +2,19 @@
   "name": "@tapedb/react-native",
   "version": "0.5.4",
   "description": "React Native bindings for tapedb: the hooks, plus a durable AsyncStorage outbox so offline writes survive the app being killed.",
+  "keywords": [
+    "tapedb",
+    "cloudflare",
+    "cloudflare-workers",
+    "durable-objects",
+    "typescript",
+    "react-native",
+    "expo",
+    "offline-first",
+    "local-first",
+    "asyncstorage",
+    "live-queries"
+  ],
   "type": "module",
   "exports": {
     ".": {

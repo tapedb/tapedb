@@ -2,6 +2,18 @@
   "name": "@tapedb/react",
   "version": "0.5.4",
   "description": "React bindings for tapedb: useLive, useLivePage, usePresence, useBroadcast.",
+  "keywords": [
+    "tapedb",
+    "cloudflare",
+    "cloudflare-workers",
+    "durable-objects",
+    "typescript",
+    "react",
+    "react-hooks",
+    "live-queries",
+    "realtime",
+    "offline-first"
+  ],
   "type": "module",
   "exports": {
     ".": {

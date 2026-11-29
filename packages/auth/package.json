@@ -2,6 +2,17 @@
   "name": "@tapedb/auth",
   "version": "0.5.4",
   "description": "Better Auth adapter for tapedb: users, sessions and members in a dedicated auth Durable Object.",
+  "keywords": [
+    "tapedb",
+    "cloudflare",
+    "cloudflare-workers",
+    "durable-objects",
+    "typescript",
+    "auth",
+    "better-auth",
+    "authentication",
+    "sessions"
+  ],
   "type": "module",
   "exports": {
     ".": {
