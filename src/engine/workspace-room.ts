@@ -1,5 +1,6 @@
 import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
 import { shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
+import { PREPARE_TIMEOUT_MS, TX_LOCK_WAIT_MS, type TxOutcome, type TxPart, type TxPartResult, type TxVote } from "../shards/two-phase";
 import { StoreDirectoryError, readStoredDirectoryWithRetries, storeDirectory, type StoreDirectoryErrorCode } from "../shards/stored";
 import { SPLIT_BATCH_ROWS, acceptRows, auditOf, vectorStateOf, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
@@ -241,6 +242,8 @@ export interface WorkspaceRoomOptions {
    * deterministic implementation without a deployed index.
    */
   vectorIndex?: VectorIndex;
+  /** How long a prepared part of a transaction across shards waits before asking for the outcome; for tests. */
+  prepareTimeoutMs?: number;
   /** Per-model and per-workspace write budgets; absent means none are checked. */
   limits?: LimitsOptions;
   /** Clock for budget windows. Tests inject one; a deployment uses the wall clock. */
@@ -370,6 +373,14 @@ export class WorkspaceRoom extends DurableObject<Env> {
   /** A split this shard is running or left part-way (src/shards/split.ts); null when none. */
   private splitRecord: SplitRecord | null = null;
   private splitting = false;
+  /** This shard's part of a transaction across shards, checked and waiting for the outcome. */
+  private preparedTx: PreparedTx | null = null;
+  private preparedWaiters: Array<() => void> = [];
+  /** Ordinary writes in progress; a transaction waits for them before it prepares. */
+  private activeWrites = 0;
+  /** Transactions this shard is deciding right now. */
+  private readonly deciding = new Set<string>();
+  private readonly prepareTimeoutMs: number;
   /** The control shard asked this shard to erase itself (eraseShard). */
   private eraseAsked = false;
   /** Boot stopped on a storage read that failed; the next request boots again. */
@@ -442,6 +453,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
         });
     this.clock = options.clock ?? Date.now;
     this.vectorIndexOverride = options.vectorIndex ?? null;
+    this.prepareTimeoutMs = options.prepareTimeoutMs ?? PREPARE_TIMEOUT_MS;
     void ctx.blockConcurrencyWhile(() => this.boot());
   }
 
@@ -532,6 +544,17 @@ export class WorkspaceRoom extends DurableObject<Env> {
     dropVectorCapture(durableObjectSqlExecutor(ctx.storage));
     await this.applyMigrations();
     this.splitRecord = readSplit(durableObjectSqlExecutor(ctx.storage));
+    {
+      const sql = durableObjectSqlExecutor(ctx.storage);
+      if (sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_tapedb_tx_prepared'`)) {
+        const stored = sql.one<{ data: string }>(`SELECT data FROM "_tapedb_tx_prepared" WHERE id = 1`);
+        if (stored) {
+          // Still waiting for its outcome: the alarm asks the deciding shard.
+          this.preparedTx = JSON.parse(stored.data) as PreparedTx;
+          await ctx.storage.setAlarm(Date.now());
+        }
+      }
+    }
     syncAuditCapture(durableObjectSqlExecutor(ctx.storage), this.config.audit);
     if (hasPersonalFields()) {
       this.personal = new PersonalRuntime(env, this.workspaceId);
@@ -1327,6 +1350,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
   > {
     if (!(await this.bootAgain())) return { ok: false, code: "shard_splitting", message: "The shard could not read its state from storage. Retry shortly." };
     if (this.splitting) return { ok: false, code: "split_conflict", message: "A split of this shard is already running." };
+    if (this.preparedTx !== null) return { ok: false, code: "shard_splitting", message: "A transaction is committing on this shard; ask again in a moment." };
     this.splitting = true;
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     try {
@@ -1495,6 +1519,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
   async syncAuthUsersOnShard(profiles: Array<{ id: string; name: string; image: string | null }>): Promise<void> {
     if (!findNamespace("$users")) return;
     if (this.erased || this.recovering) throw new Error("Workspace is not available for profile projection.");
+    if (!(await this.enterWrite())) throw new Error("A transaction is committing on this shard; the profiles are synced at the next sign-in.");
     let changed = false;
     try {
       // Serialize the read and write with subject erasure. A missing required
@@ -1533,6 +1558,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
         this.scheduleInvalidation(new Set(["$users"]));
       }
     } finally {
+      this.leaveWrite();
       this.personal?.clearPlaintext();
     }
   }
@@ -2100,15 +2126,19 @@ export class WorkspaceRoom extends DurableObject<Env> {
       const workspaceId = this.workspaceId;
       const claim = readTrustedRoleClaim(request, workspaceId);
       const sql = durableObjectSqlExecutor(this.ctx.storage);
-      // Charged before any row moves, and given back if the write does not
-      // commit, so only writes that actually landed spend budget.
-      const budget = this.chargeWriteBudget(sql, envelope);
+      // A transaction across shards is between its check and its commit
+      // here: this write waits for it, so that part applies as it was checked.
+      if (!(await this.enterWrite())) return txBusy();
       let result: TxResult;
+      let budget: WriteBudget | null = null;
       // Timed around the write itself, not the request: the webhook drain and
       // the invalidation below are deliberately after the commit, and folding
       // them in would report a latency the writer never waited for.
       const startedAt = Date.now();
       try {
+        // Charged before any row moves, and given back if the write does not
+        // commit, so only writes that actually landed spend budget.
+        budget = this.chargeWriteBudget(sql, envelope);
         result = this.personal
           ? await this.ctx.storage.transaction(() => runPersonalTransaction(sql, this.personal!, workspaceId, claim, envelope, this.config))
           : runTransaction(sql, workspaceId, claim, envelope, this.config);
@@ -2116,43 +2146,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
         if (budget !== null) releaseWriteBudget(sql, budget);
         throw error;
       } finally {
+        this.leaveWrite();
         this.metrics.observe("transaction", Date.now() - startedAt);
       }
-      if (result.deduped) this.metrics.count("transactions.deduped");
-      else {
-        this.metrics.count("transactions.committed");
-        this.metrics.count("transactions.rows", result.applied);
-      }
-      try {
-        await this.scheduleNextDurabilityAlarm(Date.now());
-      } catch (error) {
-        // The transaction is already durable; do not turn a scheduling failure
-        // into a failed acknowledgement. The next write or boot retries it.
-        console.error("workspace_durability_schedule_failed", {
-          workspaceId,
-          error: String(error),
-        });
-      }
-
-      this.wakeSequenceWaiters();
-      // Capture rows are already committed with the write; turning them into
-      // outbox events must never change the answer this request gives.
-      if (webhooksConfigured(this.config.webhooks)) {
-        try {
-          if (drainWebhookChanges(sql, workspaceId, this.config.webhooks) > 0) await this.scheduleWebhookDelivery();
-        } catch (error) {
-          console.error("workspace_webhook_emit_failed", { workspaceId, error: errorMessage(error) });
-        }
-      }
-      // The index intent is committed with the write too. Turning it into a
-      // digest is best-effort and never re-runs the write: whatever it leaves
-      // behind is materialised by the next drain, from the same rows.
-      await this.emitVectorIntents(sql);
-      // Replays and no-op deletes changed no rows; do not re-run queries.
-      const touched = touchedNamespacesFromEnvelope(envelope);
-      if (result.applied > 0 && touched.size > 0) {
-        this.scheduleInvalidation(touched);
-      }
+      await this.afterWrite(sql, envelope, result);
 
       return json({ ok: true, result });
     } catch (error) {
@@ -2175,6 +2172,313 @@ export class WorkspaceRoom extends DurableObject<Env> {
       }
       throw error;
     }
+  }
+
+  /** What follows a committed transaction: metrics, the log's shipping, webhooks, the index and live queries. */
+  private async afterWrite(sql: SqlExecutor, envelope: unknown, result: TxResult): Promise<void> {
+    const workspaceId = this.workspaceId;
+    if (result.deduped) this.metrics.count("transactions.deduped");
+    else {
+      this.metrics.count("transactions.committed");
+      this.metrics.count("transactions.rows", result.applied);
+    }
+    try {
+      await this.scheduleNextDurabilityAlarm(Date.now());
+    } catch (error) {
+      // The transaction is already durable; do not turn a scheduling failure
+      // into a failed acknowledgement. The next write or boot retries it.
+      console.error("workspace_durability_schedule_failed", {
+        workspaceId,
+        error: String(error),
+      });
+    }
+
+    this.wakeSequenceWaiters();
+    // Capture rows are already committed with the write; turning them into
+    // outbox events must never change the answer this request gives.
+    if (webhooksConfigured(this.config.webhooks)) {
+      try {
+        if (drainWebhookChanges(sql, workspaceId, this.config.webhooks) > 0) await this.scheduleWebhookDelivery();
+      } catch (error) {
+        console.error("workspace_webhook_emit_failed", { workspaceId, error: errorMessage(error) });
+      }
+    }
+    // The index intent is committed with the write too. Turning it into a
+    // digest is best-effort and never re-runs the write: whatever it leaves
+    // behind is materialised by the next drain, from the same rows.
+    await this.emitVectorIntents(sql);
+    // Replays and no-op deletes changed no rows; do not re-run queries.
+    const touched = touchedNamespacesFromEnvelope(envelope);
+    if (result.applied > 0 && touched.size > 0) {
+      this.scheduleInvalidation(touched);
+    }
+  }
+
+  // ---- Transactions across shards (src/shards/two-phase.ts) ------------------
+
+  private txTables(sql: SqlExecutor): void {
+    sql.exec(`CREATE TABLE IF NOT EXISTS "_tapedb_tx_prepared" (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS "_tapedb_tx_outcomes" (tx_id TEXT NOT NULL, attempt TEXT NOT NULL, outcome TEXT NOT NULL, result TEXT, at INTEGER NOT NULL, PRIMARY KEY (tx_id, attempt)) WITHOUT ROWID`);
+  }
+
+  private releasePrepared(): void {
+    this.preparedTx = null;
+    const waiters = this.preparedWaiters;
+    this.preparedWaiters = [];
+    for (const wake of waiters) wake();
+  }
+
+  /**
+   * Waits until no transaction is prepared here. With `take`, also waits
+   * for writes that are running, and then holds the shard for that
+   * transaction; the check and the taking are one step, so two callers
+   * woken together cannot both get through. A prepared transaction past its
+   * timeout is resolved by asking its deciding shard. False when the wait
+   * ran out: the caller answers "retry".
+   */
+  private async waitForPrepared(take?: PreparedTx, maxMs: number = TX_LOCK_WAIT_MS): Promise<boolean> {
+    const started = Date.now();
+    for (;;) {
+      const held = this.preparedTx;
+      if (held === null && (take === undefined || this.activeWrites === 0)) {
+        if (take !== undefined) this.preparedTx = take;
+        return true;
+      }
+      const overdueIn = held === null ? 250 : held.at + this.prepareTimeoutMs - Date.now();
+      if (held !== null && overdueIn <= 0) {
+        await this.resolvePrepared().catch((error) => console.error("workspace_tx_resolve_failed", { workspaceId: this.workspaceId, error: errorMessage(error) }));
+        if (this.preparedTx === null) continue;
+      }
+      if (Date.now() - started >= maxMs) return false;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.max(5, Math.min(250, overdueIn)));
+        this.preparedWaiters.push(() => { clearTimeout(timer); resolve(); });
+      });
+    }
+  }
+
+  /**
+   * An ordinary write's way in: waits for a prepared transaction, then is
+   * counted as running until `leaveWrite`, so a transaction that wants to
+   * prepare waits for it in turn. False when the wait ran out.
+   */
+  private async enterWrite(maxMs: number = TX_LOCK_WAIT_MS): Promise<boolean> {
+    const started = Date.now();
+    for (;;) {
+      if (!(await this.waitForPrepared(undefined, Math.max(0, maxMs - (Date.now() - started))))) return false;
+      // The await above gave others a turn; look again before going in.
+      if (this.preparedTx === null) {
+        this.activeWrites += 1;
+        return true;
+      }
+    }
+  }
+
+  private leaveWrite(): void {
+    this.activeWrites -= 1;
+    if (this.activeWrites === 0 && this.preparedTx === null) {
+      const waiters = this.preparedWaiters;
+      this.preparedWaiters = [];
+      for (const wake of waiters) wake();
+    }
+  }
+
+  /** Why this shard cannot take part in a transaction right now, or null. */
+  private async txUnavailable(epoch: number): Promise<TxVote | null> {
+    const refuse = (status: number, code: string, message: string): TxVote => ({ ok: false, status, error: { code, message } });
+    if (!(await this.bootAgain()) || this.recovering) return refuse(503, "workspace_recovering", "The shard is reading its state from storage. Retry shortly.");
+    if (this.erased) return refuse(410, "workspace_erased", "This workspace was erased.");
+    if (this.moveState?.state === "frozen" || this.moveState?.state === "moved") return refuse(409, "workspace_moving", "Writes resume after this workspace finishes moving.");
+    // The same fence a forwarded request meets: a part routed by an older directory belongs elsewhere.
+    const name = this.ctx.id.name ?? "";
+    if (epoch > (this.shardDirectory?.epoch ?? 0)) await this.reloadShardDirectory();
+    const current = this.shardDirectory?.epoch ?? 0;
+    if (epoch < current) return { ok: false, moved: current };
+    if ((parseShardName(name)?.shard ?? 0) > 0 && !(this.shardDirectory && shardsOf(this.shardDirectory).includes(name))) return { ok: false, moved: current };
+    if (this.splitRecord !== null) return refuse(503, "shard_splitting", "This shard is splitting; writes resume when it is done. Retry shortly.");
+    return null;
+  }
+
+  private txRefusal(error: unknown): TxVote {
+    if (error instanceof TxError) {
+      this.metrics.count("transactions.refused");
+      return { ok: false, status: statusForTxError(error.code), error: error.toJSON() as { code: string; message: string } };
+    }
+    throw error;
+  }
+
+  /** Runs an envelope for real; `also` runs in the same SQLite transaction, after it. */
+  private async applyEnvelope(claim: RoleClaim, envelope: unknown, also?: (sql: SqlExecutor, result: TxResult) => void): Promise<TxResult> {
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    try {
+      if (this.personal) {
+        return await this.ctx.storage.transaction(async () => {
+          const result = await runPersonalTransaction(sql, this.personal!, this.workspaceId, claim, envelope, this.config);
+          also?.(sql, result);
+          return result;
+        });
+      }
+      return sql.transactionSync(() => {
+        const result = runTransaction(sql, this.workspaceId, claim, envelope, this.config);
+        also?.(sql, result);
+        return result;
+      });
+    } finally {
+      this.personal?.clearPlaintext();
+    }
+  }
+
+  /** Runs an envelope and rolls it back: every rule, constraint and check it would meet, and no change. */
+  private async checkEnvelope(claim: RoleClaim, envelope: unknown): Promise<void> {
+    const undo = new Error("rolled back");
+    try {
+      await this.applyEnvelope(claim, envelope, () => { throw undo; });
+    } catch (error) {
+      if (error !== undo) throw error;
+    }
+  }
+
+  /**
+   * Trusted RPC only: checks this shard's part of a transaction, stores it,
+   * and holds other writes until the outcome arrives.
+   */
+  async txPrepare(part: TxPart): Promise<TxVote> {
+    const unavailable = await this.txUnavailable(part.epoch);
+    if (unavailable) return unavailable;
+    if (this.preparedTx?.txId === part.txId) {
+      // A retry of the same transaction: this shard is already holding it.
+      this.preparedTx = { ...this.preparedTx, attempt: part.attempt };
+      this.storePrepared();
+      return { ok: true };
+    }
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    // Held from the moment the wait ends, so nothing slips in while the part is being checked.
+    const held: PreparedTx = { txId: part.txId, attempt: part.attempt, decider: part.decider, envelope: part.envelope, claim: part.claim, at: Date.now(), budget: null };
+    // A shard already prepared for this transaction gives up after the
+    // prepare timeout, so this one does not wait in line for longer than that.
+    if (!(await this.waitForPrepared(held, this.prepareTimeoutMs * 0.6))) return { ok: false, status: 503, error: { code: "transaction_pending", message: "Another transaction is committing on this shard. Retry shortly." } };
+    held.at = Date.now();
+    try {
+      held.budget = this.chargeWriteBudget(sql, part.envelope);
+      await this.checkEnvelope(part.claim, part.envelope);
+    } catch (error) {
+      if (held.budget !== null) releaseWriteBudget(sql, held.budget);
+      this.releasePrepared();
+      return this.txRefusal(error);
+    }
+    this.storePrepared();
+    await this.ensureAlarmBy(held.at + this.prepareTimeoutMs);
+    return { ok: true };
+  }
+
+  private storePrepared(): void {
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    this.txTables(sql);
+    sql.exec(`INSERT OR REPLACE INTO "_tapedb_tx_prepared" (id, data) VALUES (1, ?)`, JSON.stringify(this.preparedTx));
+  }
+
+  private async ensureAlarmBy(at: number): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /**
+   * Trusted RPC only: applies this shard's part and records that the
+   * transaction committed, in one SQLite transaction. This commit is the
+   * transaction's decision.
+   */
+  async txDecide(part: TxPart): Promise<TxVote> {
+    const unavailable = await this.txUnavailable(part.epoch);
+    if (unavailable) return unavailable;
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    this.txTables(sql);
+    const known = sql.all<{ attempt: string; outcome: string; result: string | null }>(`SELECT attempt, outcome, result FROM "_tapedb_tx_outcomes" WHERE tx_id = ? AND attempt IN ('', ?)`, part.txId, part.attempt);
+    const committed = known.find((row) => row.outcome === "committed");
+    if (committed) return { ok: true, result: { ...(JSON.parse(committed.result ?? "{}") as TxPartResult), applied: 0, deduped: true } };
+    const aborted = { ok: false, status: 503, error: { code: "transaction_aborted", message: "A shard stopped waiting for this attempt and it was aborted; nothing was written. Send the transaction again." } } as const;
+    if (known.length > 0) return aborted;
+    this.deciding.add(part.txId);
+    let budget: WriteBudget | null = null;
+    let result: TxResult;
+    let entered = false;
+    try {
+      if (!(await this.enterWrite(this.prepareTimeoutMs * 0.6))) return { ok: false, status: 503, error: { code: "transaction_pending", message: "Another transaction is committing on this shard. Retry shortly." } };
+      entered = true;
+      // A prepared shard may have asked for the outcome while this one waited.
+      if (sql.one(`SELECT 1 AS found FROM "_tapedb_tx_outcomes" WHERE tx_id = ? AND attempt = ?`, part.txId, part.attempt)) return aborted;
+      budget = this.chargeWriteBudget(sql, part.envelope);
+      result = await this.applyEnvelope(part.claim, part.envelope, (tx, applied) => {
+        tx.exec(`INSERT OR REPLACE INTO "_tapedb_tx_outcomes" (tx_id, attempt, outcome, result, at) VALUES (?, '', 'committed', ?, ?)`,
+          part.txId, JSON.stringify({ txId: applied.txId, seq: applied.seq, applied: applied.applied }), Date.now());
+      });
+    } catch (error) {
+      if (budget !== null) releaseWriteBudget(sql, budget);
+      return this.txRefusal(error);
+    } finally {
+      if (entered) this.leaveWrite();
+      this.deciding.delete(part.txId);
+    }
+    await this.afterWrite(sql, part.envelope, result);
+    return { ok: true, result: { txId: result.txId, seq: result.seq, applied: result.applied, ...(result.deduped ? { deduped: true } : {}) } };
+  }
+
+  /** Trusted RPC only: the transaction committed; applies the part this shard stored. */
+  async txCommit(txId: string): Promise<TxVote> {
+    const held = this.preparedTx;
+    // Nothing held: it was applied already, or never prepared here.
+    if (held === null || held.txId !== txId) return { ok: true };
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    let result: TxResult;
+    try {
+      result = await this.applyEnvelope(held.claim, held.envelope, (tx) => tx.exec(`DELETE FROM "_tapedb_tx_prepared"`));
+    } catch (error) {
+      // The part was checked and nothing was written here since, so this is
+      // a fault, not a refusal. The shard is not left locked for it.
+      console.error("workspace_tx_commit_failed", { workspaceId: this.workspaceId, txId, error: errorMessage(error) });
+      sql.exec(`DELETE FROM "_tapedb_tx_prepared"`);
+      if (this.preparedTx?.txId === txId) this.releasePrepared();
+      return { ok: false, status: 500, error: { code: "commit_failed", message: `A shard could not apply its part of a committed transaction: ${errorMessage(error)}` } };
+    }
+    if (this.preparedTx?.txId === txId) this.releasePrepared();
+    await this.afterWrite(sql, held.envelope, result);
+    return { ok: true, result: { txId: result.txId, seq: result.seq, applied: result.applied, ...(result.deduped ? { deduped: true } : {}) } };
+  }
+
+  /** Trusted RPC only: the attempt was aborted; forgets the part this shard stored for it. */
+  async txAbort(txId: string, attempt: string): Promise<void> {
+    const held = this.preparedTx;
+    if (held === null || held.txId !== txId || held.attempt !== attempt) return;
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    this.txTables(sql);
+    sql.exec(`DELETE FROM "_tapedb_tx_prepared"`);
+    if (held.budget !== null) releaseWriteBudget(sql, held.budget);
+    this.releasePrepared();
+  }
+
+  /**
+   * Trusted RPC only, asked of the deciding shard by a prepared one that
+   * heard nothing. Without an outcome, the attempt is recorded as aborted
+   * before this answers, so a decision arriving later is refused.
+   */
+  async txOutcome(txId: string, attempt: string): Promise<TxOutcome> {
+    if (!(await this.bootAgain())) return "pending";
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    this.txTables(sql);
+    const known = sql.all<{ outcome: string }>(`SELECT outcome FROM "_tapedb_tx_outcomes" WHERE tx_id = ? AND attempt IN ('', ?)`, txId, attempt);
+    if (known.some((row) => row.outcome === "committed")) return "committed";
+    if (known.length > 0) return "aborted";
+    if (this.deciding.has(txId)) return "pending";
+    sql.exec(`INSERT OR IGNORE INTO "_tapedb_tx_outcomes" (tx_id, attempt, outcome, result, at) VALUES (?, ?, 'aborted', NULL, ?)`, txId, attempt, Date.now());
+    return "aborted";
+  }
+
+  /** Asks the deciding shard what became of the transaction prepared here, and acts on it. */
+  private async resolvePrepared(): Promise<void> {
+    const held = this.preparedTx;
+    if (held === null) return;
+    const outcome = await this.shardStub(held.decider).txOutcome(held.txId, held.attempt);
+    if (outcome === "committed") await this.txCommit(held.txId);
+    else if (outcome === "aborted") await this.txAbort(held.txId, held.attempt);
   }
 
   /**
@@ -3722,7 +4026,12 @@ export class WorkspaceRoom extends DurableObject<Env> {
       await this.resumeVectorPurge();
       return;
     }
-    return this.trackWork(() => this.runAlarm());
+    if (this.preparedTx !== null && Date.now() - this.preparedTx.at >= this.prepareTimeoutMs) {
+      await this.resolvePrepared().catch((error) => console.error("workspace_tx_resolve_failed", { workspaceId: this.workspaceId, error: errorMessage(error) }));
+    }
+    await this.trackWork(() => this.runAlarm());
+    // Whatever the alarm scheduled next, a part still prepared is asked about in time.
+    if (this.preparedTx !== null) await this.ensureAlarmBy(Math.max(Date.now() + 50, this.preparedTx.at + this.prepareTimeoutMs));
   }
 
   private async runAlarm(): Promise<void> {
@@ -4343,6 +4652,22 @@ interface CachedResult {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+interface PreparedTx {
+  txId: string;
+  attempt: string;
+  decider: string;
+  envelope: TxPart["envelope"];
+  claim: RoleClaim;
+  at: number;
+  budget: WriteBudget | null;
+}
+
+function txBusy(): Response {
+  const response = apiError(503, "transaction_pending", "A transaction across shards is committing on this shard. Retry shortly.");
+  response.headers.set("retry-after", "1");
+  return response;
 }
 
 function statusForTxError(code: TxErrorCode): number {

@@ -636,6 +636,92 @@ async function transact(body) {
  * referenced table through a migration, then wipes the Durable Object's storage and
  * checks it comes back from R2 identical: every row, the file index, receipts, the sequence.
  */
+/**
+ * The shards drill, against workerd: a second project with a schema whose
+ * rows can be placed (the scenarios' schema links models that are not placed
+ * together, which a split refuses). It splits a workspace twice with
+ * `tapedb shards split`, then checks reads across shards, a transaction
+ * across shards that commits, one that is refused and leaves nothing, and
+ * the joined export. This is the only place the shard code runs on real
+ * Durable Objects: calls between objects, R2's conditional writes, and
+ * SQLite transactions inside transactions.
+ */
+async function shardsDrill() {
+  await stopDev();
+  const cli = join(project, "node_modules/@tapedb/tapedb/dist/cli.js");
+  const dir = join(project, "shards");
+  mkdirSync(dir, { recursive: true });
+  run(process.execPath, [cli, "init", "--dir", dir, "--no-install", "--no-start"], { cwd: project });
+  const source = `import { model, schema, t } from "@tapedb/tapedb/schema";
+export default schema({
+  account: model({ owner: t.string(), balance: t.number().default(0), entries: t.hasMany("entry") }),
+  entry: model({ amount: t.number(), account: t.belongsTo("account", { onDelete: "cascade" }) }).partitionBy("account"),
+});
+`;
+  writeFileSync(join(dir, "tapedb.schema.ts"), source);
+  writeFileSync(join(dir, "schema.mjs"), source.replace("export default schema(", "export const s = schema("));
+  run(process.execPath, [cli, "migrate", "dev", "--dir", dir, "--name", "shards", "--accept-data-loss"], { cwd: project });
+
+  const port = await freePort();
+  const log = [];
+  dev = spawn(process.execPath, [cli, "dev", "--dir", dir, "--port", String(port)], { cwd: project, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  dev.stdout.on("data", (chunk) => log.push(String(chunk)));
+  dev.stderr.on("data", (chunk) => log.push(String(chunk)));
+  for (let waited = 0; !log.join("").includes("Ready on"); waited += 250) {
+    if (waited > 90_000 || dev.exitCode !== null) throw new Error(`tapedb dev (shards) did not start:\n${log.join("")}`);
+    await sleep(250);
+  }
+  const url = `http://127.0.0.1:${port}`;
+  try {
+    const { createClient } = await import(join(project, "node_modules/@tapedb/tapedb/dist/index.js"));
+    const { s } = await import(pathToFileURL(join(dir, "schema.mjs")).href);
+    const workspace = randomUUID();
+    const db = createClient({ schema: s, url, workspace });
+    const ids = Array.from({ length: 300 }, (_, n) => `acct-${String(n).padStart(3, "0")}`);
+    for (let start = 0; start < ids.length; start += 100) {
+      await db.$transaction(ids.slice(start, start + 100).map((id) => db.account.create({ data: { id, owner: "drill", balance: 1 } })));
+    }
+    await db.$transaction(ids.slice(0, 50).map((id) => db.entry.create({ data: { amount: 5, account: { connect: id } } })));
+
+    const shards = (...more) => run(process.execPath, [cli, "shards", ...more, "--workspace", workspace, "--url", url], { cwd: project });
+    assert.match(shards("split"), /Split done: \d+ rows moved to .*\.s1; directory epoch 1/);
+    assert.match(shards("split", "--shard", `${workspace}.s1`), /directory epoch 2/);
+    assert.match(shards(), /3 shard\(s\), directory epoch 2/);
+
+    // Reads across three shards: every row once, in order, children with their parent.
+    assert.equal(await db.account.count(), 300);
+    assert.deepEqual((await db.account.findMany({ orderBy: { id: "asc" }, take: 300 })).map((row) => row.id), ids);
+    assert.equal(await db.entry.count(), 50);
+    const withEntries = await db.account.findMany({ where: { id: { in: ids.slice(0, 50) } }, include: { entries: true }, take: 50 });
+    assert.equal(withEntries.every((row) => row.entries.length === 1), true);
+
+    // A transaction across shards commits everywhere.
+    const fresh = Array.from({ length: 40 }, (_, n) => `fresh-${n}`);
+    await db.$transaction(fresh.map((id) => db.account.create({ data: { id, owner: "tx", balance: 2 } })));
+    assert.equal(await db.account.count({ where: { owner: "tx" } }), 40);
+    // One that a shard refuses (an id that exists) leaves nothing on any shard.
+    const doomed = Array.from({ length: 40 }, (_, n) => `doomed-${n}`);
+    await assert.rejects(db.$transaction([...doomed.map((id) => db.account.create({ data: { id, owner: "doomed" } })), db.account.create({ data: { id: ids[7], owner: "doomed" } })]));
+    assert.equal(await db.account.count({ where: { owner: "doomed" } }), 0);
+    // Nothing is left locked: ordinary writes land on every shard.
+    await Promise.all(Array.from({ length: 30 }, (_, n) => db.account.create({ data: { id: `after-${n}`, owner: "after" } })));
+    assert.equal(await db.account.count(), 370);
+
+    // One export of the whole workspace.
+    const { token } = await (await fetch(`${url}/_tapedb/claim`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceId: workspace }) })).json();
+    const text = await (await fetch(`${url}/engine/workspaces/${workspace}/export`, { headers: { authorization: `Bearer ${token}` } })).text();
+    const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.equal(lines[0].shards, 3);
+    assert.equal(lines.filter((line) => line.type === "row" && line.model === "account").length, 370);
+    assert.equal(lines.at(-1).consistent, true);
+    db.$close();
+    console.log("  drill: shards on workerd: two splits, reads over three shards, transactions across them, one export");
+  } catch (error) {
+    console.log(log.join("").split("\n").slice(-40).join("\n"));
+    throw error;
+  }
+}
+
 async function drills() {
   const db = await client();
   const board = await db.board.create({ data: { id: "drill-board", name: "Drill" } });
@@ -813,6 +899,17 @@ try {
       failed += 1;
       console.log(result.output.split("\n").map((line) => `     ${line}`).join("\n"));
     }
+  }
+  if (!bench && !deployName && !remote && (runDrills || args.includes("--shards-drill"))) {
+    try {
+      await shardsDrill();
+      console.log("ok   shards drill");
+    } catch (error) {
+      failed += 1;
+      console.log(`FAIL shards drill\n     ${error instanceof Error ? error.stack : String(error)}`);
+    }
+    await stopDev();
+    if (runDrills) await startDev();
   }
   if (runDrills && !bench) {
     try {

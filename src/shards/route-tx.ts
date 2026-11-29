@@ -4,8 +4,8 @@
  * Every op names its row's partition key: `key` for a model with
  * `partitionBy`, and the row's id for a model placed by its id. A bulk write
  * whose `where` does not pin the key may touch every shard. A transaction
- * whose ops land on more than one shard needs the multi-shard commit of phase
- * 2, so until then it is refused with `cross_shard_transaction`, never split.
+ * whose ops land on more than one shard is committed on all of them or none
+ * (two-phase.ts).
  */
 
 import { type ShardDirectory, shardForKey, shardsOf } from "./directory";
@@ -14,7 +14,7 @@ import { type ShardDirectory, shardForKey, shardsOf } from "./directory";
 export type Placements = Readonly<Record<string, { readonly partitionColumn: string }>>;
 
 /** The codes the Worker answers a transaction it cannot route with. */
-export type RouteErrorCode = "cross_shard_transaction" | "partition_key_missing" | "partition_key_immutable" | "invalid_op";
+export type RouteErrorCode = "partition_key_missing" | "partition_key_immutable" | "invalid_op";
 
 export class RouteError extends Error {
   constructor(
@@ -37,9 +37,18 @@ interface WireOp {
 
 const BULK = new Set(["patchMany", "deleteMany"]);
 
-/** The one shard every op of `ops` lands on, or a RouteError saying why there is none. */
-export function shardForOps(directory: ShardDirectory, placements: Placements, ops: readonly unknown[]): string {
-  const shards = new Set<string>();
+/**
+ * The ops of a transaction by the shard each lands on, in their order. A
+ * bulk write that does not pin its key goes to every shard. Throws a
+ * RouteError for an op that cannot be placed.
+ */
+export function partsForOps(directory: ShardDirectory, placements: Placements, ops: readonly unknown[]): Map<string, unknown[]> {
+  const parts = new Map<string, unknown[]>();
+  const add = (shard: string, op: unknown) => {
+    const list = parts.get(shard);
+    if (list) list.push(op);
+    else parts.set(shard, [op]);
+  };
   ops.forEach((raw, opIndex) => {
     const op = (raw ?? {}) as WireOp;
     if (typeof op.namespace !== "string" || typeof op.op !== "string") throw new RouteError("invalid_op", "Every op needs an op and a namespace.", opIndex);
@@ -47,17 +56,17 @@ export function shardForOps(directory: ShardDirectory, placements: Placements, o
     const key = typeof op.key === "string" && op.key.length > 0 ? op.key : undefined;
 
     if (BULK.has(op.op)) {
-      if (key === undefined) for (const shard of shardsOf(directory)) shards.add(shard);
-      else shards.add(shardForKey(directory, key));
       if (op.op === "patchMany" && column !== "id" && isRecord(op.values) && column in op.values) {
         throw new RouteError("partition_key_immutable", `"${op.namespace}" is partitioned by ${column}, which cannot change.`, opIndex);
       }
+      if (key === undefined) for (const shard of shardsOf(directory)) add(shard, raw);
+      else add(shardForKey(directory, key), raw);
       return;
     }
 
     if (column === "id") {
       if (typeof op.id !== "string") throw new RouteError("invalid_op", "A single-row op needs an id.", opIndex);
-      shards.add(shardForKey(directory, op.id));
+      add(shardForKey(directory, op.id), raw);
       return;
     }
     if (key === undefined) {
@@ -71,17 +80,10 @@ export function shardForOps(directory: ShardDirectory, placements: Placements, o
         throw new RouteError("partition_key_immutable", `"${op.namespace}" is partitioned by ${column}: the op is routed by ${key} but writes ${column} = ${String(values[column])}. The key cannot change after a row is created.`, opIndex);
       }
     }
-    shards.add(shardForKey(directory, key));
+    add(shardForKey(directory, key), raw);
   });
-
-  if (shards.size === 0) return directory.workspaceId;
-  if (shards.size > 1) {
-    throw new RouteError(
-      "cross_shard_transaction",
-      `This transaction writes rows on ${shards.size} shards. Until multi-shard transactions ship, keep one transaction's rows on one shard (partitionBy places related rows together), or write them in separate transactions.`
-    );
-  }
-  return [...shards][0]!;
+  if (parts.size === 0) parts.set(directory.workspaceId, []);
+  return parts;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
