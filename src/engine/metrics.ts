@@ -60,7 +60,9 @@ export type TimerName =
   | "subscriptionUpdate"
   | "flush"
   | "snapshot"
-  | "recovery";
+  | "recovery"
+  /** How long a split held this shard's writes: its last rows, the directory, and the hand-over. */
+  | "splitFence";
 
 const COUNTER_NAMES: readonly CounterName[] = [
   "transactions.committed",
@@ -95,6 +97,7 @@ const TIMER_NAMES: readonly TimerName[] = [
   "flush",
   "snapshot",
   "recovery",
+  "splitFence",
 ];
 
 /**

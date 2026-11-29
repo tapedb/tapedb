@@ -635,3 +635,53 @@ Not on the tape: workspaces with personal fields. The held part is the
 client's ops, which carry personal values in the clear, and the tape never
 holds those. Their steps stay in the shard's SQLite, which is durable short
 of losing the object's storage.
+
+**Phase 3, step 1: a split that does not hold writes while it copies
+(2026-11-29).** Until now a split answered every write to the shard 503 for
+as long as the copy took. Now:
+
+1. **Copying.** The shard serves reads and writes. Starting the split
+   installs triggers on every model's table, in the same SQLite transaction
+   as the split's record, which note each row inserted, updated or deleted
+   (`_tapedb_split_dirty`: table, id, partition key, deleted). The key is
+   stored because a deleted row no longer has one to read. The whole moving
+   range is copied, then the noted rows are sent again as they are now
+   (and deletes as deletes) until at most 200 notes remain.
+2. **Fencing.** New writes are refused with 503, writes in progress and
+   a prepared transaction across shards are waited for (5 s, else the split
+   steps back to copying and is asked again), the last notes go across with
+   the receipts written since the split began, and the directory is stored.
+3. **Published**, as before: every shard reloads the directory, sockets
+   close as moved, the moved rows are deleted, the triggers are dropped.
+
+Notes are taken and removed in one step, so a row written again afterwards
+is noted again. If the send that follows fails, those notes are gone, so the
+record carries `passed`: false from the moment notes are taken until they
+arrive, and a split resumed with it false copies the whole range again.
+
+A split now resumes by itself: the record keeps the placements, and the
+shard's alarm goes on with a split it finds unfinished, at boot too. Before,
+a split cut off after it began holding writes held them until someone asked
+again.
+
+This is not the design above (a child that loads the parent's snapshot and
+replays its log, filtered by range). Copying rows and re-sending the noted
+ones reaches the same end, writes held only for the tail, with the copy
+machinery that already carried audit history, vector state, receipts and
+personal fields. What it does not give is a child built without loading the
+parent: the copy reads every row of the parent's tables.
+
+The time writes are held is not yet bounded by 100 ms. It covers the last
+notes (at most 200 rows plus what lands while writes in progress finish),
+one R2 write, one call to every shard, and deleting the moved rows, which
+grows with the rows moved and during which reads wait too. On workerd, the
+e2e drill's second split, of about 150 rows under a stream of writes, held
+them for 15 ms. A large shard will hold longer for the delete; taking that
+out of the fence means the source must hide moved rows from reads before
+they are gone, which is the next step.
+
+Tests: rows inserted, updated and deleted in both halves during the copy
+end up as they should, with their receipts; a stream of inserts, updates
+and deletes runs through two splits and the shards together hold exactly
+the expected rows, each once; both fail with the re-send taken out. The
+workerd drill does the same against real objects.

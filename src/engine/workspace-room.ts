@@ -2,7 +2,7 @@ import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } fro
 import { shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
 import { PREPARE_TIMEOUT_MS, TX_LOCK_WAIT_MS, TX_PREPARED_TABLE, createTxTables, type TxOutcome, type TxPart, type TxPartResult, type TxVote } from "../shards/two-phase";
 import { StoreDirectoryError, readStoredDirectoryWithRetries, storeDirectory, type StoreDirectoryErrorCode } from "../shards/stored";
-import { SPLIT_BATCH_ROWS, acceptRows, auditOf, vectorStateOf, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
+import { SPLIT_BATCH_ROWS, acceptRows, auditOf, vectorStateOf, dirtyCount, installDirtyCapture, receiptsSince, removeDirtyCapture, takeDirty, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
 import { EXTENSION_SCHEME } from "../worker/extensions";
 import { DurableObject } from "cloudflare:workers";
@@ -545,6 +545,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
     dropVectorCapture(durableObjectSqlExecutor(ctx.storage));
     await this.applyMigrations();
     this.splitRecord = readSplit(durableObjectSqlExecutor(ctx.storage));
+    // Nobody may ask again for a split this object was running when it stopped.
+    if (this.splitRecord !== null) await ctx.storage.setAlarm(Date.now() + 1_000);
     await this.loadPrepared();
     syncAuditCapture(durableObjectSqlExecutor(ctx.storage), this.config.audit);
     if (hasPersonalFields()) {
@@ -1341,12 +1343,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * new shard (src/shards/split.ts). Asked again after it stopped part-way,
    * it resumes. Answers rather than throws, since an RPC error loses its code.
    */
-  async splitShard(input: { at?: number; placements: SplitPlacements }): Promise<
-    { ok: true; directory: ShardDirectory; shard: string; moved: number } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string }
+  async splitShard(input: { at?: number; placements?: SplitPlacements } = {}): Promise<
+    { ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string }
   > {
     if (!(await this.bootAgain())) return { ok: false, code: "shard_splitting", message: "The shard could not read its state from storage. Retry shortly." };
     if (this.splitting) return { ok: false, code: "split_conflict", message: "A split of this shard is already running." };
-    if (this.preparedTx !== null) return { ok: false, code: "shard_splitting", message: "A transaction is committing on this shard; ask again in a moment." };
     this.splitting = true;
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     try {
@@ -1357,38 +1358,78 @@ export class WorkspaceRoom extends DurableObject<Env> {
       }
       let stored = await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId);
       const current = stored?.directory ?? singleShardDirectory(this.workspaceId);
+      const highWater = () => sql.one<{ seq: number }>(`SELECT high_water_seq AS seq FROM "_tx_state" WHERE "id" = 1`)?.seq ?? 0;
+      const save = (next: SplitRecord) => { record = next; writeSplit(sql, next); this.splitRecord = next; };
       if (record === null) {
+        if (!input.placements) return { ok: false, code: "invalid_split", message: "A new split needs each model's placement." };
         const plan = planSplit(current, this.storageId, input.at);
-        record = { state: "copying", target: plan.target, from: plan.from, to: plan.to, at: plan.at };
-        writeSplit(sql, record);
-        this.splitRecord = record;
+        // The triggers and the record in one step: no write falls between them.
+        sql.transactionSync(() => {
+          installDirtyCapture(sql, input.placements!);
+          save({ state: "copying", target: plan.target, from: plan.from, to: plan.to, at: plan.at, startSeq: highWater(), passed: false, placements: input.placements });
+        });
       }
-      const target = this.shardStub(record.target);
-      // No write lands here while the split runs, so this is the source's last sequence.
-      const floor = sql.one<{ seq: number }>(`SELECT high_water_seq AS seq FROM "_tx_state" WHERE "id" = 1`)?.seq ?? 0;
+      const split = record!;
+      const placements = split.placements ?? input.placements ?? {};
+      const target = this.shardStub(split.target);
       let moved = 0;
-      if (record.state === "copying") {
-        // Copied from the start on every attempt: the source takes no writes
-        // while copying, and the new shard replaces what it already holds.
-        for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
-          const batch = movingRows(sql, input.placements, record.at, record.to, cursor);
-          if (batch.rows.length > 0) {
-            const ids = batch.rows.map(({ table, row }) => ({ table, id: String(row.id) }));
-            await target.acceptSplitRows({ source: this.storageId, floor, rows: batch.rows, vectorState: vectorStateOf(sql, ids) });
-            const audit = this.config.audit ? auditOf(sql, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) }))) : [];
-            for (let at = 0; at < audit.length; at += SPLIT_BATCH_ROWS) await target.acceptSplitRows({ source: this.storageId, floor, rows: [], audit: audit.slice(at, at + SPLIT_BATCH_ROWS) });
-          }
-          moved += batch.rows.length;
-          cursor = batch.next;
-        }
+      let fenceMs = 0;
+      // Rows, with what belongs to them, to the new shard. The floor is read
+      // per batch: while the shard takes writes its sequence still moves.
+      const send = async (rows: Array<{ table: string; row: SqlRow }>, deletes: Array<{ table: string; id: string }> = []) => {
+        if (rows.length === 0 && deletes.length === 0) return;
+        const ids = rows.map(({ table, row }) => ({ table, id: String(row.id) }));
+        // Read before the call: a row written during it is noted and sent again.
+        const audit = this.config.audit ? auditOf(sql, ids) : [];
+        await target.acceptSplitRows({ source: this.storageId, floor: highWater(), rows, deletes, vectorState: vectorStateOf(sql, ids) });
+        for (let at = 0; at < audit.length; at += SPLIT_BATCH_ROWS) await target.acceptSplitRows({ source: this.storageId, floor: highWater(), rows: [], audit: audit.slice(at, at + SPLIT_BATCH_ROWS) });
+      };
+      const sendReceipts = async (next: (after: string) => Array<{ id: string; ops_hash: SqlValue; at: SqlValue }>) => {
         for (let after = ""; ;) {
-          const receipts = receiptBatch(sql, after);
+          const receipts = next(after);
           if (receipts.length === 0) break;
-          await target.acceptSplitRows({ source: this.storageId, floor, rows: [], receipts });
+          await target.acceptSplitRows({ source: this.storageId, floor: highWater(), rows: [], receipts });
           after = receipts[receipts.length - 1]!.id;
         }
-        const plan = planSplit(current, this.storageId, record.at);
-        if (plan.target !== record.target || plan.from !== record.from || plan.to !== record.to) {
+      };
+      // Sends what the triggers noted until at most `leave` notes remain.
+      const drain = async (leave: number) => {
+        for (let rounds = 0; dirtyCount(sql) > leave && rounds < 10_000; rounds += 1) {
+          // Not `passed` while notes are taken and not yet arrived: a split
+          // cut off here copies everything again when it resumes.
+          save({ ...record!, passed: false });
+          const taken = takeDirty(sql, split.at, split.to);
+          await send(taken.rows, taken.deletes);
+          save({ ...record!, passed: true });
+        }
+      };
+
+      if (split.state !== "published") {
+        if (!record!.passed) {
+          // The whole range, from the start: the new shard replaces what it holds.
+          for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
+            const batch = movingRows(sql, placements, split.at, split.to, cursor);
+            await send(batch.rows);
+            moved += batch.rows.length;
+            cursor = batch.next;
+          }
+          await sendReceipts((after) => receiptBatch(sql, after));
+          save({ ...record!, passed: true });
+        }
+        if (record!.state === "copying") {
+          // Catch up while writes still land, then hold them for the rest.
+          await drain(SPLIT_FENCE_AT_ROWS);
+          save({ ...record!, state: "fencing" });
+          if (!(await this.quiesceWrites(SPLIT_QUIESCE_MS))) {
+            save({ ...record!, state: "copying" });
+            return { ok: false, code: "shard_splitting", message: "Writes in progress did not finish in time for the split's last step; ask again to go on." };
+          }
+        }
+        const fencedAt = Date.now();
+        await drain(0);
+        await sendReceipts((after) => receiptsSince(sql, split.startSeq ?? 0, after));
+        const plan = planSplit(current, this.storageId, split.at);
+        if (plan.target !== split.target || plan.from !== split.from || plan.to !== split.to) {
           return { ok: false, code: "split_conflict", message: "The shard directory changed while this split copied rows; nothing was published. Ask again to start over." };
         }
         try {
@@ -1397,10 +1438,14 @@ export class WorkspaceRoom extends DurableObject<Env> {
           if (error instanceof StoreDirectoryError) return { ok: false, code: error.code, message: error.message };
           throw error;
         }
-        record = { ...record, state: "published", epoch: plan.next.epoch };
-        writeSplit(sql, record);
-        this.splitRecord = record;
+        sql.transactionSync(() => {
+          removeDirtyCapture(sql);
+          save({ ...record!, state: "published", epoch: plan.next.epoch });
+        });
+        fenceMs = Date.now() - fencedAt;
       }
+      record = record!;
+      const publishedAt = Date.now();
 
       // Published: every shard reads the directory, and this one's sockets
       // reconnect through it, before the moved rows leave this shard.
@@ -1414,17 +1459,20 @@ export class WorkspaceRoom extends DurableObject<Env> {
       }
       let dropped = 0;
       for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
-        const batch = movingRows(sql, input.placements, record.at, record.to, cursor, "drop");
+        const batch = movingRows(sql, placements, record.at, record.to, cursor, "drop");
         dropRows(sql, this.config, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) })));
         dropped += batch.rows.length;
         cursor = batch.next;
       }
       writeSplit(sql, null);
       this.splitRecord = null;
+      // From the first write held to the last moved row gone.
+      fenceMs += Date.now() - publishedAt;
+      this.metrics.observe("splitFence", fenceMs);
       this.subscriptionResults.clear();
       this.scheduleInvalidation(Object.keys(NAMESPACES));
       await this.scheduleNextDurabilityAlarm(Date.now());
-      return { ok: true, directory, shard: record.target, moved: Math.max(moved, dropped) };
+      return { ok: true, directory, shard: record.target, moved: Math.max(moved, dropped), fenceMs };
     } catch (error) {
       if (error instanceof SplitError) return { ok: false, code: error.code, message: error.message };
       throw error;
@@ -1487,9 +1535,12 @@ export class WorkspaceRoom extends DurableObject<Env> {
   /** Trusted RPC only: erases a subject on this shard alone; the control shard calls it on the others. */
   async eraseSubjectOnShard(subject: string): Promise<void> {
     if (!this.personal) return;
+    // As a write: a split's last step, or a transaction across shards, must not miss it.
+    if (!(await this.enterWrite())) throw new Error("The shard is busy handing rows to a new shard; the erasure is asked again.");
     try {
       await this.ctx.storage.transaction(() => this.personal!.erase(subject));
     } finally {
+      this.leaveWrite();
       this.personal.clearPlaintext();
     }
     this.subscriptionResults.clear();
@@ -1599,9 +1650,9 @@ export class WorkspaceRoom extends DurableObject<Env> {
       !(request.method === "GET" || url.pathname === "/query" || url.pathname === "/sql" || url.pathname === "/files/authorize")) {
       return apiError(409, "workspace_moving", "Writes resume after this workspace finishes moving.");
     }
-    if (this.splitRecord !== null &&
+    if (this.splitFenced() &&
       !(request.method === "GET" || url.pathname === "/query" || url.pathname === "/sql" || url.pathname === "/files/authorize")) {
-      const response = apiError(503, "shard_splitting", "This shard is copying rows to a new shard; writes resume when it is done. Retry shortly.");
+      const response = apiError(503, "shard_splitting", "This shard is handing rows to a new shard; writes resume in a moment. Retry shortly.");
       response.headers.set("retry-after", "2");
       return response;
     }
@@ -2260,6 +2311,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
   private async waitForPrepared(take?: PreparedTx, maxMs: number = TX_LOCK_WAIT_MS): Promise<boolean> {
     const started = Date.now();
     for (;;) {
+      // A split's last step began while this write waited: it is retried.
+      if (this.splitFenced()) return false;
       const held = this.preparedTx;
       if (held === null && (take === undefined || this.activeWrites === 0)) {
         if (take !== undefined) this.preparedTx = take;
@@ -2295,6 +2348,28 @@ export class WorkspaceRoom extends DurableObject<Env> {
     }
   }
 
+  /** A split is past the point where this shard takes writes (src/shards/split.ts). */
+  private splitFenced(): boolean {
+    return this.splitRecord !== null && this.splitRecord.state !== "copying";
+  }
+
+  /** Waits for writes in progress, and a prepared transaction, to finish. False when they did not in time. */
+  private async quiesceWrites(maxMs: number): Promise<boolean> {
+    const started = Date.now();
+    while (this.activeWrites > 0 || this.preparedTx !== null) {
+      if (this.preparedTx !== null && Date.now() - this.preparedTx.at >= this.prepareTimeoutMs) {
+        await this.resolvePrepared().catch((error) => console.error("workspace_tx_resolve_failed", { workspaceId: this.workspaceId, error: errorMessage(error) }));
+        continue;
+      }
+      if (Date.now() - started >= maxMs) return false;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 25);
+        this.preparedWaiters.push(() => { clearTimeout(timer); resolve(); });
+      });
+    }
+    return true;
+  }
+
   private leaveWrite(): void {
     this.activeWrites -= 1;
     if (this.activeWrites === 0 && this.preparedTx === null) {
@@ -2316,7 +2391,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const current = this.shardDirectory?.epoch ?? 0;
     if (epoch < current) return { ok: false, moved: current };
     if ((parseShardName(name)?.shard ?? 0) > 0 && !(this.shardDirectory && shardsOf(this.shardDirectory).includes(name))) return { ok: false, moved: current };
-    if (this.splitRecord !== null) return refuse(503, "shard_splitting", "This shard is splitting; writes resume when it is done. Retry shortly.");
+    if (this.splitFenced()) return refuse(503, "shard_splitting", "This shard is handing rows to a new shard; writes resume in a moment. Retry shortly.");
     return null;
   }
 
@@ -4062,6 +4137,14 @@ export class WorkspaceRoom extends DurableObject<Env> {
       await this.resumeVectorPurge();
       return;
     }
+    // A split that was cut off goes on by itself: left alone it would hold this shard's writes.
+    if (this.splitRecord !== null && !this.splitting && !this.erased && !this.recovering) {
+      const resumed = await this.splitShard().catch((error) => ({ ok: false as const, code: "error", message: errorMessage(error) }));
+      if (!resumed.ok) {
+        console.error("workspace_split_resume_failed", { workspaceId: this.workspaceId, shard: this.storageId, code: resumed.code, error: resumed.message });
+        if (this.splitRecord !== null) await this.ensureAlarmBy(Date.now() + 2_000);
+      }
+    }
     if (this.preparedTx !== null && Date.now() - this.preparedTx.at >= this.prepareTimeoutMs) {
       await this.resolvePrepared().catch((error) => console.error("workspace_tx_resolve_failed", { workspaceId: this.workspaceId, error: errorMessage(error) }));
     }
@@ -4689,6 +4772,11 @@ interface CachedResult {
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/** A split holds writes once this few rows written during the copy are still to send. */
+const SPLIT_FENCE_AT_ROWS = 200;
+/** How long a split waits for writes in progress before its last step. */
+const SPLIT_QUIESCE_MS = 5_000;
 
 interface PreparedTx {
   txId: string;

@@ -133,9 +133,13 @@ curl -X POST "$URL/engine/workspaces/$ID/shards/split" \
 
 `{ "shard": "<id>.s<n>", "at": <hash> }` picks the shard and the first hash
 the new shard takes; by default it is the control shard (the workspace id)
-and the middle of its range. Writes to that shard wait (503 `shard_splitting`,
-retried by the client) while its rows are copied; reads go on. A split that
-stops part-way resumes when asked again. Personal fields move as
+and the middle of its range. The shard goes on taking reads and writes while its rows are copied;
+rows written meanwhile are sent again as they ended up. Writes wait (503
+`shard_splitting`, retried by the client) only for the last step: the last
+of those rows, the new directory, and deleting the moved rows from the old
+shard, during which reads of that shard wait too. The answer's `fenceMs` is
+how long that was. A split that stops part-way goes on by itself from the
+shard's alarm, and asking again does the same. Personal fields move as
 ciphertext and open on the new shard, and erasing a subject
 (`DELETE /subjects/:id`, or deleting the auth user) reaches every shard.
 Auth profiles (`$users`) are kept whole on every shard, so a row on any shard
