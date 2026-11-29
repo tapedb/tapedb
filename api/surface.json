@@ -1243,6 +1243,7 @@
           "fetch": "(request: Request) => Promise<Response>",
           "splitShard": "(input?: { at?: number; placements?: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
           "acceptSplitRows": "(batch: SplitBatch & { source: string; }) => Promise<number>",
+          "flushShardLog": "() => Promise<boolean>",
           "reloadShardDirectory": "() => Promise<number>",
           "eraseSubjectOnShard": "(subject: string) => Promise<void>",
           "eraseAuthSubject": "(user: string) => Promise<void>",
@@ -2498,7 +2499,9 @@
           "audit": "readonly AuditRow[] | undefined",
           "floor": "number | undefined",
           "vectorState": "readonly SqlRow[] | undefined",
-          "deletes": "readonly { table: string; id: string; }[] | undefined"
+          "deletes": "readonly { table: string; id: string; }[] | undefined",
+          "session": "string | undefined",
+          "reset": "boolean | undefined"
         }
       },
       "SplitErrorCode (src/shards/split.ts)": {

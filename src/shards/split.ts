@@ -48,7 +48,7 @@ import { NAMESPACES, toSnakeCase } from "../engine/registry";
 import type { DeploymentConfig } from "../engine/config";
 import type { SqlExecutor, SqlRow, SqlValue } from "../engine/tx-sql";
 import { parseShardName, shardName } from "../engine/r2-keys";
-import { HASH_SPACE, type ShardDirectory, hashKey, shardsOf } from "./directory";
+import { HASH_SPACE, type ShardDirectory, hashKey, shardForHash, shardsOf } from "./directory";
 import { REPLICATED_MODELS, type ReadGraph } from "./read-fanout";
 import { SPLIT_HIDDEN_TABLE } from "../engine/query-compile";
 
@@ -77,7 +77,18 @@ export interface SplitRecord {
    * and this shard is telling the others. `dropping`: it serves again, with
    * the rows it gave away hidden from reads, and deletes them a batch at a time.
    */
-  readonly state: "copying" | "fencing" | "published" | "dropping";
+  readonly state: "copying" | "fencing" | "published" | "dropping" | "scrubbing";
+  /**
+   * `scrubbing` only: where the scan for rows this shard does not own has
+   * got to (a table index and the last id read).
+   */
+  readonly cursor?: { table: number; after: string };
+  /**
+   * Names this copy to the new shard, which keeps it in its SQLite and not
+   * in its log. A new shard that lost its storage no longer has it, refuses
+   * the next batch, and the copy starts again from nothing.
+   */
+  readonly session?: string;
   /** The source's sequence when the split began; receipts after it are sent again at the fence. */
   readonly startSeq?: number;
   /**
@@ -393,6 +404,46 @@ export interface SplitBatch {
   readonly vectorState?: ReadonlyArray<SqlRow>;
   /** Rows copied earlier that were deleted on the source since. */
   readonly deletes?: ReadonlyArray<{ table: string; id: string }>;
+  /** The copy this batch belongs to (SplitRecord.session). */
+  readonly session?: string;
+  /**
+   * The first batch of a full copy: the new shard empties its model tables
+   * first. It is in no directory, so whatever it holds is left from a copy
+   * that was abandoned, and rows deleted on the source since would stay.
+   */
+  readonly reset?: boolean;
+}
+
+export const SPLIT_SESSION_TABLE = "_tapedb_split_session";
+
+/** True when this shard is taking the copy `session`. */
+export function inSplitSession(sql: SqlExecutor, session: string | undefined): boolean {
+  if (session === undefined) return true;
+  if (!hasTable(sql, SPLIT_SESSION_TABLE)) return false;
+  return sql.one<{ id: string }>(`SELECT id FROM "${SPLIT_SESSION_TABLE}"`)?.id === session;
+}
+
+/**
+ * Rows this shard holds that the directory gives to another shard: after a
+ * restore from R2 that reached back before a split finished deleting them.
+ * Scans from `cursor`, lists what it finds as hidden, and returns where to
+ * go on from, or null at the end.
+ */
+export function hideForeignRows(sql: SqlExecutor, placements: SplitPlacements, directory: ShardDirectory, shard: string, cursor: { table: number; after: string }): { table: number; after: string } | null {
+  const tables = parentFirst();
+  for (let index = cursor.table; index < tables.length; index += 1) {
+    const { model, table } = tables[index]!;
+    if (REPLICATED_MODELS.has(model)) continue;
+    const column = toSnakeCase(placements[model] ?? "id");
+    const read = sql.all(`SELECT id, "${column}" AS key FROM "${table}" WHERE id > ? ORDER BY id LIMIT ?`, index === cursor.table ? cursor.after : "", SPLIT_BATCH_ROWS);
+    for (const row of read) {
+      if (row.key === null || row.key === undefined) continue;
+      if (shardForHash(directory, hashKey(String(row.key))) !== shard) sql.exec(`INSERT OR IGNORE INTO "${SPLIT_HIDDEN_TABLE}" (table_name, id) VALUES (?, ?)`, table, String(row.id));
+    }
+    if (read.length === SPLIT_BATCH_ROWS) return { table: index, after: String(read[read.length - 1]!.id) };
+    if (index + 1 < tables.length) return { table: index + 1, after: "" };
+  }
+  return null;
 }
 
 const hasTable = (sql: SqlExecutor, name: string): boolean => sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, name) !== undefined;
@@ -430,6 +481,18 @@ export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: Sp
     const seq = appendLogEntry(sql, { clientTxId: null, ops: "[]", opsHash: opsHash([]), at: now }, config);
     const log = new LogWriter(sql, seq, config.logPartBytes);
     log.push({ op: "state:begin" });
+    if (batch.reset) {
+      for (const { table } of parentFirst().reverse()) {
+        log.push({ op: "state:truncate", table, moved: true });
+        sql.exec(`DELETE FROM "${table}"`);
+      }
+      // Nothing those deletes queued may go out: the vectors, and any change
+      // to report, belong to rows another shard still holds.
+      for (const table of ["_vector_queue", "_vector_state", "_personal_changes"]) if (hasTable(sql, table)) sql.exec(`DELETE FROM "${table}"`);
+      sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_SESSION_TABLE}" (id TEXT NOT NULL)`);
+      sql.exec(`DELETE FROM "${SPLIT_SESSION_TABLE}"`);
+      if (batch.session !== undefined) sql.exec(`INSERT INTO "${SPLIT_SESSION_TABLE}" (id) VALUES (?)`, batch.session);
+    }
     const columnsOf = new Map<string, Set<string>>();
     for (const { table, row } of batch.rows) {
       if (!tables.has(table)) throw new SplitError("invalid_split", `"${table}" is not a table of this schema.`);
@@ -451,7 +514,7 @@ export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: Sp
       // Its history stays with the shard it was deleted on.
       sql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, id);
     }
-    if (batch.rows.length > 0 || (batch.deletes?.length ?? 0) > 0) {
+    if (batch.reset || batch.rows.length > 0 || (batch.deletes?.length ?? 0) > 0) {
       // Recovery replays the rows with capture on, so it is told to forget too.
       log.push({ op: "state:audit-clear" });
       forgetSplitWrites(sql, seq);

@@ -792,3 +792,40 @@ Test: 2,400 rows, half moved; while the split runs, a reader checks on every
 answer that the workspace's count and its distinct ids are exact, and
 writes a row whenever it sees the shard dropping. With the condition taken
 out of the compiler, the same test counts 3,132.
+
+**Phase 3, step 4: a split and a shard that loses its storage (2026-11-29).**
+The split's record, its triggers and the hidden list are in the shard's
+SQLite and not on the tape. Rather than put them there, each loss is made
+safe by something that needs no record:
+
+- **The old shard, restored to before it finished deleting.** Any shard
+  restored from R2 in a workspace with several shards now scans its model
+  tables for rows whose partition key the stored directory gives to another
+  shard, lists them as hidden, and deletes them (`scrubbing`, then
+  `dropping`). It answers 503 until the scan is done. This does not depend
+  on which split left the rows, or on there having been one.
+- **The new shard, after it was published.** Its copy of the moved rows
+  must be in R2 before the old shard gives them up, or losing the new
+  object would lose them. The old shard asks the new one to ship its log
+  (`flushShardLog`) once before it holds writes, for the bulk, and once
+  inside the fence, for the tail; if the second fails, nothing is published.
+  This puts one R2 write of the new shard inside the fence.
+- **The new shard, lost during the copy.** Each full copy has a session id,
+  kept in the new shard's SQLite and not in its log, and sent with every
+  batch. A new shard restored from R2 has no session, refuses the batch,
+  and the copy starts again.
+- **Rows left in a new shard by a copy that was abandoned.** A full copy's
+  first batch empties the new shard's model tables (`state:truncate` in its
+  log), and its vector queue and state, so a row deleted on the old shard
+  since cannot come back, and no queued delete for those rows reaches the
+  index.
+
+Not covered: writes the old shard took after its log last reached R2 are
+lost with its storage, as for any shard; and for moved rows the new shard
+then has a newer copy than the restored old shard ever shipped, which is
+correct, while for rows that stayed the loss is the ordinary one.
+
+Tests wipe each shard at the bad moment: the old shard comes back with all
+60 rows, answers 503, and after its alarm holds only its own; a new shard
+lost after two batches is filled again with exactly its rows; a row
+deleted after an abandoned copy does not reappear.

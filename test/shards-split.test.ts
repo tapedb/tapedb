@@ -478,6 +478,8 @@ describe("a moved row is not a change", () => {
     const reborn = h.open(name);
     await reborn.context.ready;
     for (let i = 0; i < 20 && (h.rooms.get(name)!.db.query("SELECT COUNT(*) AS n FROM message").get() as { n: number }).n === 0; i++) await reborn.room.alarm();
+    // A shard restored from R2 first checks that it holds no other shard's rows.
+    await reborn.room.alarm();
     expect(await history()).toEqual(after);
   });
 
@@ -589,6 +591,91 @@ describe("one export and one command for a split workspace", () => {
       console.log = realLog;
     }
     expect(h.rowsOn(WS).length + h.rowsOn(shardName(WS, 1)).length).toBe(20);
+  });
+});
+
+describe("a split and a shard that loses its storage", () => {
+  afterEach(() => useStoredDirectorySource());
+  const fresh = () => defineTapeDB({ schema: schema({ message: model({ room: t.string(), body: t.string(), n: t.number() }).partitionBy("room").access(anyone) }) });
+  const wipe = async (h: ReturnType<typeof harness>, name: string) => {
+    h.rooms.delete(name);
+    const reborn = h.open(name);
+    await reborn.context.ready;
+    return reborn;
+  };
+
+  test("the old shard, restored to before it deleted what it gave away, deletes it again before it serves", async () => {
+    useStoredDirectorySource();
+    const h = harness(fresh() as never);
+    for (let i = 0; i < 60; i++) await h.insert(`l${String(i).padStart(2, "0")}`, `key-${i}`, i);
+    // Everything so far is in R2; the split's deletes will not be.
+    await h.rooms.get(WS)!.room.alarm();
+    expect((await h.split()).status).toBe(200);
+    const moved = h.rowsOn(shardName(WS, 1)).length;
+    expect(moved).toBeGreaterThan(0);
+    expect(h.rowsOn(WS)).toHaveLength(60 - moved);
+    // The object's storage is gone before its log shipped again: R2 has all 60 rows for it.
+    const reborn = await wipe(h, WS);
+    expect(h.rowsOn(WS)).toHaveLength(60);
+    // Until it has checked, it does not answer: it would show the moved rows twice.
+    expect((await h.call("/query", { query: { message: { $: { limit: 0, count: true } } } })).status).toBe(503);
+    await reborn.room.alarm();
+    expect(h.rowsOn(WS)).toHaveLength(60 - moved);
+    const stored = (await readStoredDirectory(h.data as never, WS))!.directory;
+    for (const row of h.rowsOn(WS)) expect(shardForKey(stored, row.room)).toBe(WS);
+    const count = (await (await h.call("/query", { query: { message: { $: { limit: 0, count: true } } } })).json()) as { pageInfo: { message: { count: number } } };
+    expect(count.pageInfo.message.count).toBe(60);
+  });
+
+  test("the new shard, lost part-way through the copy, is filled again from nothing", async () => {
+    useStoredDirectorySource();
+    const h = harness(fresh() as never);
+    for (let i = 0; i < 1_300; i += 100) {
+      const ops = Array.from({ length: 100 }, (_, n) => ({ op: "insert", namespace: "message", id: `c${String(i + n).padStart(4, "0")}`, key: `key-${(i + n) % 400}`, values: { room: `key-${(i + n) % 400}`, body: "b", n: i + n } }));
+      expect((await h.call("/transact", { txId: crypto.randomUUID(), ops })).status).toBe(200);
+    }
+    const name = shardName(WS, 1);
+    let calls = 0;
+    let lost = false;
+    h.hooks.beforeAccept = async () => {
+      calls += 1;
+      // After its second batch the new object's storage is gone, with rows already sent to it.
+      if (calls === 3 && !lost) { lost = true; h.rooms.delete(name); }
+    };
+    const first = await h.split();
+    expect(first.status).toBe(503);
+    expect(await readStoredDirectory(h.data as never, WS)).toBeNull();
+    h.hooks.beforeAccept = undefined;
+    // Asked again, the copy starts over; nothing sent before the loss is assumed.
+    expect((await h.split()).status).toBe(200);
+    const stored = (await readStoredDirectory(h.data as never, WS))!.directory;
+    const expected = Array.from({ length: 1_300 }, (_, i) => `key-${i % 400}`).filter((room) => shardForKey(stored, room) === name).length;
+    expect(h.rowsOn(name)).toHaveLength(expected);
+    expect(h.rowsOn(WS).length + h.rowsOn(name).length).toBe(1_300);
+  });
+
+  test("rows left in a new shard by a copy that was abandoned do not come back", async () => {
+    useStoredDirectorySource();
+    const h = harness(fresh() as never);
+    for (let i = 0; i < 40; i++) await h.insert(`g${i}`, `key-${i}`, i);
+    let fail = false;
+    let calls = 0;
+    h.hooks.beforeAccept = () => { calls += 1; if (fail && calls > 2) throw new Error("cut off"); };
+    fail = true;
+    expect((await h.split()).status).toBe(503);
+    fail = false;
+    h.hooks.beforeAccept = undefined;
+    const left = h.rowsOn(shardName(WS, 1));
+    expect(left.length).toBeGreaterThan(0);
+    // The old shard forgets the split entirely (as a restore from R2 would), and a row it had sent is deleted.
+    h.rooms.get(WS)!.db.exec(`DELETE FROM "_tapedb_split"`);
+    for (const trigger of h.rooms.get(WS)!.db.query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '_tapedb_split_a*'").all() as Array<{ name: string }>) h.rooms.get(WS)!.db.exec(`DROP TRIGGER "${trigger.name}"`);
+    (h.rooms.get(WS)!.room as unknown as { splitRecord: unknown }).splitRecord = null;
+    const gone = left[0]!;
+    expect((await h.call("/transact", { txId: crypto.randomUUID(), ops: [{ op: "delete", namespace: "message", id: gone.id, key: gone.room }] })).status).toBe(200);
+    expect((await h.split()).status).toBe(200);
+    expect(h.rowsOn(shardName(WS, 1)).some((row) => row.id === gone.id)).toBe(false);
+    expect(h.rowsOn(WS).length + h.rowsOn(shardName(WS, 1)).length).toBe(39);
   });
 });
 
