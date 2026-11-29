@@ -117,6 +117,15 @@ the answers (ordered rows cut to the limit, counts, aggregate groups). Until
 later steps a read across shards cannot page with a cursor, include models
 that are not placed together, or run a named SQL query.
 
+Live queries follow the same rules. When `session:ready` says the workspace
+has more than one shard, the client reads `/shards` and subscribes a live
+query on a read-only socket per shard it may touch (one when `where` pins the
+key), merging their answers as the Worker does. The shard sockets share the
+client's claim. A live query across shards shows a refused read as its
+`error`, and `loadMore` is refused across shards for now. Optimistic writes
+show in live queries read through the client's own socket; across shards a
+write appears when its shard pushes it.
+
 ### Vectors
 
 `t.vector({ dimensions })` is an embedding: a fixed-length list of numbers.

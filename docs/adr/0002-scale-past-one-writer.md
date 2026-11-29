@@ -310,3 +310,17 @@ so a client knows to read the directory only when there is more than one
 shard. Found for step 4: the room takes its workspace id from its Durable
 Object's name, so a second shard's name must still lead back to the
 workspace.
+
+**Phase 1, step 3b-2: live queries across shards (2026-11-29).** The client
+merges, because a Worker cannot hold a subscription open. On `session:ready`
+with more than one shard the model client reads `/shards`, and a live query
+that may touch several shards subscribes on a read-only client per shard
+(`src/model/sharded-reads.ts`): its socket carries `?shard=`, it shares the
+parent's token cache (one claim serves every shard), and its outbox is in
+memory so it cannot flush the parent's queued writes. Answers merge with the
+Worker's `mergeAnswers`; the merged state is cached per query key so a
+component's snapshot stays the same object while no shard changed. A query
+pinned to one key reads that shard alone; a refused read shows as the
+query's `error`; the query re-attaches when the directory changes. Not yet:
+`loadMore` across shards, and optimistic writes in a live query read through
+shard sockets (the write shows when its shard pushes it).

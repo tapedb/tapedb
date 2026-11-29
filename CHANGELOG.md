@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Live queries span shards: when a workspace has more than one shard, the client subscribes a live query on a read-only socket per shard it may touch, sharing one claim, and merges their answers. A query pinned to one key reads that shard alone. Paging a live query across shards with `loadMore` is refused for now.
+
 - `GET /engine/workspaces/<id>/shards` answers a workspace's shard directory, `?shard=<name>` addresses one shard (`unknown_shard` when the directory has no such shard), and `session:ready` carries `shards: { count, epoch }`, for clients that read live queries across shards.
 
 - Reads span shards once a workspace has more than one: the Worker sends a query to every shard it may touch, or only the partition key's shard when `where` pins it, and merges the answers into the one a single shard would give. Paging with a cursor, includes between models not placed together and named SQL are refused across shards for now (`paging_across_shards`, `include_across_shards`, `sql_across_shards`).

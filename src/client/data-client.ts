@@ -503,6 +503,9 @@ function claimExpiry(token: string): number | undefined {
  * its writes failed. A token without a readable `exp` is not reused.
  */
 function cachedToken(getToken: () => Promise<string>): TokenSource {
+  // Already a cache (a shard's read client shares its parent's): reuse it, so
+  // an invalidate() reaches the one cache every shard reads from.
+  if (typeof (getToken as Partial<TokenSource>).invalidate === "function") return getToken as TokenSource;
   let cached: { token: string; exp: number } | undefined;
   let pending: Promise<string> | undefined;
   let generation = 0;
@@ -592,6 +595,41 @@ interface TopicProgress {
 class DataClientImpl {
 
   private readonly config: ResolvedConfig;
+  private readonly shardListeners = new Set<(shards: { count: number; epoch: number }) => void>();
+
+  /** Called with the workspace's shard count and epoch on every `session:ready` that carries them. */
+  onShards(listener: (shards: { count: number; epoch: number }) => void): () => void {
+    this.shardListeners.add(listener);
+    return () => this.shardListeners.delete(listener);
+  }
+
+  /**
+   * The token source this client uses, for the read-only clients the model
+   * client opens per shard: one claim serves every shard of a workspace, so
+   * they share it instead of each asking for their own.
+   */
+  tokenSource(): (() => Promise<string>) | undefined {
+    return this.config.getToken ?? undefined;
+  }
+
+  /** The workspace's shard directory, from the Worker's `/shards` route. */
+  async shardDirectory(): Promise<{ workspaceId: string; epoch: number; ranges: Array<{ from: number; shard: string }> }> {
+    const token = await this.requireToken();
+    const response = await this.fetchImpl(`${this.config.apiUrl}/engine/workspaces/${this.config.workspaceId}/shards`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const body = (await response.json().catch(() => null)) as { ok?: boolean; workspaceId?: string; epoch?: number; ranges?: Array<{ from: number; shard: string }> } | null;
+    if (!response.ok || body?.ok !== true || !Array.isArray(body.ranges) || typeof body.epoch !== "number") {
+      throw new Error(`tapedb: could not read the shard directory (HTTP ${response.status}).`);
+    }
+    return { workspaceId: this.config.workspaceId, epoch: body.epoch, ranges: body.ranges };
+  }
+
+  /** The websocket URL this client connects to. */
+  socketUrl(): string {
+    return this.config.websocketUrl;
+  }
   private readonly fetchImpl: FetchLike;
   private readonly createWebSocket: WebSocketFactory | undefined;
   private readonly outbox: Outbox;
@@ -1800,6 +1838,12 @@ class DataClientImpl {
         // own entry, so every room re-announces with the id in hand.
         this.sessionClientId = typeof message.clientId === "string" ? message.clientId : undefined;
         for (const target of [...this.presenceListeners.keys()]) this.notifyPresence(target);
+        // How many shards the workspace has (ADR 0002); the model client reads
+        // the directory and opens a socket per shard when there is more than one.
+        const shards = message.shards;
+        if (shards && Number.isInteger(shards.count) && Number.isInteger(shards.epoch)) {
+          for (const listener of [...this.shardListeners]) listener(shards);
+        }
         return;
       }
       case "topic:joined": {

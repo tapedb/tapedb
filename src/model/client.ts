@@ -23,6 +23,7 @@ import {
   type HeadlessDataClient,
   type StoredFile,
 } from "../client/data-client";
+import { ShardedReads } from "./sharded-reads";
 import { stableStringify } from "../client/stable";
 import type { Outbox, OutboxFactory } from "../client/outbox";
 import type { StorageObject } from "../client/storage-client";
@@ -558,6 +559,8 @@ interface Runtime {
   parts: HeadlessDataClient;
   graph: Record<string, ModelInfo>;
   snapshots: Map<string, { state: QueryState; view: LiveState<unknown> }>;
+  /** Live queries across shards (ADR 0002), once the workspace has more than one. */
+  shards?: ShardedReads;
 }
 
 type Project<T> = (data: QueryResult, pageInfo: QueryPageInfo) => T;
@@ -595,9 +598,56 @@ export class Query<T> implements PromiseLike<T> {
 
   /** Live results. The listener runs now with the current state, then on every change. */
   subscribe(listener: (state: LiveState<T>) => void): () => void {
-    const stop = this.runtime.impl.subscribeQuery(this.document, () => listener(this.snapshot()));
-    listener(this.snapshot());
-    return stop;
+    const notify = () => listener(this.snapshot());
+    let detach = this.attach(notify);
+    // When the workspace's shards change, follow them: the query re-attaches
+    // to the shards it now reads from.
+    const off = this.runtime.shards?.onChange(() => {
+      detach();
+      detach = this.attach(notify);
+      notify();
+    });
+    notify();
+    return () => {
+      detach();
+      off?.();
+    };
+  }
+
+  private attach(notify: () => void): () => void {
+    const plan = this.runtime.shards?.plan(this.document);
+    if (plan?.kind === "shards") {
+      const stops = plan.shards.map((shard) => this.runtime.shards!.client(shard).subscribeQuery(plan.document, notify));
+      return () => {
+        for (const stop of stops) stop();
+      };
+    }
+    if (plan?.kind === "refused") return () => undefined;
+    return this.runtime.impl.subscribeQuery(this.document, notify);
+  }
+
+  /** The raw state, from the parent client, or merged across the shards it reads. */
+  private state(): QueryState {
+    const plan = this.runtime.shards?.plan(this.document);
+    if (plan?.kind === "shards") {
+      const merged = this.runtime.shards!.state(plan, this.document);
+      // Keyed by the shard states, so an unchanged merge returns the same object.
+      const parts = plan.shards.map((shard) => this.runtime.shards!.client(shard).getQueryState(plan.document));
+      const merges = this.runtime.shards!.merges;
+      const cached = merges.get(this.key);
+      if (cached && cached.parts.length === parts.length && cached.parts.every((part, i) => part === parts[i])) return cached.state;
+      merges.set(this.key, { parts, state: merged });
+      return merged;
+    }
+    if (plan?.kind === "refused") {
+      const merges = this.runtime.shards!.merges;
+      const cached = merges.get(this.key);
+      if (cached && cached.parts.length === 0) return cached.state;
+      const state: QueryState = { data: null, isLoading: false, error: { code: plan.code, message: plan.message } };
+      merges.set(this.key, { parts: [], state });
+      return state;
+    }
+    return this.runtime.impl.getQueryState(this.document);
   }
 
   /**
@@ -605,7 +655,7 @@ export class Query<T> implements PromiseLike<T> {
    * can back `useSyncExternalStore`.
    */
   snapshot(): LiveState<T> {
-    const state = this.runtime.impl.getQueryState(this.document);
+    const state = this.state();
     const cached = this.runtime.snapshots.get(this.key);
     if (cached && cached.state === state) return cached.view as LiveState<T>;
 
@@ -622,6 +672,9 @@ export class Query<T> implements PromiseLike<T> {
 export class PageQuery<R> extends Query<Page<R>> {
   /** Live only: appends the next page to this subscription. False when there is none. */
   loadMore(): Promise<boolean> {
+    if (this.runtime.shards?.plan(this.document).kind === "shards") {
+      return Promise.reject(new Error("tapedb: paging a live query across shards is not supported yet; filter on the partition key so the page comes from one shard."));
+    }
     return this.runtime.impl.loadMore(this.document);
   }
 }
@@ -748,7 +801,13 @@ export function createClient<M extends Models, Q extends SqlQueries = {}>(
     },
     outbox ? { ...deps, outbox } : deps
   );
-  const runtime: Runtime = { impl, parts, graph: config.schema.graph, snapshots: new Map() };
+  const runtime: Runtime = {
+    impl,
+    parts,
+    graph: config.schema.graph,
+    snapshots: new Map(),
+    shards: new ShardedReads(impl, { workspaceId: config.workspace, apiUrl: config.url, schema: config.schema.clientSchema }, deps, config.schema.graph),
+  };
 
   const extras: ClientExtras = {
     async $transaction(writes) {
@@ -815,6 +874,7 @@ export function createClient<M extends Models, Q extends SqlQueries = {}>(
       for (const other of acrossClients.values()) other.$reconnect();
     },
     $close: () => {
+      runtime.shards?.close();
       impl.close();
       for (const other of acrossClients.values()) other.$close();
       acrossClients.clear();
