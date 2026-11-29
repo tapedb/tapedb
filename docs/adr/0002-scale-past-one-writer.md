@@ -524,3 +524,21 @@ search no longer refuses a split.
 
 With this, a split refuses only files whose rules attach them to rows and
 relations between models that are not placed together.
+
+**Phase 1, step 5b: one export, and the split command (2026-11-29).**
+`/export` of a split workspace is joined in the Worker
+(`src/shards/export-merge.ts`) into the format a single shard streams: the
+control shard's header with the highest sequence of any shard, every row
+once (a replicated model from the control shard only), the files, and one
+end line whose `consistent` is true only when every shard's was. So export,
+backup, restore and import need no change, and a backup of a split
+workspace restores into an unsplit one. Shards are not read at one instant;
+until transactions span shards (phase 2), no write does either, so there is
+no state between two shards to tear. Phase 2 has to give the export a
+common cut. `tapedb shards` shows the directory and `tapedb shards split`
+runs a split, asking again while the shard answers 503.
+
+Left in phase 1: moving a split workspace between jurisdictions, `loadMore`
+and optimistic writes for live queries across shards, and the two things a
+split still refuses (files attached to rows, relations between models not
+placed together).

@@ -31,6 +31,7 @@ import { migrateCheck, migrateDev, migrateRollback, readMigrations, readSnapshot
 import { migrateSquash } from "./squash";
 import { mintToken, startStudio } from "./studio";
 import { moveWorkspaces } from "./move";
+import { shardsCommand } from "./shards";
 import { backupWorkspace, restoreWorkspace } from "./backup";
 import { loadSchema } from "./load-schema";
 import { parseFlags } from "./flags";
@@ -437,6 +438,7 @@ Usage:
   npx tapedb-cli restore --from <dir> [--into <uuid>] [--url <worker-url>] [--dry-run]
   npx tapedb-cli erase --workspace <uuid> --confirm <uuid> [--url <worker-url>]
   npx tapedb-cli move --to eu|fedramp|none --workspaces <file> [--url <worker-url>]
+  npx tapedb-cli shards [split] --workspace <uuid> [--shard <name>] [--at <hash>] [--url <worker-url>]
 
 Commands:
   init    Write tapedb.schema.ts, worker.ts, wrangler.jsonc and .dev.vars,
@@ -470,6 +472,10 @@ Commands:
           backup came from). --dry-run verifies and prints counts and hashes.
   erase   Delete a workspace for good: its data, history and files (owner claim).
           --confirm must repeat the workspace id. The id answers 410 afterwards.
+  shards  Show a workspace's shards, or split one in two (owner claim): rows
+          whose key falls in the upper half of its range move to a new shard.
+          Writes to that shard wait while rows are copied; the command waits
+          too, and running it again resumes a split that was cut off.
 `);
   return 0;
 }
@@ -714,6 +720,7 @@ export async function run(argv: string[]): Promise<number> {
   if (command === "restore") return restoreWorkspace(argv.slice(1));
   if (command === "erase") return eraseWorkspace(argv.slice(1));
   if (command === "move") return moveWorkspaces(argv.slice(1));
+  if (command === "shards") return shardsCommand(argv.slice(1));
   if (command === undefined || command === "--help" || command === "-h") {
     return usage();
   }

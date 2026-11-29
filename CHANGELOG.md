@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `/export` of a workspace with several shards is one stream again: every shard's export joined in the usual format, each row once (auth profiles from the control shard only), so `tapedb export`, `backup` and `restore` cover the whole workspace. New command: `tapedb shards --workspace <uuid>` shows a workspace's shards, and `tapedb shards split` splits one, waiting while rows are copied and resuming a split that was cut off.
+
 - Vector search works across shards. A split leaves vectors in the workspace's index: the new shard takes over each moved row's index state, the source forgets it without deleting the vector, and unchanged vectors are not sent again. `/search` asks every shard and merges by score (one embedding and one index query per shard; hybrid order without a reranker is approximate across shards). Erasing a workspace purges the vectors of every shard.
 
 - Erasing a workspace erases every shard. `DELETE /engine/workspaces/<id>` has each other shard wipe its rows and its own log and snapshots before the control shard deletes the rest, and a shard that fails stops the erase so that asking again finishes it. Before, a split workspace's other shards kept their rows after an erase.

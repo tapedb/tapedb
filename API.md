@@ -142,7 +142,15 @@ split cannot yet carry files whose rules attach them to rows, or a relation
 between models that are not placed together, and is refused with
 `split_unsupported` while a workspace uses one.
 
-Some routes answer for the one shard they reach: `/export`, `/import`,
+`/export` joins every shard's export into one stream in the usual format,
+each row once, so `tapedb export`, `backup` and `restore` work as before;
+the header's `shards` says how many were joined, and `?shard=<name>` exports
+one. From the command line, `npx tapedb-cli shards --workspace <uuid>` shows
+the directory and `npx tapedb-cli shards split --workspace <uuid>
+[--shard <name>] [--at <hash>]` splits a shard, waiting while rows are
+copied and resuming a split that was cut off.
+
+Some routes answer for the one shard they reach: `/import`,
 `/log`, `/metrics`, the `/vector` operator routes and the `/webhooks` routes. Once a workspace has
 several shards they are refused with `shard_required` unless the request
 names one with `?shard=<name>`; `GET /shards` lists them. Moving a workspace
