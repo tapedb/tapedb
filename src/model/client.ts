@@ -630,12 +630,12 @@ export class Query<T> implements PromiseLike<T> {
   private state(): QueryState {
     const plan = this.runtime.shards?.plan(this.document);
     if (plan?.kind === "shards") {
-      const merged = this.runtime.shards!.state(plan, this.document);
       // Keyed by the shard states, so an unchanged merge returns the same object.
       const parts = plan.shards.map((shard) => this.runtime.shards!.client(shard).getQueryState(plan.document));
       const merges = this.runtime.shards!.merges;
       const cached = merges.get(this.key);
       if (cached && cached.parts.length === parts.length && cached.parts.every((part, i) => part === parts[i])) return cached.state;
+      const merged = this.runtime.shards!.state(plan, this.document, this.key);
       merges.set(this.key, { parts, state: merged });
       return merged;
     }
@@ -672,9 +672,8 @@ export class Query<T> implements PromiseLike<T> {
 export class PageQuery<R> extends Query<Page<R>> {
   /** Live only: appends the next page to this subscription. False when there is none. */
   loadMore(): Promise<boolean> {
-    if (this.runtime.shards?.plan(this.document).kind === "shards") {
-      return Promise.reject(new Error("tapedb: paging a live query across shards is not supported yet; filter on the partition key so the page comes from one shard."));
-    }
+    const plan = this.runtime.shards?.plan(this.document);
+    if (plan?.kind === "shards") return this.runtime.shards!.loadMore(this.key, plan, this.document);
     return this.runtime.impl.loadMore(this.document);
   }
 }

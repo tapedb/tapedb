@@ -236,6 +236,7 @@ function executePages(
       returned: page.length,
       hasMore,
       ...(nextCursor === undefined ? {} : { nextCursor }),
+      ...rowCursors(node, page),
       ...(count === undefined ? {} : { count }),
       ...(aggregate === undefined ? {} : { aggregate }),
     };
@@ -545,6 +546,18 @@ function rowToApi(entity: HydratedEntity): Record<string, unknown> {
  * Requires an explicit order: without one there is no total order for a keyset
  * cursor to sit in. Null ordering values use SQLite's null-aware ordering.
  */
+/** Each row's own cursor, when the query asked for them and every ordering value can be one. */
+function rowCursors(node: CompiledNode, page: HydratedEntity[]): { cursors?: string[]; orderDirections?: ("asc" | "desc")[] } {
+  if (!node.rowCursors || node.order.length === 0) return {};
+  const cursors: string[] = [];
+  for (const entity of page) {
+    const cursor = cursorFor(node, [entity], true);
+    if (cursor === undefined) return {};
+    cursors.push(cursor);
+  }
+  return { cursors, orderDirections: node.order.map((entry) => entry.direction) };
+}
+
 function cursorFor(
   node: CompiledNode,
   page: HydratedEntity[],

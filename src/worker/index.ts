@@ -48,8 +48,8 @@ import { RouteError, partsForOps, type Placements } from "../shards/route-tx";
 import { runAcrossShards, type TxParticipant } from "../shards/two-phase";
 import { readTrustedRoleClaim } from "../engine/trusted-claim";
 import { SHARDS_HEADER, movedEpoch, movedResponse } from "../shards/moved";
-import { controlShard, shardsOf, type ShardDirectory } from "../shards/directory";
-import { ReadRouteError, checkReadAcrossShards, mergeAnswers, shardDocument, shardsForQuery, type ReadGraph, type ShardAnswer } from "../shards/read-fanout";
+import { controlShard, shardForKey, shardsOf, type ShardDirectory } from "../shards/directory";
+import { ReadRouteError, checkReadAcrossShards, compareBy, mergeAnswers, shardDocument, shardsForQuery, type ReadGraph, type ShardAnswer } from "../shards/read-fanout";
 import {
   authenticateEngineRequest,
   ClaimError,
@@ -512,9 +512,48 @@ function resolveShards(options: DefineTapeDBOptions["shards"], graph: ReadGraph,
   }
   if (!Number.isInteger(auto.max) || auto.max < 2) throw new Error("tapedb: shards.auto.max must be a whole number of at least 2.");
   if (problems.length > 0) throw new Error(`tapedb: shards.auto needs a schema whose rows can be placed: ${problems.join("; ")}.`);
-  const named = Object.keys(queries ?? {});
-  if (named.length > 0) throw new Error(`tapedb: shards.auto cannot be on with named SQL queries (${named.join(", ")}): a named query reads one shard, and would be refused after a split.`);
+  const named = Object.entries(queries ?? {}).filter(([, query]) => (query as { shards?: unknown }).shards === undefined).map(([name]) => name);
+  if (named.length > 0) throw new Error(`tapedb: shards.auto needs every named SQL query to say how it runs across shards; ${named.join(", ")} ${named.length === 1 ? "does" : "do"} not. Add shards: { key } or shards: { merge } to sqlQuery().`);
   return { placements, problems, auto };
+}
+
+/**
+ * A named SQL query over several shards. A statement sees one shard's rows,
+ * so the schema says how it is to be run: on the shard that owns one of its
+ * parameters (`shards: { key }`), or on every shard with the rows put
+ * together (`shards: { merge }`). One that says neither is refused.
+ */
+async function sqlFetch(env: Env, request: Request, directory: ShardDirectory, queries: DeploymentConfig["queries"], body: string): Promise<Response> {
+  let parsed: { name?: unknown; params?: Record<string, unknown> };
+  try {
+    parsed = JSON.parse(body) as typeof parsed;
+  } catch {
+    return apiError(400, "invalid_envelope", "Request body must be valid JSON.");
+  }
+  const name = typeof parsed?.name === "string" ? parsed.name : "";
+  const query = Object.hasOwn(queries, name) ? queries[name] : undefined;
+  // An unknown query gets the room's own answer.
+  if (!query) return postTo(env, controlShard(directory), request, directory, body);
+  const across = query.shards;
+  if (across === undefined) {
+    return apiError(409, "sql_across_shards", `"${name}" reads one shard, and this workspace has several. Say how it runs across them in the schema: sqlQuery({ shards: { key: "<param>" } }) for a query of one partition key, or { merge: { orderBy, limit } } to put every shard's rows together.`);
+  }
+  if ("key" in across) {
+    const value = parsed.params?.[across.key];
+    if (typeof value !== "string" && typeof value !== "number") return apiError(400, "invalid_query_params", `"${name}" is routed by its "${across.key}" parameter, which must be a string or a number.`);
+    return postTo(env, shardForKey(directory, String(value)), request, directory, body);
+  }
+  const responses = await Promise.all(shardsOf(directory).map((shard) => postTo(env, shard, request, directory, body)));
+  const refused = responses.find((response) => !response.ok);
+  if (refused) {
+    await Promise.all(responses.filter((response) => response !== refused).map((response) => response.body?.cancel()));
+    return refused;
+  }
+  let rows = (await Promise.all(responses.map((response) => response.json() as Promise<{ data: { rows: Record<string, unknown>[] } }>))).flatMap((answer) => answer.data.rows);
+  const order = across.merge.orderBy;
+  if (order && Object.keys(order).length > 0) rows = [...rows].sort((a, b) => compareBy(a, b, order));
+  if (across.merge.limit !== undefined) rows = rows.slice(0, across.merge.limit);
+  return json({ ok: true, data: { rows } });
 }
 
 /** One export of every shard, joined into the format of a single shard's (export-merge.ts). */
@@ -946,6 +985,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       }
 
       let searchBody: string | undefined;
+      let sqlBody: string | undefined;
       const dispatch = async (routed: ShardDirectory): Promise<Response> => {
         if (pinned !== null) return workspaceStub(env, pinned).fetch(stampRequest(forwarded, routed));
         if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
@@ -956,10 +996,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
           return routed.ranges.length > 1 ? searchFetch(env, forwarded, routed, searchBody) : postTo(env, controlShard(routed), forwarded, routed, searchBody);
         }
         if (routed.ranges.length > 1) {
-          if (roomPath === "/sql") {
-            await discardBody(request);
-            return apiError(409, "sql_across_shards", "A named SQL query reads one shard, and this workspace has several; until SQL across shards ships, use model queries.");
-          }
+          if (roomPath === "/sql" && request.method === "POST") return sqlFetch(env, forwarded, routed, config.queries, (sqlBody ??= await forwarded.text()));
           if (roomPath === "/history" && request.method === "GET") return historyFetch(env, forwarded, routed);
           if (roomPath === "/export" && request.method === "GET") return exportFetch(env, forwarded, routed);
           if (PER_SHARD_ROUTES.has(roomPath) || roomPath.startsWith("/vector/")) {
@@ -978,7 +1015,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       const epoch = movedEpoch(first);
       if (epoch === null) return first;
       router.invalidate(workspaceId, epoch);
-      if (forwarded.body !== null && searchBody === undefined) return first;
+      if (forwarded.body !== null && searchBody === undefined && sqlBody === undefined) return first;
       await first.body?.cancel();
       return dispatch(await router.directory(workspaceId));
     },
