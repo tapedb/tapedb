@@ -1,8 +1,8 @@
 import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
-import { shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
+import { HASH_SPACE, shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
 import { PREPARE_TIMEOUT_MS, TX_LOCK_WAIT_MS, TX_PREPARED_TABLE, createTxTables, type TxOutcome, type TxPart, type TxPartResult, type TxVote } from "../shards/two-phase";
 import { StoreDirectoryError, readStoredDirectoryWithRetries, storeDirectory, type StoreDirectoryErrorCode } from "../shards/stored";
-import { SPLIT_BATCH_ROWS, acceptRows, auditOf, vectorStateOf, dirtyCount, installDirtyCapture, receiptsSince, removeDirtyCapture, takeDirty, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
+import { SPLIT_BATCH_ROWS, acceptRows, auditOf, balancedSplitPoint, vectorStateOf, dirtyCount, installDirtyCapture, receiptsSince, removeDirtyCapture, takeDirty, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
 import { EXTENSION_SCHEME } from "../worker/extensions";
 import { DurableObject } from "cloudflare:workers";
@@ -245,6 +245,8 @@ export interface WorkspaceRoomOptions {
   vectorIndex?: VectorIndex;
   /** How long a prepared part of a transaction across shards waits before asking for the outcome; for tests. */
   prepareTimeoutMs?: number;
+  /** How long a shard waits between considering an automatic split; for tests. */
+  autoSplitCooldownMs?: number;
   /** Per-model and per-workspace write budgets; absent means none are checked. */
   limits?: LimitsOptions;
   /** Clock for budget windows. Tests inject one; a deployment uses the wall clock. */
@@ -382,6 +384,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
   /** Transactions this shard is deciding right now. */
   private readonly deciding = new Set<string>();
   private readonly prepareTimeoutMs: number;
+  /** Committed writes by second, for the write rate an automatic split goes by. */
+  private readonly writeSeconds = new Map<number, number>();
+  private lastAutoSplitAt = 0;
+  private readonly autoSplitCooldownMs: number;
   /** The control shard asked this shard to erase itself (eraseShard). */
   private eraseAsked = false;
   /** Boot stopped on a storage read that failed; the next request boots again. */
@@ -455,6 +461,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     this.clock = options.clock ?? Date.now;
     this.vectorIndexOverride = options.vectorIndex ?? null;
     this.prepareTimeoutMs = options.prepareTimeoutMs ?? PREPARE_TIMEOUT_MS;
+    this.autoSplitCooldownMs = options.autoSplitCooldownMs ?? AUTO_SPLIT_COOLDOWN_MS;
     void ctx.blockConcurrencyWhile(() => this.boot());
   }
 
@@ -2221,8 +2228,56 @@ export class WorkspaceRoom extends DurableObject<Env> {
     }
   }
 
+  /** Committed writes a second, over the last half minute this object was awake. */
+  private writesPerSecond(now = Date.now()): number {
+    const second = Math.floor(now / 1000);
+    let total = 0;
+    for (const [at, count] of this.writeSeconds) {
+      if (at <= second - AUTO_SPLIT_WINDOW_S) this.writeSeconds.delete(at);
+      else total += count;
+    }
+    return total / AUTO_SPLIT_WINDOW_S;
+  }
+
+  /**
+   * Splits this shard when it has grown past the deployment's size or write
+   * rate (`defineTapeDB({ shards: { auto } })`), at the point that halves
+   * its rows. Called from the alarm, which every write schedules.
+   */
+  private async maybeAutoSplit(): Promise<void> {
+    const auto = this.config.shards.auto;
+    if (auto === null || this.splitRecord !== null || this.splitting || this.erased || this.recovering || this.moveState !== null) return;
+    const now = Date.now();
+    if (now - this.lastAutoSplitAt < this.autoSplitCooldownMs) return;
+    const bytes = this.ctx.storage.sql.databaseSize;
+    const rate = this.writesPerSecond(now);
+    const reason = bytes >= auto.atBytes ? "size" : rate >= auto.atWritesPerSecond ? "writes" : null;
+    if (reason === null) return;
+    this.lastAutoSplitAt = now;
+    const name = this.storageId;
+    const directory = (await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId))?.directory ?? singleShardDirectory(this.workspaceId);
+    const mine = directory.ranges.map((range, index) => ({ ...range, to: directory.ranges[index + 1]?.from ?? HASH_SPACE })).filter((range) => range.shard === name);
+    if (shardsOf(directory).length >= auto.max || mine.length !== 1) return;
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    if (this.splitUnsupported(sql) !== null) return;
+    const at = balancedSplitPoint(sql, this.config.shards.placements, mine[0]!.from, mine[0]!.to);
+    if (at === null) {
+      // One key holds the rows: more shards would not spread them.
+      console.log("workspace_shard_split_skipped", { workspaceId: this.workspaceId, shard: name, reason, why: "rows share one partition key" });
+      return;
+    }
+    console.log("workspace_shard_split", { workspaceId: this.workspaceId, shard: name, reason, bytes, writesPerSecond: Math.round(rate), at });
+    const result = await this.splitShard({ placements: this.config.shards.placements, at });
+    if (!result.ok) console.error("workspace_auto_split_failed", { workspaceId: this.workspaceId, shard: name, code: result.code, error: result.message });
+    else this.writeSeconds.clear();
+  }
+
   /** What follows a committed transaction: metrics, the log's shipping, webhooks, the index and live queries. */
   private async afterWrite(sql: SqlExecutor, envelope: unknown, result: TxResult): Promise<void> {
+    if (!result.deduped && this.config.shards.auto !== null) {
+      const second = Math.floor(Date.now() / 1000);
+      this.writeSeconds.set(second, (this.writeSeconds.get(second) ?? 0) + 1);
+    }
     const workspaceId = this.workspaceId;
     if (result.deduped) this.metrics.count("transactions.deduped");
     else {
@@ -4149,6 +4204,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       await this.resolvePrepared().catch((error) => console.error("workspace_tx_resolve_failed", { workspaceId: this.workspaceId, error: errorMessage(error) }));
     }
     await this.trackWork(() => this.runAlarm());
+    await this.maybeAutoSplit().catch((error) => console.error("workspace_auto_split_failed", { workspaceId: this.workspaceId, shard: this.storageId, error: errorMessage(error) }));
     // Whatever the alarm scheduled next, a part still prepared is asked about in time.
     if (this.preparedTx !== null) await this.ensureAlarmBy(Math.max(Date.now() + 50, this.preparedTx.at + this.prepareTimeoutMs));
   }
@@ -4772,6 +4828,11 @@ interface CachedResult {
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/** The window the write rate for an automatic split is measured over. */
+const AUTO_SPLIT_WINDOW_S = 30;
+/** A shard that just considered splitting waits this long before it considers it again. */
+const AUTO_SPLIT_COOLDOWN_MS = 30_000;
 
 /** A split holds writes once this few rows written during the copy are still to send. */
 const SPLIT_FENCE_AT_ROWS = 200;

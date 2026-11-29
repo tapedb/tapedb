@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Shards can split by themselves: `defineTapeDB({ shards: { auto: true } })`. A shard splits when its SQLite reaches 4 GB or it has committed 400 writes a second for half a minute (both configurable), at the point that halves its rows, up to 64 shards a workspace. Off by default, and refused at definition for a schema with named SQL queries or a relation between models not placed together, since those stop working across shards.
+
 - A split no longer holds writes while it copies. The shard goes on taking reads and writes; triggers note each row written during the copy, and those rows are sent again as they ended up. Writes wait only for the last step (the last noted rows, storing the directory, deleting the moved rows), and the split's answer reports that time as `fenceMs`; the `splitFence` timer in `/metrics` records it. A split that was cut off goes on by itself from the shard's alarm instead of holding writes until someone asks again.
 
 - The steps of a transaction across shards are on the tape: the part a shard holds, an abort, and an attempt a deciding shard declared aborted are log entries, and a shard's own entry for the transaction is its record that it committed. A shard rebuilt from R2 in the middle of such a transaction holds its part again and finishes it. Not for workspaces with personal fields, whose held part would put personal values on the tape in the clear; there the steps stay in the shard's SQLite.

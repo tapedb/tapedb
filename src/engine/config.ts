@@ -40,7 +40,27 @@ export interface RealtimeConfig {
  * Frozen by `deploymentConfig()`, so a room cannot write to it and two rooms
  * cannot disagree about it.
  */
+/** When a shard splits by itself (`defineTapeDB({ shards: { auto } })`). */
+export interface AutoSplitConfig {
+  /** Split when the shard's SQLite reaches this size. */
+  readonly atBytes: number;
+  /** Split when the shard has committed this many writes a second over the last half minute. */
+  readonly atWritesPerSecond: number;
+  /** No split once the workspace has this many shards. */
+  readonly max: number;
+}
+
+export interface ShardsConfig {
+  /** Each model's partition column, by model name. */
+  readonly placements: Readonly<Record<string, string>>;
+  /** Why this schema's rows cannot be split across shards; empty when they can. */
+  readonly problems: readonly string[];
+  readonly auto: AutoSplitConfig | null;
+}
+
 export interface DeploymentConfig {
+  /** Placement, and whether shards split by themselves (ADR 0002). */
+  readonly shards: ShardsConfig;
   /** `defineTapeDB({ audit })`: record who wrote each row. */
   readonly audit: boolean;
   /** `schema.files`: how file reads, writes and deletes are decided. */
@@ -98,6 +118,11 @@ export function deploymentConfig(overrides: Partial<DeploymentConfig>): Deployme
     logPartBytes: overrides.logPartBytes ?? LOG_PART_BYTES,
     queries: overrides.queries ?? Object.freeze({}),
     webhookTransport: overrides.webhookTransport ?? null,
+    shards: Object.freeze({
+      placements: Object.freeze({ ...(overrides.shards?.placements ?? {}) }),
+      problems: Object.freeze([...(overrides.shards?.problems ?? [])]),
+      auto: overrides.shards?.auto ? Object.freeze({ ...overrides.shards.auto }) : null,
+    }),
     extensionHandlers: overrides.extensionHandlers ?? new Map(),
   });
 }

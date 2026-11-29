@@ -123,7 +123,26 @@ nothing is applied twice. A read sees each shard's part as that shard
 commits it: for a few milliseconds a query across shards can see one part
 without the other.
 
-A workspace has one shard until an owner splits one:
+A workspace has one shard until one splits. Shards split by themselves when
+the deployment says so:
+
+```ts
+defineTapeDB({ schema, shards: { auto: true } });
+// or: shards: { auto: { atBytes: 4 * 1024 ** 3, atWritesPerSecond: 400, max: 64 } }
+```
+
+A shard then splits when its SQLite reaches `atBytes` (4 GB of the 10 GB a
+Durable Object holds) or when it has committed `atWritesPerSecond` writes a
+second for half a minute, at the point that halves its rows, until the
+workspace has `max` shards. Rows that share one partition key cannot be
+divided, so a shard whose rows all have one key is left alone. It is off by
+default: once a workspace has several shards, named SQL queries and paging
+with a cursor are refused, and an app should meet that by choice.
+`defineTapeDB` throws if `auto` is on and the schema has named SQL queries
+or a relation between models that are not placed together. Each split is
+logged as `workspace_shard_split` with its reason.
+
+An owner can also split a shard by hand:
 
 ```sh
 curl -X POST "$URL/engine/workspaces/$ID/shards/split" \

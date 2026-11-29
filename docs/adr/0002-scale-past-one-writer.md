@@ -685,3 +685,32 @@ end up as they should, with their receipts; a stream of inserts, updates
 and deletes runs through two splits and the shards together hold exactly
 the expected rows, each once; both fail with the re-send taken out. The
 workerd drill does the same against real objects.
+
+**Phase 3, step 2: shards split by themselves (2026-11-29).**
+`defineTapeDB({ shards: { auto: true } })`. After each alarm, which every
+write schedules, a shard checks its SQLite size and its committed writes a
+second over the last half minute; past either threshold (4 GB, 400 a
+second; both configurable, as is the cap of 64 shards) it splits itself at
+the median hash of a sample of its rows' partition keys, so each side gets
+about half the rows and a key with many rows pulls the point towards
+itself. A shard whose rows share one key is left alone, and says so in the
+log: more shards would not spread one key. A shard that considered a split
+waits 30 s before considering another. The deployment's config now carries
+each model's placement and why the schema could not be split, so a shard
+needs nothing from the Worker to start or resume a split.
+
+It is opt-in, which is less than "dynamic by default", for one reason:
+named SQL and cursor paging are refused across shards, so a split nobody
+asked for could break a working app. `defineTapeDB` refuses `auto` with
+named SQL queries or with relations between models not placed together.
+Making it the default needs paging and SQL across shards first.
+
+The write rate is measured in the object's memory, so it starts again from
+zero when the object is evicted; a shard under sustained load is not
+evicted. The CPU-time and open-connection thresholds of the design above
+are not measured.
+
+Tests: a workspace that grows past a small size threshold becomes four
+shards with no one asking, each holding a fair share, every row where the
+directory says, and stops at the cap; a write-rate threshold splits a busy
+shard with many keys and leaves one with a single key alone.

@@ -1110,6 +1110,7 @@
           "realtime": "RealtimeOptions | undefined @experimental",
           "topics": "TopicOptions | undefined @experimental",
           "audit": "boolean | undefined",
+          "shards": "{ auto?: boolean | { atBytes?: number; atWritesPerSecond?: number; max?: number; }; } | undefined @experimental",
           "retention": "RetentionOptions | undefined",
           "limits": "LimitsOptions | undefined @experimental",
           "webhooks": "readonly WebhookOptions[] | undefined @experimental",
