@@ -59,6 +59,9 @@ import { quoteIdentifier } from "./tx-apply";
 import type { SqlRow, SqlValue } from "./tx-sql";
 import { TxError } from "./tx-types";
 
+/** Rows a split moved away and has not deleted yet; see the engine migration that creates it. */
+export const SPLIT_HIDDEN_TABLE = "_tapedb_split_hidden";
+
 export type LinkDirection = "forward" | "reverse";
 export type LinkMultiplicity = "one" | "many";
 
@@ -357,6 +360,11 @@ function compileNode(
   if (options.after !== undefined) {
     conditions.push({ ...cursorCondition(options.after, order), cursor: true });
   }
+  // Rows this shard handed to another in a split and is still deleting
+  // (src/shards/split.ts) are not its rows any more. Top level only: rows
+  // reached through a relation live with their parent, on the same side of
+  // a split. The table is empty except during that deletion.
+  if (depth === 0) conditions.push({ sql: `"id" NOT IN (SELECT "${SPLIT_HIDDEN_TABLE}"."id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "${SPLIT_HIDDEN_TABLE}"."table_name" = ?)`, params: [namespace.table] });
 
   const select =
     options.select === undefined ? null : compileSelect(namespace, options.select);

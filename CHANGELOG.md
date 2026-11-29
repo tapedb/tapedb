@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A split no longer holds a shard while it deletes the rows it gave away. When the new directory is stored, those rows are hidden from every read on the old shard in the same step (a new engine table, `_tapedb_split_hidden`, which every top-level read leaves out), the shard serves again, and it deletes them a batch at a time in the background. The time writes are held no longer grows with the rows moved. Receipts written during the copy are noted by a trigger instead of searched for at the end. Engine migration `tapedb_0011_split_hidden` runs on each workspace's next boot.
+
 - Paging works across shards. A cursor is the values the last row was ordered by, so `nextCursor` from a merged page resumes every shard, and `loadMore()` on a live query that reads several shards widens each one a page. A merged page is ordered by those values as stored, so a `select` that leaves an ordering field out is still in order. `paging_across_shards` is gone.
 - Named SQL queries can run across shards: `sqlQuery({ shards: { key: "<param>" } })` runs on the shard that owns that parameter's value, and `shards: { merge: { orderBy, limit } }` runs on every shard and puts the rows together. A query that says neither is still refused with `sql_across_shards`; `shards.auto` now only refuses named queries without `shards`.
 

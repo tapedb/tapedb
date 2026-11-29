@@ -139,6 +139,17 @@ export const ENGINE_MIGRATIONS: readonly BundledWorkspaceMigration[] = [
     CREATE INDEX "_tx_audit_row" ON "_tx_audit" (table_name, row_id, seq);
     CREATE INDEX "_tx_audit_at" ON "_tx_audit" (at);`,
   },
+  {
+    // Rows a shard gave to another in a split and has not deleted yet
+    // (src/shards/split.ts). Every top-level read leaves them out, so the
+    // shard can go on serving while it deletes them. Empty at all other times.
+    id: "tapedb_0011_split_hidden",
+    sql: `CREATE TABLE "_tapedb_split_hidden" (
+      table_name TEXT NOT NULL,
+      id TEXT NOT NULL,
+      PRIMARY KEY (table_name, id)
+    ) WITHOUT ROWID;`,
+  },
 ];
 
 /** Configured migrations, applied in order on Durable Object boot. */

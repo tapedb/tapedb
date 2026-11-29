@@ -50,6 +50,7 @@ import type { SqlExecutor, SqlRow, SqlValue } from "../engine/tx-sql";
 import { parseShardName, shardName } from "../engine/r2-keys";
 import { HASH_SPACE, type ShardDirectory, hashKey, shardsOf } from "./directory";
 import { REPLICATED_MODELS, type ReadGraph } from "./read-fanout";
+import { SPLIT_HIDDEN_TABLE } from "../engine/query-compile";
 
 export type SplitErrorCode = "split_unsupported" | "invalid_split" | "split_conflict" | "shard_splitting";
 
@@ -73,9 +74,10 @@ export interface SplitRecord {
    * `copying`: rows are copied while the shard takes writes, and triggers
    * note every row written meanwhile. `fencing`: writes wait while the last
    * of those rows go across. `published`: the directory names the new shard
-   * and this one is deleting the rows it gave away.
+   * and this shard is telling the others. `dropping`: it serves again, with
+   * the rows it gave away hidden from reads, and deletes them a batch at a time.
    */
-  readonly state: "copying" | "fencing" | "published";
+  readonly state: "copying" | "fencing" | "published" | "dropping";
   /** The source's sequence when the split began; receipts after it are sent again at the fence. */
   readonly startSeq?: number;
   /**
@@ -189,6 +191,55 @@ function parentFirst(): Array<{ model: string; table: string }> {
 }
 
 export const SPLIT_DIRTY_TABLE = "_tapedb_split_dirty";
+/** The ids of rows sent to the new shard so far; becomes the hidden table when the split is published. */
+export const SPLIT_MOVING_TABLE = "_tapedb_split_moving";
+
+/** Starts the list of moving rows afresh, for a full copy. */
+export function resetMoving(sql: SqlExecutor): void {
+  sql.exec(`DROP TABLE IF EXISTS "${SPLIT_MOVING_TABLE}"`);
+  sql.exec(`CREATE TABLE "${SPLIT_MOVING_TABLE}" (table_name TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (table_name, id)) WITHOUT ROWID`);
+}
+
+/** Rows of a model every shard keeps are copied, never given away. */
+function replicatedTables(): Set<string> {
+  return new Set(Object.entries(NAMESPACES).filter(([model]) => REPLICATED_MODELS.has(model)).map(([, namespace]) => namespace.table));
+}
+
+export function noteMoving(sql: SqlExecutor, rows: ReadonlyArray<{ table: string; id: string }>): void {
+  const kept = replicatedTables();
+  for (const { table, id } of rows) if (!kept.has(table)) sql.exec(`INSERT OR IGNORE INTO "${SPLIT_MOVING_TABLE}" (table_name, id) VALUES (?, ?)`, table, id);
+}
+
+/**
+ * The moving rows become the hidden rows: from here every top-level read on
+ * this shard leaves them out (query-compile.ts), so the shard can serve
+ * while it deletes them. A rename, so it costs the same for ten rows or ten
+ * million. Run in the transaction that records the split as published.
+ */
+export function hideMoving(sql: SqlExecutor): void {
+  sql.exec(`DROP TABLE "${SPLIT_HIDDEN_TABLE}"`);
+  sql.exec(`ALTER TABLE "${SPLIT_MOVING_TABLE}" RENAME TO "${SPLIT_HIDDEN_TABLE}"`);
+}
+
+/** The next hidden rows to delete, children's tables before their parents'. */
+export function hiddenBatch(sql: SqlExecutor, limit = SPLIT_BATCH_ROWS): Array<{ table: string; id: string }> {
+  for (const { table } of parentFirst().reverse()) {
+    const ids = sql.all<{ id: string }>(`SELECT id FROM "${SPLIT_HIDDEN_TABLE}" WHERE table_name = ? LIMIT ?`, table, limit);
+    if (ids.length > 0) return ids.map(({ id }) => ({ table, id }));
+  }
+  // A table no longer in the schema: nothing of it is left to delete.
+  sql.exec(`DELETE FROM "${SPLIT_HIDDEN_TABLE}"`);
+  return [];
+}
+
+/** Deletes a batch of hidden rows and takes them off the list, in one logged transaction. */
+export function dropHidden(sql: SqlExecutor, config: DeploymentConfig, rows: ReadonlyArray<{ table: string; id: string }>): void {
+  sql.transactionSync(() => {
+    // dropRows deletes in reverse, for a batch that lists parents first.
+    dropRows(sql, config, [...rows].reverse());
+    for (const { table, id } of rows) sql.exec(`DELETE FROM "${SPLIT_HIDDEN_TABLE}" WHERE table_name = ? AND id = ?`, table, id);
+  });
+}
 
 /**
  * Notes every row written while a split copies: triggers on each model's
@@ -197,6 +248,7 @@ export const SPLIT_DIRTY_TABLE = "_tapedb_split_dirty";
  */
 export function installDirtyCapture(sql: SqlExecutor, placements: SplitPlacements): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_DIRTY_TABLE}" (table_name TEXT NOT NULL, id TEXT NOT NULL, key TEXT, deleted INTEGER NOT NULL, PRIMARY KEY (table_name, id)) WITHOUT ROWID`);
+  installReceiptCapture(sql);
   for (const [model, namespace] of Object.entries(NAMESPACES)) {
     const table = namespace.table;
     const column = toSnakeCase(placements[model] ?? "id");
@@ -208,15 +260,40 @@ export function installDirtyCapture(sql: SqlExecutor, placements: SplitPlacement
   }
 }
 
+/** Receipts written while a split copies, noted by a trigger so the fence need not search for them. */
+export const SPLIT_RECEIPTS_TABLE = "_tapedb_split_receipts";
+
+function installReceiptCapture(sql: SqlExecutor): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_RECEIPTS_TABLE}" (id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID`);
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS "_tapedb_split_ai__tx_receipts" AFTER INSERT ON "_tx_receipts" BEGIN INSERT OR IGNORE INTO "${SPLIT_RECEIPTS_TABLE}" (id) VALUES (NEW.id); END`);
+}
+
+/** Takes up to `limit` noted receipts, removing the notes in the same step. */
+export function takeReceipts(sql: SqlExecutor, limit = SPLIT_BATCH_ROWS): Array<{ id: string; ops_hash: SqlValue; at: SqlValue }> {
+  return sql.transactionSync(() => {
+    const noted = sql.all<{ id: string }>(`SELECT id FROM "${SPLIT_RECEIPTS_TABLE}" LIMIT ?`, limit);
+    const receipts: Array<{ id: string; ops_hash: SqlValue; at: SqlValue }> = [];
+    for (const { id } of noted) {
+      sql.exec(`DELETE FROM "${SPLIT_RECEIPTS_TABLE}" WHERE id = ?`, id);
+      const receipt = sql.one<{ id: string; ops_hash: SqlValue; at: SqlValue }>(`SELECT id, ops_hash, at FROM "_tx_receipts" WHERE id = ?`, id);
+      if (receipt) receipts.push(receipt);
+    }
+    return receipts;
+  });
+}
+
 export function removeDirtyCapture(sql: SqlExecutor): void {
   for (const trigger of sql.all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '_tapedb_split_a[iud]_*'`)) {
     sql.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
   }
   sql.exec(`DROP TABLE IF EXISTS "${SPLIT_DIRTY_TABLE}"`);
+  sql.exec(`DROP TABLE IF EXISTS "${SPLIT_RECEIPTS_TABLE}"`);
 }
 
+/** Rows and receipts noted and not yet sent. */
 export function dirtyCount(sql: SqlExecutor): number {
-  return sql.one<{ n: number }>(`SELECT COUNT(*) AS n FROM "${SPLIT_DIRTY_TABLE}"`)?.n ?? 0;
+  return (sql.one<{ n: number }>(`SELECT COUNT(*) AS n FROM "${SPLIT_DIRTY_TABLE}"`)?.n ?? 0)
+    + (sql.one<{ n: number }>(`SELECT COUNT(*) AS n FROM "${SPLIT_RECEIPTS_TABLE}"`)?.n ?? 0);
 }
 
 /**
@@ -239,19 +316,18 @@ export function takeDirty(sql: SqlExecutor, at: number, to: number, limit = SPLI
       }
       const row = note.deleted ? undefined : sql.one(`SELECT * FROM "${note.table_name}" WHERE id = ?`, note.id);
       if (row) rows.push({ table: note.table_name, row });
-      else deletes.push({ table: note.table_name, id: note.id });
+      else {
+        deletes.push({ table: note.table_name, id: note.id });
+        sql.exec(`DELETE FROM "${SPLIT_MOVING_TABLE}" WHERE table_name = ? AND id = ?`, note.table_name, note.id);
+      }
     }
     // Parents before children, as the full copy sends them.
     const order = new Map(parentFirst().map((entry, index) => [entry.table, index]));
     rows.sort((a, b) => (order.get(a.table) ?? 0) - (order.get(b.table) ?? 0));
+    noteMoving(sql, rows.map(({ table, row }) => ({ table, id: String(row.id) })));
     deletes.sort((a, b) => (order.get(b.table) ?? 0) - (order.get(a.table) ?? 0));
     return { rows, deletes, taken: notes.length };
   });
-}
-
-/** Receipts written after the split began, by id, after `after`. */
-export function receiptsSince(sql: SqlExecutor, seq: number, after: string): Array<{ id: string; ops_hash: SqlValue; at: SqlValue }> {
-  return sql.all<{ id: string; ops_hash: SqlValue; at: SqlValue }>(`SELECT id, ops_hash, at FROM "_tx_receipts" WHERE seq > ? AND id > ? ORDER BY id LIMIT ?`, seq, after, SPLIT_BATCH_ROWS);
 }
 
 export interface MovingBatch {

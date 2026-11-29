@@ -4,10 +4,23 @@ useLegacyFixture();
 import { describe, expect, test } from "bun:test";
 
 import {
+  SPLIT_HIDDEN_TABLE,
   buildSelectSql,
-  compileQuery,
+  compileQuery as compileQueryAsIs,
   type CompiledNode,
 } from "../../src/engine/query-compile";
+
+/**
+ * Every top-level read also leaves out rows a split handed away and has not
+ * deleted (one test below is about that). The rest of this file is about
+ * what a query's own `where`, `order` and links compile to, so they look at
+ * the query without it.
+ */
+const compileQuery: typeof compileQueryAsIs = (...args) => {
+  const compiled = compileQueryAsIs(...args);
+  for (const top of compiled.nodes) top.conditions = top.conditions.filter((condition) => !condition.sql.includes(SPLIT_HIDDEN_TABLE));
+  return compiled;
+};
 import { TxError } from "../../src/engine/tx-types";
 
 function expectCode(fn: () => unknown, code: string): void {
@@ -31,6 +44,15 @@ function node(
 }
 
 describe("compileQuery", () => {
+  test("a top-level read leaves out rows a split handed away; a nested level does not ask again", () => {
+    const compiled = compileQueryAsIs({ kanbanBoards: { $: { where: { name: "Board" } }, columns: {} } });
+    const board = compiled.nodes[0]!;
+    const hidden = board.conditions.filter((condition) => condition.sql.includes(SPLIT_HIDDEN_TABLE));
+    expect(hidden).toEqual([{ sql: `"id" NOT IN (SELECT "${SPLIT_HIDDEN_TABLE}"."id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "${SPLIT_HIDDEN_TABLE}"."table_name" = ?)`, params: ["kanban_boards"] }]);
+    expect(board.children[0]!.node.conditions.some((condition) => condition.sql.includes(SPLIT_HIDDEN_TABLE))).toBe(false);
+  });
+
+
   test("compiles a namespace with options and one nested link level", () => {
     const compiled = compileQuery({
       kanbanBoards: {
