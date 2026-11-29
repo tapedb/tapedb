@@ -42,6 +42,7 @@ import type { BundledWorkspaceMigration } from "../engine/migrations-bundle";
 import type { Env } from "../types";
 import { sendToShard, stampRequest, workerRouter } from "../shards/router";
 import { colocationProblems } from "../shards/split";
+import { mergeExports } from "../shards/export-merge";
 import { RouteError, shardForOps, type Placements } from "../shards/route-tx";
 import { SHARDS_HEADER, movedEpoch } from "../shards/moved";
 import { controlShard, shardsOf, type ShardDirectory } from "../shards/directory";
@@ -408,7 +409,7 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
  * answer from the control shard alone would pass for the whole workspace's,
  * so the caller names the shard.
  */
-const PER_SHARD_ROUTES: ReadonlySet<string> = new Set(["/export", "/import", "/log", "/metrics", "/webhooks", "/webhooks/deliveries", "/webhooks/retry"]);
+const PER_SHARD_ROUTES: ReadonlySet<string> = new Set(["/import", "/log", "/metrics", "/webhooks", "/webhooks/deliveries", "/webhooks/retry"]);
 
 /**
  * A vector search across shards. The index is the workspace's, so every
@@ -461,6 +462,21 @@ async function historyFetch(env: Env, request: Request, directory: ShardDirector
   const entries: Array<{ seq: number; at: number }> = [];
   for (const response of responses) entries.push(...((await response.json()) as { data: Array<{ seq: number; at: number }> }).data);
   return json({ ok: true, data: entries.sort((a, b) => a.seq - b.seq || a.at - b.at) });
+}
+
+/** One export of every shard, joined into the format of a single shard's (export-merge.ts). */
+async function exportFetch(env: Env, request: Request, directory: ShardDirectory): Promise<Response> {
+  const control = controlShard(directory);
+  const shards = [control, ...shardsOf(directory).filter((shard) => shard !== control)];
+  const responses = await Promise.all(shards.map((shard) => workspaceStub(env, shard).fetch(stampRequest(request, directory))));
+  const refused = responses.find((response) => !response.ok || response.body === null);
+  if (refused) {
+    await Promise.all(responses.filter((response) => response !== refused).map((response) => response.body?.cancel()));
+    return refused;
+  }
+  return new Response(mergeExports(responses.map((response) => response.body!)), {
+    headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" },
+  });
 }
 
 /**
@@ -891,6 +907,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
             return apiError(409, "sql_across_shards", "A named SQL query reads one shard, and this workspace has several; until SQL across shards ships, use model queries.");
           }
           if (roomPath === "/history" && request.method === "GET") return historyFetch(env, forwarded, routed);
+          if (roomPath === "/export" && request.method === "GET") return exportFetch(env, forwarded, routed);
           if (PER_SHARD_ROUTES.has(roomPath) || roomPath.startsWith("/vector/")) {
             await discardBody(request);
             return apiError(409, "shard_required", `${roomPath} answers for one shard, and this workspace has ${shardsOf(routed).length}. Add ?shard=<name> for each shard that GET /shards lists.`);

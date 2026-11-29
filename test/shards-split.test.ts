@@ -19,6 +19,7 @@ import { colocationProblems, planSplit } from "../src/shards/split";
 import { FakeR2Bucket } from "./fixtures/test-support";
 import { FakeRoomContext } from "./fixtures/room-harness";
 import { MemoryVectorIndex } from "../src/engine/vector-index/memory";
+import { shardsCommand } from "../src/cli/shards";
 
 class MockDurableObject {
   constructor(protected ctx: unknown, protected env: unknown) {}
@@ -92,7 +93,8 @@ function harness(worker = app, extraEnv: Record<string, unknown> = {}, roomOptio
   const split = (body: unknown = {}) => call("/shards/split", body, WORKSPACE_ROLE_LEVELS.OWNER);
   const room = (name: string) => { const entry = open(name); return entry.context.ready.then(() => entry.room); };
   const rowsOn = (name: string) => (rooms.get(name)?.db.query("SELECT id, room FROM message ORDER BY id").all() ?? []) as Array<{ id: string; room: string }>;
-  return { data, rooms, hooks, call, insert, split, rowsOn, open, room };
+  const viaFetch = (input: Request | string | URL, init?: RequestInit) => worker.worker.fetch(new Request(input as string, init), env, {} as ExecutionContext);
+  return { data, rooms, hooks, call, insert, split, rowsOn, open, room, viaFetch };
 }
 
 const roomKeys = Array.from({ length: 12 }, (_, i) => `room-${i}`);
@@ -277,6 +279,11 @@ describe("what a split carries", () => {
     expect(posts.ok).toBe(true);
     expect(posts.data.post).toHaveLength(20);
     for (const post of posts.data.post) expect(["Ann", "Bob"]).toContain(post.author?.name);
+    // One export of the workspace carries each profile once, not once per shard.
+    const exported = (await (await h.call("/export", undefined, WORKSPACE_ROLE_LEVELS.OWNER)).text()).split("\n").filter(Boolean).map((line) => JSON.parse(line) as { type: string; model?: string; rows?: number; consistent?: boolean });
+    expect(exported.filter((line) => line.type === "row" && line.model === "$users")).toHaveLength(3);
+    expect(exported.filter((line) => line.type === "row" && line.model === "post")).toHaveLength(20);
+    expect(exported.at(-1)).toMatchObject({ type: "end", rows: 23, consistent: true });
     const mixed = await h.call("/query", { query: { $users: {}, post: {} } });
     expect(((await mixed.json()) as { error: { code: string } }).error.code).toBe("replicated_across_shards");
   });
@@ -361,7 +368,7 @@ describe("a moved row is not a change", () => {
     expect((await h.split()).status).toBe(200);
     // A fresh isolate assumes one shard; the control shard's fence corrects it before the route is chosen.
     useStoredDirectorySource();
-    const refused = await h.call("/export", undefined, WORKSPACE_ROLE_LEVELS.OWNER);
+    const refused = await h.call("/metrics", undefined, WORKSPACE_ROLE_LEVELS.OWNER);
     expect(refused.status).toBe(409);
     expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("shard_required");
     useStoredDirectorySource();
@@ -370,6 +377,67 @@ describe("a moved row is not a change", () => {
     expect((await one.text()).split("\n").filter((line) => line.includes('"type":"row"')).length).toBe(h.rowsOn(shardName(WS, 1)).length);
     const move = await h.call("/move", { to: "eu" }, WORKSPACE_ROLE_LEVELS.OWNER);
     expect(((await move.json()) as { error: { code: string } }).error.code).toBe("move_across_shards");
+  });
+});
+
+describe("one export and one command for a split workspace", () => {
+  afterEach(() => useStoredDirectorySource());
+  const fresh = () => defineTapeDB({ schema: schema({ message: model({ room: t.string(), body: t.string(), n: t.number() }).partitionBy("room").access(anyone) }) });
+
+  test("an export of three shards holds every row once and imports into an empty workspace", async () => {
+    useStoredDirectorySource();
+    const h = harness(fresh() as never);
+    for (let i = 0; i < 30; i++) await h.insert(`x${String(i).padStart(2, "0")}`, `key-${i}`, i);
+    expect((await h.split()).status).toBe(200);
+    expect((await h.split({ shard: shardName(WS, 1) })).status).toBe(200);
+    useStoredDirectorySource();
+    const response = await h.call("/export", undefined, WORKSPACE_ROLE_LEVELS.OWNER);
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown> & { data?: { id: string } });
+    expect(lines[0]).toMatchObject({ type: "header", workspaceId: WS, shards: 3 });
+    const ids = lines.filter((line) => line.type === "row").map((line) => line.data!.id).sort();
+    expect(ids).toEqual(Array.from({ length: 30 }, (_, i) => `x${String(i).padStart(2, "0")}`));
+    expect(lines.at(-1)).toMatchObject({ type: "end", rows: 30, counts: { message: 30 }, consistent: true, seq: lines[0]!.seq, startSeq: lines[0]!.seq });
+    // One shard on its own is still there to ask for.
+    const one = await (await h.call(`/export?shard=${shardName(WS, 2)}`, undefined, WORKSPACE_ROLE_LEVELS.OWNER)).text();
+    expect(one.split("\n").filter((line) => line.includes('"type":"row"')).length).toBe(h.rowsOn(shardName(WS, 2)).length);
+
+    // The same workspace, empty again elsewhere: the import takes the joined export as it is.
+    useStoredDirectorySource();
+    const target = harness(fresh() as never);
+    const owner = (await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.OWNER })).token;
+    const imported = await target.viaFetch(`https://tapedb.test/engine/workspaces/${WS}/import`, { method: "POST", headers: { authorization: `Bearer ${owner}`, "content-type": "application/x-ndjson" }, body: text });
+    expect(await imported.json()).toMatchObject({ ok: true, imported: { rows: 30 } });
+    expect(target.rowsOn(WS)).toHaveLength(30);
+  });
+
+  test("tapedb shards lists the directory, splits, and resumes a split that was cut off", async () => {
+    useStoredDirectorySource();
+    const h = harness(fresh() as never);
+    for (let i = 0; i < 20; i++) await h.insert(`c${i}`, `key-${i}`, i);
+    const owner = (await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.OWNER })).token;
+    const realFetch = globalThis.fetch;
+    const realLog = console.log;
+    const out: string[] = [];
+    globalThis.fetch = h.viaFetch as never;
+    console.log = (...args: unknown[]) => { out.push(args.join(" ")); };
+    try {
+      const args = ["--workspace", WS, "--url", "https://tapedb.test", "--token", owner];
+      expect(await shardsCommand(args)).toBe(0);
+      expect(out.join("\n")).toContain("1 shard(s)");
+      let failures = 2;
+      h.hooks.beforeAccept = () => { if (failures-- > 0) throw new Error("cut off"); };
+      expect(await shardsCommand(["split", ...args], { retryMs: 1 })).toBe(0);
+      expect(out.join("\n")).toMatch(/Split done: \d+ rows moved to .*\.s1; directory epoch 1/);
+      out.length = 0;
+      expect(await shardsCommand(args)).toBe(0);
+      expect(out.join("\n")).toContain("2 shard(s), directory epoch 1");
+    } finally {
+      globalThis.fetch = realFetch;
+      console.log = realLog;
+    }
+    expect(h.rowsOn(WS).length + h.rowsOn(shardName(WS, 1)).length).toBe(20);
   });
 });
 
