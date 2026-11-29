@@ -1237,6 +1237,7 @@
         "shape": {
           "resumeVectorPurge": "() => Promise<VectorPurgeStatus | null>",
           "fetch": "(request: Request) => Promise<Response>",
+          "reloadShardDirectory": "() => Promise<number>",
           "eraseAuthSubject": "(user: string) => Promise<void>",
           "syncAuthUsers": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
           "webSocketMessage": "(ws: WebSocket, message: string | ArrayBuffer) => Promise<void>",
@@ -2712,6 +2713,8 @@
     "conflict",
     "cross_shard_transaction",
     "dev_token_required",
+    "directory_conflict",
+    "directory_invalid",
     "engine_not_configured",
     "erase_failed",
     "expired",

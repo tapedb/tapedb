@@ -67,15 +67,26 @@ describe("the Worker routes through shards", () => {
     expect(asked).toHaveLength(2);
   });
 
-  test("a write with a streamed body is not sent twice; moved goes back to the client", async () => {
+  test("a request with a streamed body is not sent twice; moved goes back to the client", async () => {
     const { response, asked } = await call([() => movedResponse(1)], {
-      path: "/transact",
+      path: "/search",
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ clientTxId: "c1", ops: [] }),
+      body: JSON.stringify({ query: "x" }),
     });
     expect(response.status).toBe(MOVED_STATUS);
     expect(asked).toHaveLength(1);
+  });
+
+  test("a transaction answered moved is routed again: the Worker read its body, and its txId makes a resend safe", async () => {
+    const { response, asked } = await call([() => movedResponse(1), () => new Response('{"ok":true}')], {
+      path: "/transact",
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ txId: "c1", ops: [] }),
+    });
+    expect(response.status).toBe(200);
+    expect(asked).toHaveLength(2);
   });
 });
 

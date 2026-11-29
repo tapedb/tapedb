@@ -40,10 +40,10 @@ import { EXTENSION_SCHEME, resolveExtensions, type ExtensionContext, type TapeDB
 import type { TapeDBSchema } from "../schema";
 import type { BundledWorkspaceMigration } from "../engine/migrations-bundle";
 import type { Env } from "../types";
-import { sendToShard, workerRouter } from "../shards/router";
+import { sendToShard, stampRequest, workerRouter } from "../shards/router";
 import { RouteError, shardForOps, type Placements } from "../shards/route-tx";
 import { SHARDS_HEADER, movedEpoch } from "../shards/moved";
-import { shardsOf } from "../shards/directory";
+import { controlShard, shardsOf, type ShardDirectory } from "../shards/directory";
 import { ReadRouteError, checkReadAcrossShards, mergeAnswers, shardDocument, shardsForQuery, type ReadGraph, type ShardAnswer } from "../shards/read-fanout";
 import {
   authenticateEngineRequest,
@@ -302,87 +302,103 @@ async function takeClaimToken(
 
 /**
  * Sends a workspace request to its control shard (ADR 0002), following one
- * `moved`. Until splits exist every workspace has one shard, the Durable
- * Object named after it, so this is the object every request reached before.
+ * `moved`. A workspace never split has one shard, the Durable Object named
+ * after it, so this is the object every request reached before shards.
  */
 function shardFetch(env: Env, workspaceId: string, request: Request): Promise<Response> {
-  return sendToShard(workerRouter(), workspaceId, (shard) => workspaceStub(env, shard).fetch(request), {
+  return sendToShard(workerRouter(env), workspaceId, (shard, directory) => workspaceStub(env, shard).fetch(stampRequest(request, directory)), {
     replayable: request.body === null,
   });
 }
 
 /**
- * A one-off read. With one shard it goes on unread, as it always did. With
+ * Runs `attempt` with the cached directory and, when a shard answers `moved`
+ * (the directory changed since it was cached), once more with the stored one.
+ * The request body is already read, so sending it again is safe; a write
+ * sent twice is applied once, by its transaction id.
+ */
+async function routeTwice(env: Env, workspaceId: string, attempt: (directory: ShardDirectory) => Promise<Response>): Promise<Response> {
+  const router = workerRouter(env);
+  const first = await attempt(await router.directory(workspaceId));
+  const epoch = movedEpoch(first);
+  if (epoch === null) return first;
+  router.invalidate(workspaceId, epoch);
+  await first.body?.cancel();
+  return attempt(await router.directory(workspaceId));
+}
+
+function postTo(env: Env, shard: string, request: Request, directory: ShardDirectory, body: string): Promise<Response> {
+  const headers = new Headers(request.headers);
+  headers.set(SHARDS_HEADER, `${directory.ranges.length}:${directory.epoch}`);
+  return workspaceStub(env, shard).fetch(new Request(request.url, { method: "POST", headers, body }));
+}
+
+/**
+ * A one-off read. With one shard it goes to that shard as it is. With
  * several, the Worker sends it to the shards it may touch and merges their
  * answers into the one a single shard would give (read-fanout.ts).
  */
 async function queryFetch(env: Env, workspaceId: string, request: Request, graph: ReadGraph): Promise<Response> {
-  const directory = await workerRouter().directory(workspaceId);
-  if (directory.ranges.length === 1) return shardFetch(env, workspaceId, request);
   const body = await request.text();
-  let document: Record<string, Record<string, unknown>>;
-  try {
-    const parsed = JSON.parse(body) as { query?: unknown };
-    if (typeof parsed.query !== "object" || parsed.query === null || Array.isArray(parsed.query)) return apiError(400, "invalid_envelope", 'Query request body requires a "query" object.');
-    document = parsed.query as Record<string, Record<string, unknown>>;
-    checkReadAcrossShards(graph, document);
-  } catch (error) {
-    if (error instanceof ReadRouteError) return apiError(409, error.code, error.message);
-    return apiError(400, "invalid_envelope", "Request body must be valid JSON.");
-  }
-  const shards = shardsForQuery(directory, graph, document);
-  const ask = (shard: string, payload: string) => workspaceStub(env, shard).fetch(new Request(request.url, { method: "POST", headers: request.headers, body: payload }));
-  if (shards.length === 1) return ask(shards[0]!, body);
-  const payload = JSON.stringify({ query: shardDocument(document) });
-  const responses = await Promise.all(shards.map((shard) => ask(shard, payload)));
-  const answers: ShardAnswer[] = [];
-  for (const response of responses) {
-    // A refusal from any shard (a rule, a bad query, a moved range) is the answer.
-    if (!response.ok) return response;
-    const answer = (await response.json()) as { ok?: boolean } & ShardAnswer;
-    if (answer.ok !== true) return json(answer, 400);
-    answers.push(answer);
-  }
-  return json({ ok: true, ...mergeAnswers(document, answers) });
+  return routeTwice(env, workspaceId, async (directory) => {
+    if (directory.ranges.length === 1) return postTo(env, controlShard(directory), request, directory, body);
+    let document: Record<string, Record<string, unknown>>;
+    try {
+      const parsed = JSON.parse(body) as { query?: unknown };
+      if (typeof parsed.query !== "object" || parsed.query === null || Array.isArray(parsed.query)) return apiError(400, "invalid_envelope", 'Query request body requires a "query" object.');
+      document = parsed.query as Record<string, Record<string, unknown>>;
+      checkReadAcrossShards(graph, document);
+    } catch (error) {
+      if (error instanceof ReadRouteError) return apiError(409, error.code, error.message);
+      return apiError(400, "invalid_envelope", "Request body must be valid JSON.");
+    }
+    const shards = shardsForQuery(directory, graph, document);
+    if (shards.length === 1) return postTo(env, shards[0]!, request, directory, body);
+    const payload = JSON.stringify({ query: shardDocument(document) });
+    const responses = await Promise.all(shards.map((shard) => postTo(env, shard, request, directory, payload)));
+    // A `moved` from any shard means the directory is stale: route again.
+    const moved = responses.find((response) => movedEpoch(response) !== null);
+    if (moved) {
+      await Promise.all(responses.filter((response) => response !== moved).map((response) => response.body?.cancel()));
+      return moved;
+    }
+    const answers: ShardAnswer[] = [];
+    for (const response of responses) {
+      // A refusal from any shard (a rule, a bad query) is the answer.
+      if (!response.ok) return response;
+      const answer = (await response.json()) as { ok?: boolean } & ShardAnswer;
+      if (answer.ok !== true) return json(answer, 400);
+      answers.push(answer);
+    }
+    return json({ ok: true, ...mergeAnswers(document, answers) });
+  });
 }
 
 /**
  * A transaction, sent to the shard its rows live on. With one shard it goes
- * on unread, as it always did. With several, the Worker reads the ops, finds
- * the one shard they all land on, and refuses a transaction that spans
- * shards, or that would move a row's partition key, before any shard sees it.
+ * to that shard as it is. With several, the Worker reads the ops, finds the
+ * one shard they all land on, and refuses a transaction that spans shards,
+ * or that would move a row's partition key, before any shard sees it.
  */
 async function transactFetch(env: Env, workspaceId: string, request: Request, placements: Placements): Promise<Response> {
-  const directory = await workerRouter().directory(workspaceId);
-  if (directory.ranges.length === 1) return shardFetch(env, workspaceId, request);
   const body = await request.text();
-  let ops: unknown[];
-  try {
-    const parsed = JSON.parse(body) as { ops?: unknown };
-    if (!Array.isArray(parsed.ops)) return apiError(400, "invalid_body", "A transaction needs an ops array.");
-    ops = parsed.ops;
-  } catch {
-    return apiError(400, "invalid_body", "Request body must be JSON.");
-  }
-  let shard: string;
-  try {
-    shard = shardForOps(directory, placements, ops);
-  } catch (error) {
-    if (!(error instanceof RouteError)) throw error;
-    return apiError(error.code === "cross_shard_transaction" ? 409 : 400, error.code, error.message);
-  }
-  const send = (to: string) => workspaceStub(env, to).fetch(new Request(request.url, { method: "POST", headers: request.headers, body }));
-  const first = await send(shard);
-  const epoch = movedEpoch(first);
-  if (epoch === null) return first;
-  // The range moved between our directory and the shard's: route again once.
-  workerRouter().invalidate(workspaceId, epoch);
-  try {
-    return send(shardForOps(await workerRouter().directory(workspaceId), placements, ops));
-  } catch (error) {
-    if (!(error instanceof RouteError)) throw error;
-    return apiError(error.code === "cross_shard_transaction" ? 409 : 400, error.code, error.message);
-  }
+  return routeTwice(env, workspaceId, async (directory) => {
+    if (directory.ranges.length === 1) return postTo(env, controlShard(directory), request, directory, body);
+    let ops: unknown[];
+    try {
+      const parsed = JSON.parse(body) as { ops?: unknown };
+      if (!Array.isArray(parsed.ops)) return apiError(400, "invalid_body", "A transaction needs an ops array.");
+      ops = parsed.ops;
+    } catch {
+      return apiError(400, "invalid_body", "Request body must be JSON.");
+    }
+    try {
+      return postTo(env, shardForOps(directory, placements, ops), request, directory, body);
+    } catch (error) {
+      if (!(error instanceof RouteError)) throw error;
+      return apiError(error.code === "cross_shard_transaction" ? 409 : 400, error.code, error.message);
+    }
+  });
 }
 
 function workspaceStub(env: Env, workspaceId: string): DurableObjectStub<WorkspaceRoom> {
@@ -730,25 +746,27 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
 
       // Shards (ADR 0002). Every shard learns the workspace's shard count, and
       // a client that wants one shard (its live query covers several) names it.
-      const directory = await workerRouter().directory(workspaceId);
-      forwarded.headers.set(SHARDS_HEADER, `${directory.ranges.length}:${directory.epoch}`);
       if (roomPath === "/shards") {
         await discardBody(request);
         if (request.method !== "GET") return apiError(405, "method_not_allowed", "Read the shard directory with GET.");
-        return json({ ok: true, workspaceId, epoch: directory.epoch, ranges: directory.ranges });
+        // The client routes its live queries by this answer alone, so it is
+        // read from the source, not from a copy that may assume one shard.
+        const fresh = await workerRouter(env).fresh(workspaceId);
+        return json({ ok: true, workspaceId, epoch: fresh.epoch, ranges: fresh.ranges });
       }
+      const directory = await workerRouter(env).directory(workspaceId);
       const pinned = url.searchParams.get("shard");
       if (pinned !== null) {
         if (!shardsOf(directory).includes(pinned)) {
           await discardBody(request);
           return apiError(400, "unknown_shard", `"${pinned}" is not a shard of this workspace (directory epoch ${directory.epoch}); read /shards again.`);
         }
-        return workspaceStub(env, pinned).fetch(forwarded);
+        return workspaceStub(env, pinned).fetch(stampRequest(forwarded, directory));
       }
 
       if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
       if (roomPath === "/query" && request.method === "POST") return queryFetch(env, workspaceId, forwarded, readGraph);
-      if (roomPath === "/sql" && (await workerRouter().directory(workspaceId)).ranges.length > 1) {
+      if (roomPath === "/sql" && directory.ranges.length > 1) {
         await discardBody(request);
         return apiError(409, "sql_across_shards", "A named SQL query reads one shard, and this workspace has several; until SQL across shards ships, use model queries.");
       }
