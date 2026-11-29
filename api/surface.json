@@ -594,7 +594,7 @@
       },
       "UpdateData": {
         "kind": "type",
-        "shape": "<F, M extends Models = Models> { [K in ScalarKeys<F>]?: InputOf<F[K]>; } & { [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>; } & { [K in BelongsToKeys<F> as `${K}Id`]?: string | null; } & { [K in HasManyKeys<F>]?: HasManyInput<F[K], M>; }"
+        "shape": "<F, M extends Models = Models> { [K in ScalarKeys<F>]?: InputOf<F[K]> | (F[K] extends Field<\"number\", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never); } & { [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>; } & { [K in BelongsToKeys<F> as `${K}Id`]?: string | null; } & { [K in HasManyKeys<F>]?: HasManyInput<F[K], M>; }"
       },
       "VECTOR_MAX_DIMENSIONS": {
         "kind": "value",
@@ -949,7 +949,7 @@
       },
       "UpdateData": {
         "kind": "type",
-        "shape": "<F, M extends Models = Models> { [K in ScalarKeys<F>]?: InputOf<F[K]>; } & { [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>; } & { [K in BelongsToKeys<F> as `${K}Id`]?: string | null; } & { [K in HasManyKeys<F>]?: HasManyInput<F[K], M>; }"
+        "shape": "<F, M extends Models = Models> { [K in ScalarKeys<F>]?: InputOf<F[K]> | (F[K] extends Field<\"number\", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never); } & { [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>; } & { [K in BelongsToKeys<F> as `${K}Id`]?: string | null; } & { [K in HasManyKeys<F>]?: HasManyInput<F[K], M>; }"
       },
       "VECTOR_MAX_DIMENSIONS": {
         "kind": "value",
@@ -2228,6 +2228,10 @@
         "kind": "type",
         "shape": "<F, M extends Models> { id?: string } & { [K in RequiredScalarKeys<F>]: InputOf<F[K]>; } & { [K in OptionalScalarKeys<F>]?: InputOf<F[K]>; } & { [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>; } & { [K in HasManyKeys<F>]?: HasManyInput<F[K], M>; } & { [K in BelongsToKeys<F> as `${K}Id`]?: string | null; }"
       },
+      "NumberAdjust (src/model/schema.ts)": {
+        "kind": "type",
+        "shape": "| { increment: number; decrement?: never; min?: number; max?: number } | { decrement: number; increment?: never; min?: number; max?: number }"
+      },
       "NumberKeys (src/model/schema.ts)": {
         "kind": "type",
         "shape": "<F> { [K in ScalarKeys<F>]: F[K] extends Field<\"number\", boolean, boolean> ? K : never; }[ScalarKeys<F>]"
@@ -2556,6 +2560,20 @@
         "kind": "type",
         "shape": "<S> S extends BelongsTo<infer T, boolean> ? T : S extends HasMany<infer T> ? T : never"
       },
+      "TxAdjustOp (src/client/types.ts)": {
+        "kind": "interface",
+        "shape": {
+          "op": "\"adjust\"",
+          "field": "string",
+          "by": "number",
+          "min": "number | undefined",
+          "max": "number | undefined",
+          "namespace": "string",
+          "id": "string",
+          "key": "string | undefined",
+          "(declaration)": "extends TxOpBase"
+        }
+      },
       "TxDeleteManyOp (src/client/types.ts)": {
         "kind": "interface",
         "shape": {
@@ -2612,7 +2630,7 @@
       },
       "TxOp (src/client/types.ts)": {
         "kind": "type",
-        "shape": "| TxPatchManyOp | TxDeleteManyOp | TxInsertOp | TxPatchOp | TxUpsertOp | TxUpdateOp | TxMergeOp | TxLinkOp | TxUnlinkOp | TxDeleteOp"
+        "shape": "| TxPatchManyOp | TxDeleteManyOp | TxInsertOp | TxPatchOp | TxUpsertOp | TxUpdateOp | TxMergeOp | TxAdjustOp | TxLinkOp | TxUnlinkOp | TxDeleteOp"
       },
       "TxOpBase (src/client/types.ts)": {
         "kind": "interface",
@@ -2625,7 +2643,7 @@
       },
       "TxOpKind (src/client/types.ts)": {
         "kind": "type",
-        "shape": "| \"insert\" | \"patch\" | \"upsert\" | \"patchMany\" | \"deleteMany\" | \"update\" | \"merge\" | \"link\" | \"unlink\" | \"delete\""
+        "shape": "| \"insert\" | \"patch\" | \"upsert\" | \"patchMany\" | \"deleteMany\" | \"update\" | \"merge\" | \"adjust\" | \"link\" | \"unlink\" | \"delete\""
       },
       "TxOutcome (src/shards/two-phase.ts)": {
         "kind": "type",
@@ -2817,6 +2835,7 @@
   "errorCodes": [
     "api_token_misconfigured",
     "audit_disabled",
+    "bound_exceeded",
     "claim_expired",
     "claim_secret_missing",
     "commit_failed",

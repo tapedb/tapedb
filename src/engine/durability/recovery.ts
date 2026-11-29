@@ -595,6 +595,14 @@ function evolveOps(ops: unknown[], changes: SchemaChange[]): unknown[] {
       continue;
     }
 
+    if (raw.op === "adjust") {
+      // The field it counts on was renamed, dropped, or is no longer a number.
+      const evolved = typeof raw.field === "string" ? evolveField(raw.namespace, raw.field, changes) : null;
+      if (evolved === null || (evolved.retyped && !acceptsValue(namespace, evolved.field, 0))) continue;
+      out.push({ ...op, field: evolved.field });
+      continue;
+    }
+
     for (const key of ["values", "create"] as const) {
       const values = raw[key];
       if (!isPlainRecord(values)) continue;

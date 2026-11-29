@@ -18,6 +18,7 @@ export type TxOpKind =
   | "deleteMany"
   | "update"
   | "merge"
+  | "adjust"
   | "link"
   | "unlink"
   | "delete";
@@ -98,6 +99,20 @@ export interface TxPatchManyOp {
   after?: string;
 }
 
+/**
+ * Adds `by` to a number field of one row, in the transaction, from the value
+ * the row holds then: two writers cannot both read 1 and both write 0. With
+ * `min` or `max`, a result outside them refuses the whole transaction with
+ * `bound_exceeded`, which is how the last seat is sold once.
+ */
+export interface TxAdjustOp extends TxOpBase {
+  op: "adjust";
+  field: string;
+  by: number;
+  min?: number;
+  max?: number;
+}
+
 /** Deletes every row matching `where`. Resolved and logged like `patchMany`. */
 export interface TxDeleteManyOp {
   op: "deleteMany";
@@ -114,6 +129,7 @@ export type TxOp =
   | TxUpsertOp
   | TxUpdateOp
   | TxMergeOp
+  | TxAdjustOp
   | TxLinkOp
   | TxUnlinkOp
   | TxDeleteOp;
@@ -164,6 +180,7 @@ export type TxErrorCode =
   | "invalid_value"
   | "not_found"
   | "conflict"
+  | "bound_exceeded"
   | "unique_violation"
   | "foreign_key_violation"
   | "permission_denied"

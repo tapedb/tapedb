@@ -269,6 +269,7 @@ export type TxOpKind =
   | "deleteMany"
   | "update"
   | "merge"
+  | "adjust"
   | "link"
   | "unlink"
   | "delete";
@@ -314,6 +315,19 @@ export interface TxMergeOp extends TxOpBase {
   values: Record<string, unknown>;
 }
 
+/**
+ * Adds `by` to a number field from the value the row holds when the
+ * transaction runs. With `min` or `max`, a result outside them refuses the
+ * transaction with `bound_exceeded`.
+ */
+export interface TxAdjustOp extends TxOpBase {
+  op: "adjust";
+  field: string;
+  by: number;
+  min?: number;
+  max?: number;
+}
+
 export interface TxLinkOp extends TxOpBase {
   op: "link";
   link: string;
@@ -357,6 +371,7 @@ export type TxOp =
   | TxUpsertOp
   | TxUpdateOp
   | TxMergeOp
+  | TxAdjustOp
   | TxLinkOp
   | TxUnlinkOp
   | TxDeleteOp;

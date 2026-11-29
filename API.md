@@ -323,11 +323,26 @@ Per model, `db.<model>` is a `ModelClient`:
 | `groupBy(args)` | `Query<…[]>` | **experimental**: the same per group, at most 1000 groups |
 | `search({ text?\|vector?, limit?, filter?, where?, select? })` | `Promise<{ rows, truncated, mode, reranked }>` | nearest neighbour over the vector field this deployment indexes, with keyword recall and an optional reranker; `text` is embedded by the deployment's own model, `vector` is a query the caller embedded; rows come back nearest first, each carrying `score`; see [Vector search](#vector-search) |
 | `create({ data })` | `Write` | nested create of related rows |
-| `update({ where: { id }, data })` | `Write` | |
+| `update({ where: { id }, data })` | `Write` | a number field also takes `{ increment: n }` or `{ decrement: n }`, with optional `min` and `max`; see below |
 | `upsert({ where: { id }, create, update })` | `Write` | |
 | `delete({ where: { id } })` | `Write` | |
 | `updateMany({ where, data })` | `Promise<{ count, queued? }>` | every matching row in one transaction, however many; commits whole or not at all. Applied to the cached rows it certainly matches and queued offline like any write; `queued: true` while it waits |
 | `deleteMany({ where })` | `Promise<{ count }>` | as above |
+
+Counting on a number field happens in the transaction, from the value the row
+holds then, not from the value the client last read:
+
+```ts
+await db.ticketType.update({ where: { id }, data: { left: { decrement: 2, min: 0 }, sold: { increment: 2 } } });
+```
+
+Two buyers who both saw one seat left cannot both get it: the second is
+refused with `bound_exceeded` (409), and so is its whole transaction, so an
+order created beside the decrement in `$transaction` is not created either.
+Without `min` or `max` it is a plain counter. A row rule sees the value the
+count comes to. The engine op is `{ op: "adjust", namespace, id, field, by,
+min?, max? }`. One row's count is still written on one shard, so it has that
+shard's write rate.
 
 A `Query` is awaitable, and live through `subscribe(listener)`, which receives
 a `LiveState` (`{ data, isLoading, error }`) and returns an unsubscribe
@@ -1573,6 +1588,7 @@ usually handles:
 | `role_above_membership` | 403 | the claim route was asked for a role above the caller's own |
 | `rate_limited` | 429 | a claim limit or `identity.allowRequest` refused a claim request, or a write budget (`limits.writes`) refused a write; `Retry-After` is set, and a write budget's error also carries `model`, `limit`, `windowSeconds` and `retryAfterMs` |
 | `unique_violation`, `foreign_key_violation` | 409 | a constraint refused the write |
+| `bound_exceeded` | 409 | an `increment` or `decrement` would take the field past its `min` or `max`; nothing in the transaction was written |
 | `conflict` | 409 | a `clientTxId` reused with different operations |
 | `retry_expired` | 410 | an unknown retry before the fixed receipt boundary of a legacy upgrade or restore; send it as a new write if it still applies |
 | `workspace_moving` | 409 | writes are frozen during a move; keep them queued and retry |

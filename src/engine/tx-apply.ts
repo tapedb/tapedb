@@ -19,6 +19,7 @@ import {
   requiredColumns,
   type ValidatedLinkOp,
   type ValidatedOp,
+  type ValidatedAdjustOp,
   type ValidatedValuesOp,
 } from "./tx-validate";
 
@@ -47,14 +48,41 @@ export function applyOps(context: ApplyContext, ops: ValidatedOp[]): number {
 
   for (const [opIndex, op] of ops.entries()) {
     try {
-      context.beforeOp?.(op);
-      applied += applyOp(context, op);
+      // An adjust becomes a patch of the value it comes to, read here, inside
+      // the transaction: the row rules then see that value like any update's.
+      const resolved = op.kind === "adjust" ? resolveAdjust(context, op) : op;
+      if (resolved === null) continue;
+      context.beforeOp?.(resolved);
+      applied += applyOp(context, resolved);
     } catch (error) {
       throw toTxError(error, { txId: context.txId, opIndex });
     }
   }
 
   return applied;
+}
+
+/**
+ * The patch an adjust amounts to now. Refuses a missing row and a result
+ * outside `min`/`max`. A replay of the log skips a missing row, as it does
+ * for a patch, and does not judge the bounds again: the write was judged
+ * when it was made.
+ */
+function resolveAdjust(context: ApplyContext, op: ValidatedAdjustOp): ValidatedValuesOp | null {
+  const namespace = findNamespace(op.namespace);
+  if (!namespace) throw new TxError("unknown_namespace", `Unknown namespace "${op.namespace}".`);
+  const row = context.sql.one<{ value: number | null }>(`SELECT ${quoteIdentifier(op.column)} AS "value" FROM ${quoteIdentifier(namespace.table)} WHERE "id" = ?`, op.id);
+  if (row === undefined) {
+    if (context.replay) return null;
+    throw new TxError("not_found", `No "${namespace.apiName}" row with id "${op.id}" to update.`);
+  }
+  const current = typeof row.value === "number" ? row.value : 0;
+  const next = current + op.by;
+  if (!context.replay) {
+    if (op.min !== undefined && next < op.min) throw new TxError("bound_exceeded", `"${namespace.apiName}.${op.field}" is ${current}; ${op.by} would take it below ${op.min}.`);
+    if (op.max !== undefined && next > op.max) throw new TxError("bound_exceeded", `"${namespace.apiName}.${op.field}" is ${current}; +${op.by} would take it above ${op.max}.`);
+  }
+  return { kind: "patch", namespace: op.namespace, id: op.id, values: { [op.column]: next } };
 }
 
 function applyOp(context: ApplyContext, op: ValidatedOp): number {
@@ -77,6 +105,8 @@ function applyOp(context: ApplyContext, op: ValidatedOp): number {
     case "update":
     case "merge":
       return applyValues(context, op, namespace);
+    case "adjust":
+      throw new TxError("invalid_op", '"adjust" reached the apply step; it should have been resolved to a patch first.');
     case "patchMany":
     case "deleteMany":
       // expandBulkOps replaces these before anything is applied.

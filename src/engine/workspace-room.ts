@@ -4952,6 +4952,7 @@ function statusForTxError(code: TxErrorCode): number {
     case "not_found":
     case "unique_violation":
     case "foreign_key_violation":
+    case "bound_exceeded":
       return 409;
     case "retry_expired":
       return 410;

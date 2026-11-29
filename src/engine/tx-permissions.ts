@@ -254,6 +254,7 @@ export function assertOpPermission(claim: RoleClaim, op: ValidatedOp): void {
       assertPermission(claim, op.namespace, "create");
       return;
     case "patch":
+    case "adjust":
       assertPermission(claim, op.namespace, "update");
       return;
     case "upsert":
@@ -309,6 +310,11 @@ function targetOf(op: ValidatedOp, rowExists: boolean): RowTarget {
   }
   if (op.kind === "delete") {
     return { namespace: op.namespace, action: "delete", id: op.id };
+  }
+  if (op.kind === "adjust") {
+    // Applied as a patch of the new value, which is what reaches the rules
+    // then; before that only the action is known.
+    return { namespace: op.namespace, action: "update", id: op.id };
   }
   // insert and patch name their action outright; the apply step refuses an
   // insert over an existing row and a patch of a missing one.
