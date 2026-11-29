@@ -236,6 +236,43 @@ describe("a transaction across shards", () => {
     for (const shard of shards) expect(h.prepared(shard)).toBe(0);
   });
 
+  test("a shard that loses its storage while prepared gets its part back from the tape and commits it", async () => {
+    const h = await harness();
+    const rows = [idOn(1, "w"), idOn(2, "v")];
+    h.hooks.rpc = (_shard, method) => { if (method === "txCommit") throw new Error("the Worker is gone"); };
+    expect((await h.transact("survives", rows.map((id) => h.insert(id)))).status).toBe(200);
+    h.hooks.rpc = undefined;
+    expect(h.prepared(shards[1]!)).toBe(1);
+    // Its log, with the prepared part on it, reaches R2; then the object's storage is gone.
+    await h.open(shards[1]!).room.alarm();
+    h.rooms.delete(shards[1]!);
+    const reborn = h.open(shards[1]!);
+    await reborn.context.ready;
+    // Rebuilt from R2, it holds the part again, asks the deciding shard, and commits.
+    for (let i = 0; i < 10 && h.ids(shards[1]!).length === 0; i += 1) await h.settle(shards[1]!);
+    expect(h.ids(shards[1]!)).toEqual([rows[0]!]);
+    expect(h.prepared(shards[1]!)).toBe(0);
+    expect(h.ids(shards[2]!)).toEqual([rows[1]!]);
+  });
+
+  test("a deciding shard rebuilt from the tape still knows what it committed and what it declared aborted", async () => {
+    const h = await harness();
+    const rows = [idOn(0, "g"), idOn(3, "k")];
+    expect((await h.transact("known", rows.map((id) => h.insert(id)))).status).toBe(200);
+    const decider = h.open(shards[3]!);
+    expect(await decider.room.txOutcome("never-seen", "attempt-9")).toBe("aborted");
+    await decider.room.alarm();
+    h.rooms.delete(shards[3]!);
+    const reborn = h.open(shards[3]!);
+    await reborn.context.ready;
+    for (let i = 0; i < 10 && h.ids(shards[3]!).length === 0; i += 1) await reborn.room.alarm();
+    expect(await reborn.room.txOutcome("known", "any")).toBe("committed");
+    const claim: RoleClaim = { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER, iat: 0, exp: Math.floor(Date.now() / 1000) + 600 };
+    const late = await reborn.room.txDecide({ txId: "never-seen", attempt: "attempt-9", decider: shards[3]!, claim, epoch: 1, envelope: { txId: "t", clientTxId: "never-seen", ops: [h.insert(idOn(3, "late"))] } });
+    expect(late).toMatchObject({ ok: false, error: { code: "transaction_aborted" } });
+    expect(h.ids(shards[3]!)).toEqual([rows[1]!]);
+  });
+
   test("with personal fields: commit and abort alike", async () => {
     const people = defineTapeDB({ schema: schema({ account: model({ owner: t.string().personal({ subject: "self" }), balance: t.number() }).access(anyone) }) });
     const h = await harness(people as never, { TAPEDB_KEY_SECRET: "shards-tx-personal-key-secret-32-chars-x" });

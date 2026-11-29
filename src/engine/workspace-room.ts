@@ -1,13 +1,14 @@
 import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
 import { shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
-import { PREPARE_TIMEOUT_MS, TX_LOCK_WAIT_MS, type TxOutcome, type TxPart, type TxPartResult, type TxVote } from "../shards/two-phase";
+import { PREPARE_TIMEOUT_MS, TX_LOCK_WAIT_MS, TX_PREPARED_TABLE, createTxTables, type TxOutcome, type TxPart, type TxPartResult, type TxVote } from "../shards/two-phase";
 import { StoreDirectoryError, readStoredDirectoryWithRetries, storeDirectory, type StoreDirectoryErrorCode } from "../shards/stored";
 import { SPLIT_BATCH_ROWS, acceptRows, auditOf, vectorStateOf, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
 import { EXTENSION_SCHEME } from "../worker/extensions";
 import { DurableObject } from "cloudflare:workers";
 
-import { stableStringify } from "./tx-hash";
+import { opsHash, stableStringify } from "./tx-hash";
+import { LogWriter } from "./tx-log";
 import { assessHealth, type WorkspaceHealth } from "./health";
 import { explain, QueryProfiler, type ProfileSort, type QuerySource } from "./query-profile";
 import type { RoleClaim } from "../claims";
@@ -131,7 +132,7 @@ import { readTrustedRoleClaim } from "./trusted-claim";
 import { migratePersonal } from "./personal-migrate";
 import { PersonalRuntime, hasPersonalFields, personalKeyPrefix } from "./personal";
 import { installPersonalCapture, runPersonalTransaction } from "./personal-write";
-import { runTransaction } from "./tx-pipeline";
+import { appendLogEntry, runTransaction } from "./tx-pipeline";
 import { validateEnvelope } from "./tx-validate";
 import {
   countWrites,
@@ -544,17 +545,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     dropVectorCapture(durableObjectSqlExecutor(ctx.storage));
     await this.applyMigrations();
     this.splitRecord = readSplit(durableObjectSqlExecutor(ctx.storage));
-    {
-      const sql = durableObjectSqlExecutor(ctx.storage);
-      if (sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_tapedb_tx_prepared'`)) {
-        const stored = sql.one<{ data: string }>(`SELECT data FROM "_tapedb_tx_prepared" WHERE id = 1`);
-        if (stored) {
-          // Still waiting for its outcome: the alarm asks the deciding shard.
-          this.preparedTx = JSON.parse(stored.data) as PreparedTx;
-          await ctx.storage.setAlarm(Date.now());
-        }
-      }
-    }
+    await this.loadPrepared();
     syncAuditCapture(durableObjectSqlExecutor(ctx.storage), this.config.audit);
     if (hasPersonalFields()) {
       this.personal = new PersonalRuntime(env, this.workspaceId);
@@ -591,6 +582,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
     forgetOtherSockets(durableObjectSqlExecutor(ctx.storage), live);
     // Capture is installed only once no restore is in flight: rows a recovery
     // replays are not writes a consumer made, and must not become events.
+    // After a restore from R2 too: the tape brings back a part this shard was holding.
+    if (!this.recovering && this.preparedTx === null) await this.loadPrepared();
     if (!this.recovering) this.syncWebhookCapture();
     if (!this.recovering) {
       // Before capture is installed, and on every boot rather than only after a
@@ -699,6 +692,9 @@ export class WorkspaceRoom extends DurableObject<Env> {
       });
     }
     if (wasRecovering) {
+      // A part of a transaction across shards this shard was holding when
+      // its storage was lost comes back from the tape.
+      await this.loadPrepared();
       // Writes are served again: capture any webhook the deployment asked for.
       this.syncWebhookCapture();
       // Before capture is installed: a restore may have brought another
@@ -2217,8 +2213,33 @@ export class WorkspaceRoom extends DurableObject<Env> {
   // ---- Transactions across shards (src/shards/two-phase.ts) ------------------
 
   private txTables(sql: SqlExecutor): void {
-    sql.exec(`CREATE TABLE IF NOT EXISTS "_tapedb_tx_prepared" (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)`);
-    sql.exec(`CREATE TABLE IF NOT EXISTS "_tapedb_tx_outcomes" (tx_id TEXT NOT NULL, attempt TEXT NOT NULL, outcome TEXT NOT NULL, result TEXT, at INTEGER NOT NULL, PRIMARY KEY (tx_id, attempt)) WITHOUT ROWID`);
+    createTxTables(sql);
+  }
+
+  /**
+   * Puts a step of a transaction across shards on the tape, inside the
+   * caller's SQLite transaction, so a shard rebuilt from R2 knows what it
+   * was holding and what it decided. Not with personal fields: the held
+   * part carries their values as the client sent them, and the tape never
+   * holds those in the clear. Such a workspace keeps the step in SQLite only.
+   */
+  private logTxStep(sql: SqlExecutor, op: Record<string, unknown>): void {
+    if (this.personal) return;
+    const seq = appendLogEntry(sql, { clientTxId: null, ops: "[]", opsHash: opsHash([]), at: Date.now() }, this.config);
+    const log = new LogWriter(sql, seq, this.config.logPartBytes);
+    log.push(op);
+    log.close();
+  }
+
+  /** The part this shard holds, read from SQLite: at boot, and after a restore from R2. */
+  private async loadPrepared(): Promise<void> {
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    if (!sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, TX_PREPARED_TABLE)) return;
+    const stored = sql.one<{ data: string }>(`SELECT data FROM "${TX_PREPARED_TABLE}" WHERE id = 1`);
+    if (!stored) return;
+    // Still waiting for its outcome: the alarm asks the deciding shard.
+    this.preparedTx = JSON.parse(stored.data) as PreparedTx;
+    await this.ctx.storage.setAlarm(Date.now());
   }
 
   private releasePrepared(): void {
@@ -2367,6 +2388,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       return this.txRefusal(error);
     }
     this.storePrepared();
+    await this.scheduleNextDurabilityAlarm(Date.now()).catch(() => undefined);
     await this.ensureAlarmBy(held.at + this.prepareTimeoutMs);
     return { ok: true };
   }
@@ -2374,7 +2396,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
   private storePrepared(): void {
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     this.txTables(sql);
-    sql.exec(`INSERT OR REPLACE INTO "_tapedb_tx_prepared" (id, data) VALUES (1, ?)`, JSON.stringify(this.preparedTx));
+    sql.transactionSync(() => {
+      sql.exec(`INSERT OR REPLACE INTO "_tapedb_tx_prepared" (id, data) VALUES (1, ?)`, JSON.stringify(this.preparedTx));
+      this.logTxStep(sql, { op: "state:tx-prepare", prepared: this.preparedTx });
+    });
   }
 
   private async ensureAlarmBy(at: number): Promise<void> {
@@ -2393,10 +2418,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     this.txTables(sql);
     const known = sql.all<{ attempt: string; outcome: string; result: string | null }>(`SELECT attempt, outcome, result FROM "_tapedb_tx_outcomes" WHERE tx_id = ? AND attempt IN ('', ?)`, part.txId, part.attempt);
-    const committed = known.find((row) => row.outcome === "committed");
+    // This shard's own entry for the transaction is the decision too: it is
+    // what a shard rebuilt from R2 still has.
+    const receipt = sql.one<{ seq: number }>(`SELECT seq FROM "_tx_receipts" WHERE id = ?`, part.txId);
+    const committed = known.find((row) => row.outcome === "committed") ?? (receipt ? { result: JSON.stringify({ txId: part.envelope.txId, seq: receipt.seq, applied: 0 }) } : undefined);
     if (committed) return { ok: true, result: { ...(JSON.parse(committed.result ?? "{}") as TxPartResult), applied: 0, deduped: true } };
     const aborted = { ok: false, status: 503, error: { code: "transaction_aborted", message: "A shard stopped waiting for this attempt and it was aborted; nothing was written. Send the transaction again." } } as const;
-    if (known.length > 0) return aborted;
+    if (known.some((row) => row.outcome === "aborted")) return aborted;
     this.deciding.add(part.txId);
     let budget: WriteBudget | null = null;
     let result: TxResult;
@@ -2450,9 +2478,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (held === null || held.txId !== txId || held.attempt !== attempt) return;
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     this.txTables(sql);
-    sql.exec(`DELETE FROM "_tapedb_tx_prepared"`);
+    sql.transactionSync(() => {
+      sql.exec(`DELETE FROM "_tapedb_tx_prepared"`);
+      this.logTxStep(sql, { op: "state:tx-abort", txId });
+    });
     if (held.budget !== null) releaseWriteBudget(sql, held.budget);
     this.releasePrepared();
+    await this.scheduleNextDurabilityAlarm(Date.now()).catch(() => undefined);
   }
 
   /**
@@ -2465,10 +2497,14 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     this.txTables(sql);
     const known = sql.all<{ outcome: string }>(`SELECT outcome FROM "_tapedb_tx_outcomes" WHERE tx_id = ? AND attempt IN ('', ?)`, txId, attempt);
-    if (known.some((row) => row.outcome === "committed")) return "committed";
+    if (known.some((row) => row.outcome === "committed") || sql.one(`SELECT 1 AS found FROM "_tx_receipts" WHERE id = ?`, txId)) return "committed";
     if (known.length > 0) return "aborted";
     if (this.deciding.has(txId)) return "pending";
-    sql.exec(`INSERT OR IGNORE INTO "_tapedb_tx_outcomes" (tx_id, attempt, outcome, result, at) VALUES (?, ?, 'aborted', NULL, ?)`, txId, attempt, Date.now());
+    sql.transactionSync(() => {
+      sql.exec(`INSERT OR IGNORE INTO "_tapedb_tx_outcomes" (tx_id, attempt, outcome, result, at) VALUES (?, ?, 'aborted', NULL, ?)`, txId, attempt, Date.now());
+      this.logTxStep(sql, { op: "state:tx-aborted", txId, attempt });
+    });
+    await this.scheduleNextDurabilityAlarm(Date.now()).catch(() => undefined);
     return "aborted";
   }
 
