@@ -42,7 +42,7 @@ type Room = InstanceType<typeof app.WorkspaceRoom>;
 function harness(worker = app, extraEnv: Record<string, unknown> = {}, roomOptions: Record<string, unknown> = {}) {
   const data = new FakeR2Bucket();
   const rooms = new Map<string, { context: FakeRoomContext; room: Room; db: Database }>();
-  const hooks: { beforeAccept?: (shard: string) => void } = {};
+  const hooks: { beforeAccept?: (shard: string) => void | Promise<void> } = {};
   const open = (name: string) => {
     let entry = rooms.get(name);
     if (entry === undefined) {
@@ -70,7 +70,7 @@ function harness(worker = app, extraEnv: Record<string, unknown> = {}, roomOptio
             const [input, init] = args as [Request | string, RequestInit | undefined];
             return entry.room.fetch(typeof input === "string" ? new Request(input, init) : input);
           }
-          if (method === "acceptSplitRows") hooks.beforeAccept?.(name);
+          if (method === "acceptSplitRows") await hooks.beforeAccept?.(name);
           return (entry.room as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
         },
       }),
@@ -163,7 +163,7 @@ describe("splitting a shard", () => {
     expect(count.pageInfo.message.count).toBe(40);
   });
 
-  test("a split that stopped part-way resumes, and publishes nothing until the copy is done", async () => {
+  test("a split that stopped part-way publishes nothing, takes writes meanwhile, and goes on by itself", async () => {
     useStoredDirectorySource();
     const h = harness();
     for (let i = 0; i < 30; i++) await h.insert(`p${i}`, `key-${i}`, i);
@@ -173,13 +173,115 @@ describe("splitting a shard", () => {
     expect(stopped.status).toBe(503);
     expect(((await stopped.json()) as { error: { code: string } }).error.code).toBe("shard_splitting");
     expect(await readStoredDirectory(h.data as never, WS)).toBeNull();
-    // Writes wait while the split is unfinished; reads go on.
-    expect((await h.insert("blocked", "key-0", 0)).status).toBe(503);
+    // The copy holds no writes: only the last step does.
+    expect((await h.insert("during", "key-0", 0)).status).toBe(200);
     expect((await h.call("/query", { query: { message: { $: { limit: 0, count: true } } } })).status).toBe(200);
     fail = false;
-    expect((await h.split()).status).toBe(200);
-    expect(h.rowsOn(WS).length + h.rowsOn(shardName(WS, 1)).length).toBe(30);
+    // Nobody asks again: the shard's alarm resumes it.
+    await h.rooms.get(WS)!.room.alarm();
+    const stored = (await readStoredDirectory(h.data as never, WS))!.directory;
+    expect(stored.epoch).toBe(1);
+    const everything = [...h.rowsOn(WS).map((row) => ({ ...row, on: WS })), ...h.rowsOn(shardName(WS, 1)).map((row) => ({ ...row, on: shardName(WS, 1) }))];
+    expect(everything).toHaveLength(31);
+    for (const row of everything) expect(shardForKey(stored, row.room)).toBe(row.on);
     expect((await h.insert("unblocked", "key-0", 0)).status).toBe(200);
+    // The triggers that noted writes during the copy are gone.
+    expect(h.rooms.get(WS)!.db.query("SELECT name FROM sqlite_master WHERE name LIKE '%tapedb_split_a%' OR name = '_tapedb_split_dirty'").all()).toEqual([]);
+  });
+
+  test("rows written, changed and deleted while the copy runs arrive as they ended up", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    const keys = Array.from({ length: 40 }, (_, i) => `key-${i}`);
+    for (const [i, key] of keys.entries()) await h.insert(`w${String(i).padStart(2, "0")}`, key, i);
+    const write = (ops: unknown[], clientTxId = crypto.randomUUID()) => h.call("/transact", { txId: crypto.randomUUID(), clientTxId, ops });
+    let calls = 0;
+    const statuses: number[] = [];
+    h.hooks.beforeAccept = async () => {
+      calls += 1;
+      if (calls !== 1) return;
+      // The first batch is on its way. Meanwhile, on rows of both halves:
+      for (const [i, key] of keys.entries()) {
+        const id = `w${String(i).padStart(2, "0")}`;
+        if (i % 4 === 0) statuses.push((await write([{ op: "update", namespace: "message", id, key, values: { body: "edited" } }])).status);
+        if (i % 4 === 1) statuses.push((await write([{ op: "delete", namespace: "message", id, key }])).status);
+        if (i % 4 === 2) statuses.push((await write([{ op: "insert", namespace: "message", id: `new-${i}`, key, values: { room: key, body: "new", n: 100 + i } }], `late-${i}`)).status);
+      }
+    };
+    const response = await h.split();
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { fenceMs: number }).fenceMs).toBeGreaterThanOrEqual(0);
+    expect(statuses.filter((status) => status !== 200)).toEqual([]);
+    expect(statuses).toHaveLength(30);
+
+    const stored = (await readStoredDirectory(h.data as never, WS))!.directory;
+    const on = (name: string) => (h.rooms.get(name)!.db.query("SELECT id, room, body FROM message ORDER BY id").all() as Array<{ id: string; room: string; body: string }>);
+    const all = [WS, shardName(WS, 1)].flatMap((name) => on(name).map((row) => ({ ...row, name })));
+    for (const row of all) expect(shardForKey(stored, row.room)).toBe(row.name);
+    const expected = new Map<string, string>();
+    for (const [i] of keys.entries()) {
+      const id = `w${String(i).padStart(2, "0")}`;
+      if (i % 4 === 0) expected.set(id, "edited");
+      else if (i % 4 !== 1) expected.set(id, `hello ${i}`);
+      if (i % 4 === 2) expected.set(`new-${i}`, "new");
+    }
+    expect(new Map(all.map((row) => [row.id, row.body]))).toEqual(expected);
+    // Both halves saw writes during the copy, or this test proves nothing.
+    expect(on(shardName(WS, 1)).some((row) => row.body === "edited")).toBe(true);
+    expect(on(shardName(WS, 1)).some((row) => row.body === "new")).toBe(true);
+
+    // A write that landed during the copy is recognised on the shard its row moved to.
+    const moved = on(shardName(WS, 1)).find((row) => row.body === "new")!;
+    const i = Number(moved.id.slice(4));
+    const again = await write([{ op: "insert", namespace: "message", id: moved.id, key: moved.room, values: { room: moved.room, body: "new", n: 100 + i } }], `late-${i}`);
+    expect(((await again.json()) as { result: { deduped?: boolean } }).result.deduped).toBe(true);
+  });
+
+  test("a split under a stream of writes loses none and doubles none", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    const expected = new Map<string, number>();
+    for (let i = 0; i < 60; i++) { await h.insert(`s${i}`, `key-${i % 25}`, i); expected.set(`s${i}`, i); }
+    let running = true;
+    let refused = 0;
+    const writer = (async () => {
+      for (let n = 0; running || n < 150; n += 1) {
+        const pick = n % 60;
+        const key = `key-${pick % 25}`;
+        const id = n % 3 === 0 ? `fresh${n}` : `s${pick}`;
+        const op = n % 3 === 0 ? { op: "insert", namespace: "message", id, key: `key-${n % 25}`, values: { room: `key-${n % 25}`, body: "b", n } }
+          : n % 3 === 1 ? { op: "update", namespace: "message", id, key, values: { n: 1000 + n } }
+          : { op: "delete", namespace: "message", id, key };
+        const clientTxId = `stream-${n}`;
+        // What a client does with a 503: the same write again.
+        for (let attempt = 0; attempt < 200; attempt += 1) {
+          const response = await h.call("/transact", { txId: crypto.randomUUID(), clientTxId, ops: [op] });
+          if (response.status === 200) break;
+          if (response.status === 503) { refused += 1; await new Promise((resolve) => setTimeout(resolve, 2)); continue; }
+          // An update or delete of a row an earlier delete removed.
+          expect([404, 409]).toContain(response.status);
+          break;
+        }
+        if (n % 3 === 0) expected.set(id, n);
+        else if (n % 3 === 1) { if (expected.has(id)) expected.set(id, 1000 + n); }
+        else expected.delete(id);
+        if (n > 2_000) break;
+      }
+    })();
+    expect((await h.split()).status).toBe(200);
+    expect((await h.split({ shard: shardName(WS, 1) })).status).toBe(200);
+    running = false;
+    await writer;
+    const stored = (await readStoredDirectory(h.data as never, WS))!.directory;
+    const got = new Map<string, number>();
+    for (const name of [WS, shardName(WS, 1), shardName(WS, 2)]) {
+      for (const row of (h.rooms.get(name)?.db.query("SELECT id, room, n FROM message").all() ?? []) as Array<{ id: string; room: string; n: number }>) {
+        expect(shardForKey(stored, row.room)).toBe(name);
+        expect(got.has(row.id)).toBe(false);
+        got.set(row.id, row.n);
+      }
+    }
+    expect(got).toEqual(expected);
   });
 
   test("the new shard rebuilds its rows from its own log in R2", async () => {

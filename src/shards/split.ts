@@ -6,15 +6,18 @@
  * `_tapedb_split` so a split that stopped part-way resumes when it is asked
  * again:
  *
- * 1. `copying`: writes to the source answer 503 and are retried by clients,
- *    while rows whose partition key hashes into the moving range, and every
- *    write receipt, are copied to the new shard in batches. The new shard is
- *    in no directory yet, so it answers `moved` to every request.
- * 2. `published`: the new directory is stored with the next epoch, every
+ * 1. `copying`: the shard goes on taking writes. Rows whose partition key
+ *    hashes into the moving range, and every write receipt, are copied to
+ *    the new shard in batches, while triggers note each row written
+ *    meanwhile; those are sent again, as they then are, until few are left.
+ *    The new shard is in no directory yet and answers `moved` to requests.
+ * 2. `fencing`: writes to the source wait (503, retried by clients) for the
+ *    last noted rows and the receipts written since the split began.
+ * 3. `published`: the new directory is stored with the next epoch, every
  *    shard reads it, and the source closes its sockets as moved. Until the
  *    moved rows are gone from the source it answers every request 503, so no
  *    read sees a row on both shards.
- * 3. The source deletes the moved rows and the split ends.
+ * 4. The source deletes the moved rows and the split ends.
  *
  * Every change on either side is a transaction in its shard's log, as raw
  * stored rows (`state:row`, `state:delete`), so recovery from R2 rebuilds it.
@@ -62,8 +65,28 @@ export const SPLIT_BATCH_ROWS = 500;
 
 export const SPLIT_TABLE = "_tapedb_split";
 
+/** Each model's partition column, by model name: what the Worker routes by. */
+export type SplitPlacements = Readonly<Record<string, string>>;
+
 export interface SplitRecord {
-  readonly state: "copying" | "published";
+  /**
+   * `copying`: rows are copied while the shard takes writes, and triggers
+   * note every row written meanwhile. `fencing`: writes wait while the last
+   * of those rows go across. `published`: the directory names the new shard
+   * and this one is deleting the rows it gave away.
+   */
+  readonly state: "copying" | "fencing" | "published";
+  /** The source's sequence when the split began; receipts after it are sent again at the fence. */
+  readonly startSeq?: number;
+  /**
+   * True while everything the new shard lacks is noted in the dirty table.
+   * False from the moment notes are taken to be sent until they arrived, and
+   * before the first full copy: a split resumed with it false copies
+   * everything again.
+   */
+  readonly passed?: boolean;
+  /** Each model's partition column, kept so the shard can go on with the split by itself. */
+  readonly placements?: SplitPlacements;
   readonly target: string;
   /** The source's range before the split: [from, to). */
   readonly from: number;
@@ -74,8 +97,6 @@ export interface SplitRecord {
   readonly epoch?: number;
 }
 
-/** Each model's partition column, by model name: what the Worker routes by. */
-export type SplitPlacements = Readonly<Record<string, string>>;
 
 /**
  * Why rows of this schema cannot be split yet: a relation between rows that
@@ -142,6 +163,72 @@ function parentFirst(): Array<{ model: string; table: string }> {
   return order;
 }
 
+export const SPLIT_DIRTY_TABLE = "_tapedb_split_dirty";
+
+/**
+ * Notes every row written while a split copies: triggers on each model's
+ * table record the row's id and partition key, and whether it was deleted.
+ * The key is kept because a deleted row no longer has one to read.
+ */
+export function installDirtyCapture(sql: SqlExecutor, placements: SplitPlacements): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_DIRTY_TABLE}" (table_name TEXT NOT NULL, id TEXT NOT NULL, key TEXT, deleted INTEGER NOT NULL, PRIMARY KEY (table_name, id)) WITHOUT ROWID`);
+  for (const [model, namespace] of Object.entries(NAMESPACES)) {
+    const table = namespace.table;
+    const column = toSnakeCase(placements[model] ?? "id");
+    const note = (row: "NEW" | "OLD", deleted: 0 | 1) =>
+      `INSERT OR REPLACE INTO "${SPLIT_DIRTY_TABLE}" (table_name, id, key, deleted) VALUES ('${table.replace(/'/g, "''")}', ${row}.id, CAST(${row}."${column}" AS TEXT), ${deleted});`;
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS "_tapedb_split_ai_${table}" AFTER INSERT ON "${table}" BEGIN ${note("NEW", 0)} END`);
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS "_tapedb_split_au_${table}" AFTER UPDATE ON "${table}" BEGIN ${note("NEW", 0)} END`);
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS "_tapedb_split_ad_${table}" AFTER DELETE ON "${table}" BEGIN ${note("OLD", 1)} END`);
+  }
+}
+
+export function removeDirtyCapture(sql: SqlExecutor): void {
+  for (const trigger of sql.all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB '_tapedb_split_a[iud]_*'`)) {
+    sql.exec(`DROP TRIGGER IF EXISTS "${trigger.name}"`);
+  }
+  sql.exec(`DROP TABLE IF EXISTS "${SPLIT_DIRTY_TABLE}"`);
+}
+
+export function dirtyCount(sql: SqlExecutor): number {
+  return sql.one<{ n: number }>(`SELECT COUNT(*) AS n FROM "${SPLIT_DIRTY_TABLE}"`)?.n ?? 0;
+}
+
+/**
+ * Takes up to `limit` notes: the rows of the moving range written since they
+ * were copied, as they are now, and the ids of those deleted. The notes are
+ * removed in the same step, so a row written again afterwards is noted again.
+ */
+export function takeDirty(sql: SqlExecutor, at: number, to: number, limit = SPLIT_BATCH_ROWS): { rows: Array<{ table: string; row: SqlRow }>; deletes: Array<{ table: string; id: string }>; taken: number } {
+  const replicated = new Set(Object.entries(NAMESPACES).filter(([model]) => REPLICATED_MODELS.has(model)).map(([, namespace]) => namespace.table));
+  return sql.transactionSync(() => {
+    const notes = sql.all<{ table_name: string; id: string; key: string | null; deleted: number }>(`SELECT table_name, id, key, deleted FROM "${SPLIT_DIRTY_TABLE}" LIMIT ?`, limit);
+    const rows: Array<{ table: string; row: SqlRow }> = [];
+    const deletes: Array<{ table: string; id: string }> = [];
+    for (const note of notes) {
+      sql.exec(`DELETE FROM "${SPLIT_DIRTY_TABLE}" WHERE table_name = ? AND id = ?`, note.table_name, note.id);
+      if (!replicated.has(note.table_name)) {
+        if (note.key === null) continue;
+        const hash = hashKey(note.key);
+        if (hash < at || hash >= to) continue;
+      }
+      const row = note.deleted ? undefined : sql.one(`SELECT * FROM "${note.table_name}" WHERE id = ?`, note.id);
+      if (row) rows.push({ table: note.table_name, row });
+      else deletes.push({ table: note.table_name, id: note.id });
+    }
+    // Parents before children, as the full copy sends them.
+    const order = new Map(parentFirst().map((entry, index) => [entry.table, index]));
+    rows.sort((a, b) => (order.get(a.table) ?? 0) - (order.get(b.table) ?? 0));
+    deletes.sort((a, b) => (order.get(b.table) ?? 0) - (order.get(a.table) ?? 0));
+    return { rows, deletes, taken: notes.length };
+  });
+}
+
+/** Receipts written after the split began, by id, after `after`. */
+export function receiptsSince(sql: SqlExecutor, seq: number, after: string): Array<{ id: string; ops_hash: SqlValue; at: SqlValue }> {
+  return sql.all<{ id: string; ops_hash: SqlValue; at: SqlValue }>(`SELECT id, ops_hash, at FROM "_tx_receipts" WHERE seq > ? AND id > ? ORDER BY id LIMIT ?`, seq, after, SPLIT_BATCH_ROWS);
+}
+
 export interface MovingBatch {
   readonly rows: Array<{ table: string; row: SqlRow }>;
   /** Where the next batch starts: a table index and the last id read in it, or null when done. */
@@ -203,6 +290,8 @@ export interface SplitBatch {
    * candidates to its rows at once, and does not send an unchanged vector again.
    */
   readonly vectorState?: ReadonlyArray<SqlRow>;
+  /** Rows copied earlier that were deleted on the source since. */
+  readonly deletes?: ReadonlyArray<{ table: string; id: string }>;
 }
 
 const hasTable = (sql: SqlExecutor, name: string): boolean => sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, name) !== undefined;
@@ -254,7 +343,14 @@ export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: Sp
       log.push({ op: "state:row", table, row: stored, created: true, moved: true });
       sql.exec(`INSERT OR REPLACE INTO "${table}" (${columns.map((c) => `"${c}"`).join(",")}) VALUES (${columns.map(() => "?").join(",")})`, ...columns.map((c) => stored[c]!));
     }
-    if (batch.rows.length > 0) {
+    for (const { table, id } of batch.deletes ?? []) {
+      if (!tables.has(table)) throw new SplitError("invalid_split", `"${table}" is not a table of this schema.`);
+      log.push({ op: "state:delete", table, id, moved: true });
+      sql.exec(`DELETE FROM "${table}" WHERE id = ?`, id);
+      // Its history stays with the shard it was deleted on.
+      sql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, id);
+    }
+    if (batch.rows.length > 0 || (batch.deletes?.length ?? 0) > 0) {
       // Recovery replays the rows with capture on, so it is told to forget too.
       log.push({ op: "state:audit-clear" });
       forgetSplitWrites(sql, seq);

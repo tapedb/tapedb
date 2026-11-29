@@ -685,8 +685,28 @@ export default schema({
 
     const shards = (...more) => run(process.execPath, [cli, "shards", ...more, "--workspace", workspace, "--url", url], { cwd: project });
     assert.match(shards("split"), /Split done: \d+ rows moved to .*\.s1; directory epoch 1/);
-    assert.match(shards("split", "--shard", `${workspace}.s1`), /directory epoch 2/);
+    // The second split runs while writes land: the copy holds none, and the
+    // last step holds them only for moments (the client retries those).
+    const claim = await (await fetch(`${url}/_tapedb/claim`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceId: workspace }) })).json();
+    let splitting = true;
+    const during = [];
+    const writer = (async () => {
+      for (let n = 0; splitting || n < 60; n += 1) {
+        const id = `during-${String(n).padStart(4, "0")}`;
+        await db.account.create({ data: { id, owner: "during", balance: n } });
+        during.push(id);
+        if (n % 5 === 0) await db.account.update({ where: { id: ids[n % ids.length] }, data: { balance: 100 + n } });
+      }
+    })();
+    const second = await (await fetch(`${url}/engine/workspaces/${workspace}/shards/split`, { method: "POST", headers: { authorization: `Bearer ${claim.token}`, "content-type": "application/json" }, body: JSON.stringify({ shard: `${workspace}.s1` }) })).json();
+    splitting = false;
+    await writer;
+    assert.equal(second.ok, true, JSON.stringify(second));
+    assert.equal(second.epoch, 2);
     assert.match(shards(), /3 shard\(s\), directory epoch 2/);
+    assert.equal(await db.account.count({ where: { owner: "during" } }), during.length);
+    await db.account.deleteMany({ where: { owner: "during" } });
+    await db.account.updateMany({ where: { owner: "drill" }, data: { balance: 1 } });
 
     // Reads across three shards: every row once, in order, children with their parent.
     assert.equal(await db.account.count(), 300);
@@ -715,7 +735,7 @@ export default schema({
     assert.equal(lines.filter((line) => line.type === "row" && line.model === "account").length, 370);
     assert.equal(lines.at(-1).consistent, true);
     db.$close();
-    console.log("  drill: shards on workerd: two splits, reads over three shards, transactions across them, one export");
+    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, one export`);
   } catch (error) {
     console.log(log.join("").split("\n").slice(-40).join("\n"));
     throw error;

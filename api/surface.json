@@ -1238,7 +1238,7 @@
           "resumeVectorPurge": "() => Promise<VectorPurgeStatus | null>",
           "vectorInventory": "() => Promise<string[]>",
           "fetch": "(request: Request) => Promise<Response>",
-          "splitShard": "(input: { at?: number; placements: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
+          "splitShard": "(input?: { at?: number; placements?: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
           "acceptSplitRows": "(batch: SplitBatch & { source: string; }) => Promise<number>",
           "reloadShardDirectory": "() => Promise<number>",
           "eraseSubjectOnShard": "(subject: string) => Promise<void>",
@@ -2494,7 +2494,8 @@
           "receipts": "readonly { id: string; ops_hash: SqlValue; at: SqlValue; }[] | undefined",
           "audit": "readonly AuditRow[] | undefined",
           "floor": "number | undefined",
-          "vectorState": "readonly SqlRow[] | undefined"
+          "vectorState": "readonly SqlRow[] | undefined",
+          "deletes": "readonly { table: string; id: string; }[] | undefined"
         }
       },
       "SplitErrorCode (src/shards/split.ts)": {
@@ -2815,6 +2816,7 @@
     "directory_invalid",
     "engine_not_configured",
     "erase_failed",
+    "error",
     "expired",
     "file_access_denied",
     "file_index_failed",
