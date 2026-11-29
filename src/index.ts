@@ -56,6 +56,7 @@ export type {
 } from "./schema";
 
 export { id } from "./client/id";
+export { ClaimRefusedError, isClaimRefused } from "./client/claim-refused";
 /** The model map, the constraint on `Client`, `Schema` and every generic
  *  `createClient` takes: a typed helper cannot be written without it. */
 export type { Models } from "./model/schema";
