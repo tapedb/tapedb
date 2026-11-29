@@ -974,6 +974,12 @@ function replayLine(
         continue;
       }
       if (replayTxStep(sql, txSql, raw, line)) continue;
+      // A new shard emptied before a split copied into it (src/shards/split.ts).
+      if (raw.op === "state:truncate") {
+        const table = evolveTable((raw as { table?: string }).table ?? "", changesAfter(line.schemaVersion));
+        if (table && namespaceTables().includes(table)) txSql.exec(`DELETE FROM "${table}"`);
+        continue;
+      }
       // A split's copied rows are not writes to audit (src/shards/split.ts).
       if (raw.op === "state:audit-clear") { txSql.exec(`DELETE FROM "_tx_audit" WHERE seq = ?`, line.seq); continue; }
       if (raw.op === "state:audit") {

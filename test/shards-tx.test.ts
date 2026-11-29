@@ -266,6 +266,8 @@ describe("a transaction across shards", () => {
     const reborn = h.open(shards[3]!);
     await reborn.context.ready;
     for (let i = 0; i < 10 && h.ids(shards[3]!).length === 0; i += 1) await reborn.room.alarm();
+    // A shard restored from R2 first checks that it holds no other shard's rows.
+    await reborn.room.alarm();
     expect(await reborn.room.txOutcome("known", "any")).toBe("committed");
     const claim: RoleClaim = { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER, iat: 0, exp: Math.floor(Date.now() / 1000) + 600 };
     const late = await reborn.room.txDecide({ txId: "never-seen", attempt: "attempt-9", decider: shards[3]!, claim, epoch: 1, envelope: { txId: "t", clientTxId: "never-seen", ops: [h.insert(idOn(3, "late"))] } });
