@@ -1,4 +1,6 @@
-import { SHARDS_HEADER, parseShardsHeader } from "../shards/moved";
+import { SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
+import { shardsOf, type ShardDirectory } from "../shards/directory";
+import { readStoredDirectoryWithRetries } from "../shards/stored";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
 import { EXTENSION_SCHEME } from "../worker/extensions";
 import { DurableObject } from "cloudflare:workers";
@@ -359,6 +361,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
   private importing = false;
   private moving = false;
   private moveState: MoveState | null = null;
+  /**
+   * The stored shard directory (ADR 0002), read at boot; null for a
+   * workspace never split. Requests routed by an older one are fenced.
+   */
+  private shardDirectory: ShardDirectory | null = null;
   /** Boot stopped on a storage read that failed; the next request boots again. */
   private bootDeferred = false;
   private readonly roomEnv: Env;
@@ -493,7 +500,12 @@ export class WorkspaceRoom extends DurableObject<Env> {
 
     if (isShardName(ctx.id.name ?? "")) {
       try {
-        this.moveState = await readMoveWithRetries(env.DATA, this.workspaceId);
+        const [move, stored] = await Promise.all([
+          readMoveWithRetries(env.DATA, this.workspaceId),
+          readStoredDirectoryWithRetries(env.DATA, this.workspaceId),
+        ]);
+        this.moveState = move;
+        this.shardDirectory = stored?.directory ?? null;
       } catch (error) {
         // Whether the workspace moved is unknown, so nothing is served:
         // requests answer 503 and the next one boots again.
@@ -1214,6 +1226,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
       return apiError(410, "workspace_erased", "This workspace was erased.");
     }
     if (this.limiter) return handleLimitRequest(request, durableObjectSqlExecutor(this.ctx.storage));
+    const fenced = await this.shardFence(request);
+    if (fenced) {
+      await discardBody(request);
+      return fenced;
+    }
     if (this.recovering) {
       // Serving a partly restored workspace would show data as missing that
       // is only not restored yet.
@@ -1230,6 +1247,36 @@ export class WorkspaceRoom extends DurableObject<Env> {
       this.personal?.clearPlaintext();
       await discardBody(request);
     }
+  }
+
+  /**
+   * Answers `moved` to a request this shard must not serve (ADR 0002): one
+   * the Worker routed by a directory older than the one this shard read, or
+   * any request to a shard the directory does not list. A request routed by
+   * a newer directory than this shard's makes it read the stored one first.
+   * Requests the Worker did not stamp (calls a room makes to itself) pass.
+   */
+  private async shardFence(request: Request): Promise<Response | null> {
+    const name = this.ctx.id.name ?? "";
+    const parsed = parseShardName(name);
+    if (!parsed) return null;
+    const routed = parseShardsHeader(request.headers.get(SHARDS_HEADER));
+    if (routed && routed.epoch > (this.shardDirectory?.epoch ?? 0)) await this.reloadShardDirectory();
+    const epoch = this.shardDirectory?.epoch ?? 0;
+    if (routed && routed.epoch < epoch) return movedResponse(epoch);
+    if (parsed.shard > 0 && !(this.shardDirectory && shardsOf(this.shardDirectory).includes(name))) return movedResponse(epoch);
+    return null;
+  }
+
+  /**
+   * Trusted RPC only: reads the stored shard directory again, for the split
+   * that just changed it. Returns the epoch this shard now fences on.
+   */
+  async reloadShardDirectory(): Promise<number> {
+    const stored = await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId);
+    // A stored directory never goes back; a read that saw an older one is ignored.
+    if (stored && stored.directory.epoch > (this.shardDirectory?.epoch ?? 0)) this.shardDirectory = stored.directory;
+    return this.shardDirectory?.epoch ?? 0;
   }
 
   /** Trusted RPC only, using the same personal-data erasure as DELETE /subjects/:id. */

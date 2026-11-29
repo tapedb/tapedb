@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A split workspace's shard directory is stored in R2 at `ws/<id>/shards.json`, and every shard fences on its epoch: a request routed by an older directory is answered `moved`, and the Worker reads the stored directory and routes it again. The Worker assumes one shard per workspace until a shard says otherwise, so a workspace never split costs no lookup. `/transact` and `/query` are routed again in the Worker after a `moved` instead of returning it to the client. Shards read the stored directory when they boot, alongside the move marker.
+
 - A workspace's shards are their own Durable Objects: shard 0 is the workspace id as before, and shard *n* is `<workspace id>.s<n>`, which answers as its workspace and keeps its log and snapshots under `ws/<id>/s/<n>/` in R2. The partition key hash now spreads short keys that differ in one character across every shard; no released version placed rows by the old hash.
 
 - Live queries span shards: when a workspace has more than one shard, the client subscribes a live query on a read-only socket per shard it may touch, sharing one claim, and merges their answers. A query pinned to one key reads that shard alone. Paging a live query across shards with `loadMore` is refused for now.

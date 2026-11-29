@@ -13,7 +13,10 @@ import { signRoleClaim } from "../src/mint";
 import { model, role, schema, t } from "../src/schema";
 import { isShardName, parseShardName, shardName, workspacePrefix } from "../src/engine/r2-keys";
 import { HASH_SPACE, shardForKey, type ShardDirectory } from "../src/shards/directory";
-import { singleShardSource, useDirectorySource } from "../src/shards/router";
+import { singleShardSource, useDirectorySource, useStoredDirectorySource } from "../src/shards/router";
+import { StoreDirectoryError, readStoredDirectory, storeDirectory } from "../src/shards/stored";
+import { MOVED_STATUS, movedEpoch } from "../src/shards/moved";
+import { workerRouter } from "../src/shards/router";
 import { FakeR2Bucket } from "./fixtures/test-support";
 import { FakeRoomContext } from "./fixtures/room-harness";
 
@@ -91,12 +94,20 @@ describe("four real rooms as shards", () => {
         {} as ExecutionContext
       );
     };
-    return { data, rooms, call };
+    // /health asks for a claim, so a request that passes the fence is refused
+  // for want of one (403); the fence answers 421 before that.
+  /** One shard directly, the way the Worker sends to it, stamped with `stamp` ("<count>:<epoch>"). */
+    const direct = (shard: string, stamp?: string) =>
+      (env as unknown as { WORKSPACE: { get(n: string): { fetch(r: Request): Promise<Response> } } }).WORKSPACE.get(shard).fetch(
+        new Request("https://room.internal/health", stamp ? { headers: { "x-tapedb-shards": stamp } } : {})
+      );
+    return { data, rooms, call, direct };
   }
 
   test("writes land on the shard that owns their key, and a merged read sees them all in order", async () => {
-    useDirectorySource({ load: async () => four });
+    useStoredDirectorySource();
     const h = harness();
+    await storeDirectory(h.data as never, four, null);
     const messages = Array.from({ length: 40 }, (_, i) => ({ id: `m${String(i).padStart(2, "0")}`, room: `r${i % 10}`, body: `hello ${i}`, n: (i * 7) % 40 }));
     for (const m of messages) {
       const response = await h.call("/transact", { txId: `tx-${m.id}`, ops: [{ op: "insert", namespace: "message", id: m.id, key: m.room, values: { room: m.room, body: m.body, n: m.n } }] });
@@ -120,8 +131,9 @@ describe("four real rooms as shards", () => {
   });
 
   test("each shard ships its log to its own folder in R2", async () => {
-    useDirectorySource({ load: async () => four });
+    useStoredDirectorySource();
     const h = harness();
+    await storeDirectory(h.data as never, four, null);
     for (let i = 0; i < 12; i++) {
       await h.call("/transact", { txId: `t${i}`, ops: [{ op: "insert", namespace: "message", id: `x${i}`, key: `room-${i}`, values: { room: `room-${i}`, body: "b", n: i } }] });
     }
@@ -140,5 +152,82 @@ describe("four real rooms as shards", () => {
       expect(owners.length).toBe(1);
     }
     expect(h.rooms.size).toBeGreaterThan(1);
+  });
+
+  test("the Worker assumes one shard, is fenced by the control shard, and reads the stored directory", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    await storeDirectory(h.data as never, four, null);
+    expect((await workerRouter().directory(WS)).epoch).toBe(0);
+    const response = await h.call("/transact", { txId: "first", ops: [{ op: "insert", namespace: "message", id: "a", key: "r1", values: { room: "r1", body: "b", n: 1 } }] });
+    expect(response.status).toBe(200);
+    expect(await workerRouter().directory(WS)).toEqual(four);
+    // The row is on the shard that owns r1, and nowhere else.
+    const holders = [...h.rooms].filter(([, entry]) => (entry.db.query("SELECT COUNT(*) AS n FROM message").get() as { n: number }).n > 0).map(([name]) => name);
+    expect(holders).toEqual([shardForKey(four, "r1")]);
+    const shards = (await (await h.call("/shards")).json()) as { epoch: number; ranges: unknown[] };
+    expect(shards).toMatchObject({ epoch: 1, ranges: four.ranges });
+  });
+
+  test("a shard fences requests routed by an older directory, and reads a newer one when asked by it", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    const stored = await storeDirectory(h.data as never, four, null);
+    const s2 = shardName(WS, 2);
+    expect((await h.direct(s2, "4:1")).status).not.toBe(MOVED_STATUS);
+    const old = await h.direct(s2, "1:0");
+    expect(old.status).toBe(MOVED_STATUS);
+    expect(movedEpoch(old)).toBe(1);
+
+    // A split publishes epoch 2; the shard has not heard, but a request
+    // routed by epoch 2 makes it read the stored directory before answering.
+    const next: ShardDirectory = { ...four, epoch: 2 };
+    await storeDirectory(h.data as never, next, stored);
+    expect((await h.direct(s2, "4:2")).status).not.toBe(MOVED_STATUS);
+    expect(movedEpoch(await h.direct(s2, "4:1"))).toBe(2);
+    // Calls a room makes to itself carry no stamp and pass.
+    expect((await h.direct(s2)).status).not.toBe(MOVED_STATUS);
+  });
+
+  test("a shard the directory does not list answers moved, whatever it is asked", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    expect(movedEpoch(await h.direct(shardName(WS, 7)))).toBe(0);
+    // The control shard of a workspace never split serves as it always did.
+    expect((await h.direct(WS, "1:0")).status).not.toBe(MOVED_STATUS);
+    await storeDirectory(h.data as never, four, null);
+    expect(movedEpoch(await h.direct(shardName(WS, 9), "4:1"))).toBe(1);
+  });
+});
+
+describe("storing a directory", () => {
+  const two: ShardDirectory = { workspaceId: WS, epoch: 1, ranges: [{ from: 0, shard: WS }, { from: HASH_SPACE / 2, shard: shardName(WS, 1) }] };
+  const refused = async (work: Promise<unknown>, code: string) => {
+    const error = await work.then(() => null, (e: unknown) => e);
+    expect(error).toBeInstanceOf(StoreDirectoryError);
+    expect((error as StoreDirectoryError).code).toBe(code);
+  };
+
+  test("needs a higher epoch and the copy it replaces", async () => {
+    const bucket = new FakeR2Bucket() as never;
+    const first = await storeDirectory(bucket, two, null);
+    expect((await readStoredDirectory(bucket, WS))?.directory).toEqual(two);
+    await refused(storeDirectory(bucket, two, first), "directory_invalid");
+    await refused(storeDirectory(bucket, { ...two, epoch: 2 }, null), "directory_conflict");
+    const second = await storeDirectory(bucket, { ...two, epoch: 2 }, first);
+    await refused(storeDirectory(bucket, { ...two, epoch: 3 }, first), "directory_conflict");
+    await storeDirectory(bucket, { ...two, epoch: 3 }, second);
+  });
+
+  test("refuses shards of another workspace, and a directory without its control shard", async () => {
+    const bucket = new FakeR2Bucket() as never;
+    const other = "0190a5b2-7c3d-4e8f-9a0b-1c2d3e4f5a78";
+    await refused(storeDirectory(bucket, { ...two, ranges: [{ from: 0, shard: WS }, { from: 9, shard: `${other}.s1` }] }, null), "directory_invalid");
+    await refused(storeDirectory(bucket, { ...two, ranges: [{ from: 0, shard: shardName(WS, 1) }] }, null), "directory_invalid");
+    await refused(storeDirectory(bucket, { ...two, epoch: 0 }, null), "directory_invalid");
+  });
+
+  test("the directory lives under the workspace's prefix, apart from its log and snapshots", () => {
+    expect(`ws/${WS}/shards.json`.startsWith(`ws/${WS}/log/`)).toBe(false);
   });
 });

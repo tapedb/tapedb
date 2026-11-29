@@ -341,3 +341,31 @@ finaliser. No release carried the old hash and no directory had more than
 one shard, so no row moves. Next, 4a-2: the directory is stored in the
 control shard with its epoch, and shards fence requests that carry an older
 epoch.
+
+**Phase 1, step 4a-2: the stored directory and the fence (2026-11-29).** A
+split workspace's directory is stored at `ws/<id>/shards.json`
+(`src/shards/stored.ts`). Each write needs a higher epoch than the copy it
+replaces and lands only if that copy is still the stored one (R2's `onlyIf`
+on its etag), and a directory must list only shards of its own workspace
+and give the control shard a range. A workspace never split stores nothing.
+
+The Worker assumes one shard per workspace and reads nothing to route. That
+is safe because every shard fences: it reads the stored directory when it
+boots, in parallel with the move marker it already read, and answers `moved`
+with its epoch to a request stamped (`x-tapedb-shards`) with an older one. So
+the first request a Worker isolate sends to a split workspace is refused by
+the control shard, and the Worker reads the stored directory and routes
+again. A shard the directory does not list answers `moved` to everything,
+so a stale route can never create an empty shard and write to it. A request
+stamped with a newer epoch than the shard's makes it read the directory
+before answering. Unstamped requests, which only a room sends to itself,
+pass. `/transact` and `/query` now read their body before routing, so after
+a `moved` they are routed again in the Worker instead of going back to the
+client; a transaction sent twice is applied once, by its `txId`. `/shards`
+reads the source each time, since a client routes live queries by it alone.
+
+A shard already running when a split stores a new directory keeps its old
+one until a newer stamp reaches it, and until then a Worker that still
+assumes one shard is served by it. So the split (4b) must call
+`reloadShardDirectory()` on every shard, and close their sockets with 4421,
+after it stores the directory and before it unfreezes writes.
