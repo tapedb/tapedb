@@ -106,10 +106,26 @@ await db.message.delete({ where: { id, room: "lobby" } });
 
 `create` takes the key from `data`; `upsert`'s `create` must carry the same
 key as its `where`; `updateMany` and `deleteMany` stay on one shard when their
-`where` pins the key to one value. A workspace still has one shard today, so
-placement changes no result; until multi-shard transactions ship, a
+`where` pins the key to one value. Until multi-shard transactions ship, a
 transaction whose rows land on more than one shard is refused with
 `cross_shard_transaction`.
+
+A workspace has one shard until an owner splits one:
+
+```sh
+curl -X POST "$URL/engine/workspaces/$ID/shards/split" \
+  -H "authorization: Bearer $OWNER_TOKEN" -d '{}'
+# {"ok":true,"shard":"<id>.s1","moved":5120,"epoch":1,"ranges":[...]}
+```
+
+`{ "shard": "<id>.s<n>", "at": <hash> }` picks the shard and the first hash
+the new shard takes; by default it is the control shard (the workspace id)
+and the middle of its range. Writes to that shard wait (503 `shard_splitting`,
+retried by the client) while its rows are copied; reads go on. A split that
+stops part-way resumes when asked again. A split cannot yet carry personal
+fields, files, vector search, webhooks or extensions, the audit log, auth
+profiles, or a relation between models that are not placed together, and is
+refused with `split_unsupported` while a workspace uses one.
 
 Reads span shards on their own: the Worker asks every shard a query may
 touch, or only the key's shard when `where` pins the partition key, and merges
@@ -1487,6 +1503,9 @@ usually handles:
 | `partition_key_missing`, `partition_key_immutable` | 400 | a write to a partitioned model without its key, or one changing it |
 | `paging_across_shards`, `include_across_shards`, `sql_across_shards` | 409 | a read the Worker cannot yet answer across shards: a cursor page, an include between models not placed together, or a named SQL query. Filter on the partition key, or place the models together |
 | `unknown_shard` | 400 | `?shard=` names a shard the workspace's directory does not have; read `/shards` again |
+| `shard_splitting` | 503 | the shard is in a split: writes wait while rows are copied, everything waits for the moments after the new directory is stored. Retry after `retry-after`; asking `/shards/split` again resumes a split that stopped |
+| `split_unsupported`, `invalid_split`, `split_conflict` | 409/400/409 | `/shards/split` refused: the workspace uses something a split cannot carry yet, the shard or `at` is not in the directory, or the directory changed during the split |
+| `directory_conflict`, `directory_invalid` | 409/400 | a split could not store its directory: another write changed it first, or the new one is malformed |
 
 Socket refusals use their own codes rather than a status: `presence_denied`,
 `presence_rooms_exceeded`, `presence_state_too_large` and

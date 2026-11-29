@@ -1237,6 +1237,8 @@
         "shape": {
           "resumeVectorPurge": "() => Promise<VectorPurgeStatus | null>",
           "fetch": "(request: Request) => Promise<Response>",
+          "splitShard": "(input: { at?: number; placements: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
+          "acceptSplitRows": "(batch: { source: string; rows: Array<{ table: string; row: SqlRow; }>; receipts?: Array<{ id: string; ops_hash: SqlValue; at: SqlValue; }>; }) => Promise<number>",
           "reloadShardDirectory": "() => Promise<number>",
           "eraseAuthSubject": "(user: string) => Promise<void>",
           "syncAuthUsers": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
@@ -2447,9 +2449,44 @@
         "kind": "type",
         "shape": "<M extends Models, F extends Fields, S> { [K in keyof S & keyof Row<F> as S[K] extends false | undefined ? never : K]: Row<F>[K]; } & { [K in keyof S & RelationKeys<F> as S[K] extends false | undefined ? never : K]: RelationOutput< M, F[K], S[K] >; }"
       },
+      "ShardDirectory (src/shards/directory.ts)": {
+        "kind": "interface",
+        "shape": {
+          "workspaceId": "string",
+          "epoch": "number",
+          "ranges": "readonly ShardRange[]"
+        }
+      },
+      "ShardRange (src/shards/directory.ts)": {
+        "kind": "interface",
+        "shape": {
+          "from": "number",
+          "shard": "string"
+        }
+      },
+      "SplitErrorCode (src/shards/split.ts)": {
+        "kind": "type",
+        "shape": "\"split_unsupported\" | \"invalid_split\" | \"split_conflict\" | \"shard_splitting\""
+      },
+      "SplitPlacements (src/shards/split.ts)": {
+        "kind": "type",
+        "shape": "Readonly<Record<string, string>>"
+      },
+      "SqlRow (src/engine/tx-sql.ts)": {
+        "kind": "type",
+        "shape": "Record<string, SqlValue>"
+      },
+      "SqlValue (src/engine/tx-sql.ts)": {
+        "kind": "type",
+        "shape": "string | number | null | ArrayBuffer"
+      },
       "StorageFetch (src/client/storage-client.ts)": {
         "kind": "type",
         "shape": "( input: RequestInfo | URL, init?: RequestInit ) => Promise<Response>"
+      },
+      "StoreDirectoryErrorCode (src/shards/stored.ts)": {
+        "kind": "type",
+        "shape": "\"directory_invalid\" | \"directory_conflict\""
       },
       "SubjectError (src/model/schema.ts)": {
         "kind": "type",
@@ -2751,6 +2788,7 @@
     "invalid_role",
     "invalid_signature",
     "invalid_size",
+    "invalid_split",
     "invalid_sub",
     "invalid_subject",
     "invalid_subscription_id",
@@ -2795,6 +2833,9 @@
     "retry_expired",
     "role_above_membership",
     "session_lookup_failed",
+    "shard_splitting",
+    "split_conflict",
+    "split_unsupported",
     "sql_across_shards",
     "storage_error",
     "storage_not_configured",
