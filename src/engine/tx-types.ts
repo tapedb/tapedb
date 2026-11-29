@@ -252,3 +252,24 @@ export class TxError extends Error {
     return shape;
   }
 }
+
+/** What a write to a `t.stock()` field could not find on this shard. */
+export interface StockNeed {
+  namespace: string;
+  id: string;
+  field: string;
+  /** How many more this shard needs for the write; 0 when it holds no pool of the quantity at all. */
+  short: number;
+}
+
+/**
+ * A write to a `t.stock()` field that this shard cannot make alone: its part
+ * of the quantity is too small (`bound_exceeded`), or it holds neither the
+ * row nor a pool (`not_found`). With one shard that is the answer. With
+ * several, the room asks the other shards first (workspace-room.ts).
+ */
+export class StockError extends TxError {
+  constructor(code: "bound_exceeded" | "not_found", message: string, readonly stock: StockNeed, options: TxErrorOptions = {}) {
+    super(code, message, options);
+  }
+}

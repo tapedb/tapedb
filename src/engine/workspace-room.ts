@@ -144,7 +144,8 @@ import {
   type WriteBudget,
 } from "./rate-limits";
 import { durableObjectSqlExecutor, profiledSqlExecutor, type SqlRow, type SqlValue, type SqlExecutor } from "./tx-sql";
-import { TxError, type TxErrorCode, type TxResult } from "./tx-types";
+import { StockError, TxError, type StockNeed, type TxErrorCode, type TxResult } from "./tx-types";
+import { stockHere, stockPoolId } from "./tx-apply";
 import { acceptVerifiedSocket } from "./ws-handshake";
 import { offeredProtocols, SOCKET_PROTOCOL } from "../socket-protocol";
 import {
@@ -245,6 +246,8 @@ export interface WorkspaceRoomOptions {
   vectorIndex?: VectorIndex;
   /** How long a prepared part of a transaction across shards waits before asking for the outcome; for tests. */
   prepareTimeoutMs?: number;
+  /** How long a stock transfer waits to be confirmed before the giver delivers it. Tests shorten it. */
+  stockSettleMs?: number;
   /** How long a shard waits between considering an automatic split; for tests. */
   autoSplitCooldownMs?: number;
   /** Per-model and per-workspace write budgets; absent means none are checked. */
@@ -373,6 +376,12 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * workspace never split. Requests routed by an older one are fenced.
    */
   private shardDirectory: ShardDirectory | null = null;
+  /** Sweeps for more of a t.stock() quantity that are running, by pool id. */
+  private readonly stockBorrows = new Map<string, Promise<boolean>>();
+  /** Until when a quantity is taken to be gone everywhere, after a sweep found none. */
+  private readonly stockEmptyUntil = new Map<string, number>();
+  /** The shard that last gave some of a quantity. */
+  private readonly stockGivers = new Map<string, string>();
   /** A split this shard is running or left part-way (src/shards/split.ts); null when none. */
   private splitRecord: SplitRecord | null = null;
   private splitting = false;
@@ -384,6 +393,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
   /** Transactions this shard is deciding right now. */
   private readonly deciding = new Set<string>();
   private readonly prepareTimeoutMs: number;
+  private readonly stockSettleMs: number;
   /** Committed writes by second, for the write rate an automatic split goes by. */
   private readonly writeSeconds = new Map<number, number>();
   private lastAutoSplitAt = 0;
@@ -461,6 +471,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     this.clock = options.clock ?? Date.now;
     this.vectorIndexOverride = options.vectorIndex ?? null;
     this.prepareTimeoutMs = options.prepareTimeoutMs ?? PREPARE_TIMEOUT_MS;
+    this.stockSettleMs = options.stockSettleMs ?? STOCK_SETTLE_MS;
     this.autoSplitCooldownMs = options.autoSplitCooldownMs ?? AUTO_SPLIT_COOLDOWN_MS;
     void ctx.blockConcurrencyWhile(() => this.boot());
   }
@@ -1592,7 +1603,12 @@ export class WorkspaceRoom extends DurableObject<Env> {
   async reloadShardDirectory(): Promise<number> {
     const stored = await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId);
     // A stored directory never goes back; a read that saw an older one is ignored.
-    if (stored && stored.directory.epoch > (this.shardDirectory?.epoch ?? 0)) this.shardDirectory = stored.directory;
+    if (stored && stored.directory.epoch > (this.shardDirectory?.epoch ?? 0)) {
+      this.shardDirectory = stored.directory;
+      // A split moved rows, and their part of a t.stock() quantity with them:
+      // what this shard remembers as gone everywhere may be on the new shard.
+      this.stockEmptyUntil.clear();
+    }
     return this.shardDirectory?.epoch ?? 0;
   }
 
@@ -1859,6 +1875,12 @@ export class WorkspaceRoom extends DurableObject<Env> {
         return apiError(405, "method_not_allowed", `${request.method} is not supported for ${url.pathname}.`);
       }
       return this.namedQuery(request);
+    }
+
+    // What this shard holds of a t.stock() quantity (the Worker adds the shards up).
+    if (url.pathname === "/stock") {
+      if (request.method !== "POST") return apiError(405, "method_not_allowed", `${request.method} is not supported for ${url.pathname}.`);
+      return this.stockRead(request);
     }
 
     if (url.pathname === "/search") {
@@ -2269,32 +2291,42 @@ export class WorkspaceRoom extends DurableObject<Env> {
       const workspaceId = this.workspaceId;
       const claim = readTrustedRoleClaim(request, workspaceId);
       const sql = durableObjectSqlExecutor(this.ctx.storage);
-      // A transaction across shards is between its check and its commit
-      // here: this write waits for it, so that part applies as it was checked.
-      if (!(await this.enterWrite())) return txBusy();
       let result: TxResult;
-      let budget: WriteBudget | null = null;
-      // Timed around the write itself, not the request: the webhook drain and
-      // the invalidation below are deliberately after the commit, and folding
-      // them in would report a latency the writer never waited for.
-      const startedAt = Date.now();
-      try {
-        // Charged before any row moves, and given back if the write does not
-        // commit, so only writes that actually landed spend budget.
-        budget = this.chargeWriteBudget(sql, envelope);
-        result = this.personal
-          ? await this.ctx.storage.transaction(() => runPersonalTransaction(sql, this.personal!, workspaceId, claim, envelope, this.config))
-          : runTransaction(sql, workspaceId, claim, envelope, this.config);
-      } catch (error) {
-        if (budget !== null) releaseWriteBudget(sql, budget);
-        throw error;
-      } finally {
-        this.leaveWrite();
-        this.metrics.observe("transaction", Date.now() - startedAt);
+      const refills = this.stockRefills(sql, envelope);
+      for (let attempt = 0; ; attempt += 1) {
+        // A transaction across shards is between its check and its commit
+        // here: this write waits for it, so that part applies as it was checked.
+        if (!(await this.enterWrite())) return txBusy();
+        let budget: WriteBudget | null = null;
+        // Timed around the write itself, not the request: the webhook drain and
+        // the invalidation below are deliberately after the commit, and folding
+        // them in would report a latency the writer never waited for.
+        const startedAt = Date.now();
+        let short: StockError | null = null;
+        try {
+          // Charged before any row moves, and given back if the write does not
+          // commit, so only writes that actually landed spend budget.
+          budget = this.chargeWriteBudget(sql, envelope);
+          result = this.personal
+            ? await this.ctx.storage.transaction(() => runPersonalTransaction(sql, this.personal!, workspaceId, claim, envelope, this.config))
+            : runTransaction(sql, workspaceId, claim, envelope, this.config);
+        } catch (error) {
+          if (budget !== null) releaseWriteBudget(sql, budget);
+          if (!(error instanceof StockError) || attempt >= STOCK_BORROW_ATTEMPTS) throw error;
+          short = error;
+        } finally {
+          this.leaveWrite();
+          this.metrics.observe("transaction", Date.now() - startedAt);
+        }
+        if (short === null) break;
+        // This shard's part of the quantity was too small. The rest may be on
+        // the other shards: ask them, outside the write, and run it again.
+        if (!(await this.borrowStock(short.stock))) throw short;
       }
-      await this.afterWrite(sql, envelope, result);
+      await this.afterWrite(sql, envelope, result!);
+      if (refills.length > 0 && !result!.deduped) await this.tellStockRefilled(refills);
 
-      return json({ ok: true, result });
+      return json({ ok: true, result: result! });
     } catch (error) {
       if (error instanceof TxError) {
         this.metrics.count("transactions.refused");
@@ -2592,8 +2624,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
       return { ok: true };
     }
     const sql = durableObjectSqlExecutor(this.ctx.storage);
+    let held: PreparedTx;
+    for (let attempt = 0; ; attempt += 1) {
     // Held from the moment the wait ends, so nothing slips in while the part is being checked.
-    const held: PreparedTx = { txId: part.txId, attempt: part.attempt, decider: part.decider, envelope: part.envelope, claim: part.claim, at: Date.now(), budget: null };
+    held = { txId: part.txId, attempt: part.attempt, decider: part.decider, envelope: part.envelope, claim: part.claim, at: Date.now(), budget: null };
     // A shard already prepared for this transaction gives up after the
     // prepare timeout, so this one does not wait in line for longer than that.
     if (!(await this.waitForPrepared(held, this.prepareTimeoutMs * 0.6))) return { ok: false, status: 503, error: { code: "transaction_pending", message: "Another transaction is committing on this shard. Retry shortly." } };
@@ -2604,12 +2638,255 @@ export class WorkspaceRoom extends DurableObject<Env> {
     } catch (error) {
       if (held.budget !== null) releaseWriteBudget(sql, held.budget);
       this.releasePrepared();
+      // Too little of a t.stock() quantity here: borrow, then check again.
+      if (error instanceof StockError && attempt < STOCK_BORROW_ATTEMPTS && (await this.borrowStock(error.stock))) continue;
       return this.txRefusal(error);
+    }
+    break;
     }
     this.storePrepared();
     await this.scheduleNextDurabilityAlarm(Date.now()).catch(() => undefined);
     await this.ensureAlarmBy(held.at + this.prepareTimeoutMs);
     return { ok: true };
+  }
+
+  /**
+   * This shard's part of a `t.stock()` quantity. The row's own part is only
+   * told to a caller who may read the row; `found` says the row is here and
+   * readable, which is what lets the Worker answer for the pools of the
+   * other shards as well.
+   */
+  private async stockRead(request: Request): Promise<Response> {
+    let body: { model?: unknown; id?: unknown; field?: unknown };
+    try { body = (await request.json()) as typeof body; } catch { return apiError(400, "invalid_envelope", "Request body must be valid JSON."); }
+    try {
+      const claim = readTrustedRoleClaim(request, this.workspaceId);
+      const namespace = typeof body.model === "string" ? findNamespace(body.model) : undefined;
+      if (namespace === undefined || typeof body.id !== "string" || typeof body.field !== "string" || !namespace.attributes[body.field]?.stock) {
+        return apiError(400, "invalid_value", "Send { model, id, field }, where field is a t.stock() field of the model.");
+      }
+      const raw = durableObjectSqlExecutor(this.ctx.storage);
+      const run = () => executeQueryWithPageInfo(this.personal?.sql(raw) ?? raw, claim, { query: { [namespace.apiName]: { $: { where: { id: body.id } } } } });
+      const { data } = this.personal ? await this.personal.read(run) : run();
+      const found = ((data as Record<string, unknown[]>)[namespace.apiName] ?? []).length > 0;
+      const here = stockHere(raw, namespace, body.id, body.field);
+      // A row that is here and may not be read by this caller: say nothing of it.
+      if (here.row !== null && !found) return json({ ok: true, stock: { found: false, left: 0, moving: 0 } });
+      const pools = findNamespace("$stock")!;
+      const moving = raw.one<{ amount: number | null }>(`SELECT SUM(amount) AS amount FROM "${pools.table}" WHERE model = ? AND "row" = ? AND field = ? AND transfer IS NOT NULL`, namespace.apiName, body.id, body.field)?.amount ?? 0;
+      return json({ ok: true, stock: { found, left: (here.row ?? 0) + (here.pool ?? 0), moving } });
+    } catch (error) {
+      if (error instanceof TxError) return json({ ok: false, error: error.toJSON() }, statusForQueryError(error.code));
+      throw error;
+    }
+  }
+
+  /**
+   * The quantities this write would add to while this shard holds none of
+   * them. The other shards may be remembering that there was nothing to
+   * borrow; they are told once the write has landed.
+   */
+  private stockRefills(sql: SqlExecutor, envelope: unknown): string[] {
+    const directory = this.shardDirectory;
+    if (directory === null || directory.ranges.length < 2) return [];
+    const ops = (envelope as { ops?: unknown } | null)?.ops;
+    if (!Array.isArray(ops)) return [];
+    const keys: string[] = [];
+    for (const raw of ops as Array<{ op?: unknown; namespace?: unknown; id?: unknown; field?: unknown; by?: unknown } | null>) {
+      if (raw?.op !== "adjust" || typeof raw.namespace !== "string" || typeof raw.id !== "string" || typeof raw.field !== "string" || typeof raw.by !== "number" || !(raw.by > 0)) continue;
+      const namespace = findNamespace(raw.namespace);
+      if (namespace === undefined || !namespace.attributes[raw.field]?.stock) continue;
+      const here = stockHere(sql, namespace, raw.id, raw.field);
+      if ((here.row ?? 0) + (here.pool ?? 0) === 0) keys.push(stockPoolId(raw.namespace, raw.id, raw.field));
+    }
+    return keys;
+  }
+
+  private async tellStockRefilled(keys: string[]): Promise<void> {
+    for (const key of keys) this.stockEmptyUntil.delete(key);
+    const directory = this.shardDirectory;
+    if (directory === null) return;
+    await Promise.all(shardsOf(directory).filter((shard) => shard !== this.storageId).map((shard) =>
+      this.shardStub(shard).stockRefilled(keys).catch((error) => console.error("workspace_stock_refill_notice_failed", { workspaceId: this.workspaceId, shard: this.storageId, to: shard, error: errorMessage(error) }))));
+  }
+
+  /** Trusted RPC only: another shard holds some of these quantities again; ask before refusing. */
+  async stockRefilled(keys: string[]): Promise<void> {
+    for (const key of keys) this.stockEmptyUntil.delete(key);
+  }
+
+  private stockClaim(): RoleClaim {
+    const now = Math.floor(Date.now() / 1000);
+    return { sub: "__tapedb_stock", workspaceId: this.workspaceId, role: WORKSPACE_ROLE_LEVELS.DEVELOPER, iat: now, exp: now + 60 };
+  }
+
+  /** One of the engine's own stock writes, logged and flushed like any other. */
+  private async stockWrite(envelope: { txId: string; clientTxId?: string; ops: unknown[] }): Promise<TxResult | null> {
+    if (this.splitFenced() || !(await this.enterWrite())) return null;
+    let result: TxResult;
+    try {
+      result = await this.applyEnvelope(this.stockClaim(), envelope);
+    } finally {
+      this.leaveWrite();
+    }
+    await this.afterWrite(durableObjectSqlExecutor(this.ctx.storage), envelope, result);
+    return result;
+  }
+
+  /**
+   * Gets more of a `t.stock()` quantity onto this shard from the others, for
+   * a write that found too little here. True when the write is worth running
+   * again. One sweep at a time for a quantity: the writes that arrive
+   * meanwhile wait for it and share what it brings. A sweep that found
+   * nothing is remembered briefly, so a sold-out quantity is not asked for
+   * on every shard by every late buyer.
+   */
+  private async borrowStock(need: StockNeed): Promise<boolean> {
+    const directory = this.shardDirectory;
+    const peers = directory === null ? [] : shardsOf(directory).filter((shard) => shard !== this.storageId);
+    if (peers.length === 0) return false;
+    const key = stockPoolId(need.namespace, need.id, need.field);
+    const running = this.stockBorrows.get(key);
+    if (running) return running;
+    if ((this.stockEmptyUntil.get(key) ?? 0) > Date.now()) return false;
+    const sweep = (async () => {
+      // The shard that gave last time is the likeliest to have more.
+      const last = this.stockGivers.get(key);
+      const order = last !== undefined && peers.includes(last) ? [last, ...peers.filter((shard) => shard !== last)] : peers;
+      let got = 0;
+      let known = false;
+      for (const shard of order) {
+        let gift: StockGift;
+        try {
+          gift = await this.shardStub(shard).stockGive({ namespace: need.namespace, id: need.id, field: need.field, need: need.short - got, to: this.storageId });
+        } catch (error) {
+          console.error("workspace_stock_give_failed", { workspaceId: this.workspaceId, shard: this.storageId, from: shard, error: errorMessage(error) });
+          continue;
+        }
+        known ||= gift.known;
+        if (gift.amount > 0 && gift.transferId !== undefined) {
+          const accepted = await this.stockAccept({ namespace: need.namespace, id: need.id, field: need.field, amount: gift.amount, transferId: gift.transferId });
+          // Not accepted: the giver still holds it as in flight, and delivers it from its alarm.
+          if (!accepted) break;
+          got += gift.amount;
+          this.stockGivers.set(key, shard);
+          this.metrics.count("stock.borrowed", gift.amount);
+          await this.shardStub(shard).stockSettle(gift.transferId).catch(() => undefined);
+        }
+        if (need.short > 0 ? got >= need.short : known) break;
+      }
+      // An increment on a shard with no pool yet: the row exists somewhere, so open one.
+      if (need.short === 0 && known) return (await this.stockAccept({ namespace: need.namespace, id: need.id, field: need.field, amount: 0, transferId: `open:${crypto.randomUUID()}` }));
+      if (got === 0) {
+        this.stockEmptyUntil.set(key, Date.now() + STOCK_EMPTY_MS);
+        if (this.stockEmptyUntil.size > 10_000) this.stockEmptyUntil.clear();
+      }
+      // Less than was asked for is still worth another try: a smaller write waiting on this sweep may fit.
+      return got > 0;
+    })().finally(() => this.stockBorrows.delete(key));
+    this.stockBorrows.set(key, sweep);
+    return sweep;
+  }
+
+  /**
+   * Trusted RPC only: gives another shard part of what this one holds of a
+   * `t.stock()` quantity: what it asked for, or half of what is here when
+   * that is more, so a shard that sells does not come back for every unit.
+   * The amount leaves this shard's part and is kept as a row in flight, in
+   * one transaction; `stockSettle` removes that row once the other shard has
+   * it, and the alarm delivers it if that never arrives.
+   */
+  async stockGive(input: { namespace: string; id: string; field: string; need: number; to: string }): Promise<StockGift> {
+    if (!(await this.bootAgain()) || this.recovering || this.erased) return { amount: 0, known: false };
+    const namespace = findNamespace(input.namespace);
+    if (namespace === undefined || !namespace.attributes[input.field]?.stock) return { amount: 0, known: false };
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    const here = stockHere(sql, namespace, input.id, input.field);
+    const known = here.row !== null || here.pool !== null;
+    const available = (here.row ?? 0) + (here.pool ?? 0);
+    const amount = input.need <= 0 ? 0 : Math.min(available, Math.max(input.need, Math.floor(available / 2)));
+    if (amount <= 0) return { amount: 0, known };
+    const transferId = crypto.randomUUID();
+    try {
+      const result = await this.stockWrite({
+        txId: crypto.randomUUID(), clientTxId: `stock-give:${transferId}`,
+        ops: [
+          { op: "adjust", namespace: input.namespace, id: input.id, field: input.field, by: -amount },
+          { op: "insert", namespace: "$stock", id: transferId, values: { model: input.namespace, row: input.id, field: input.field, amount, transfer: transferId, to: input.to } },
+        ],
+      });
+      if (result === null) return { amount: 0, known };
+    } catch (error) {
+      // Sold in the moment between the look and the write.
+      if (error instanceof TxError) return { amount: 0, known };
+      throw error;
+    }
+    await this.ensureAlarmBy(Date.now() + this.stockSettleMs);
+    this.metrics.count("stock.given", amount);
+    return { amount, transferId, known: true };
+  }
+
+  /**
+   * Trusted RPC only: adds an amount another shard gave to this shard's
+   * pool. Once for a transfer, however often it is delivered.
+   */
+  async stockAccept(input: { namespace: string; id: string; field: string; amount: number; transferId: string }): Promise<boolean> {
+    if (!(await this.bootAgain()) || this.recovering || this.erased) return false;
+    const pools = findNamespace("$stock");
+    if (pools === undefined) return false;
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    const clientTxId = `stock-accept:${input.transferId}`;
+    if (sql.one(`SELECT 1 AS found FROM "_tx_receipts" WHERE id = ?`, clientTxId) !== undefined) return true;
+    const pool = stockPoolId(input.namespace, input.id, input.field);
+    const exists = sql.one(`SELECT 1 AS found FROM "${pools.table}" WHERE id = ?`, pool) !== undefined;
+    if (exists && input.amount === 0) return true;
+    this.stockEmptyUntil.delete(pool);
+    try {
+      const result = await this.stockWrite({
+        txId: crypto.randomUUID(), clientTxId,
+        ops: [exists
+          ? { op: "adjust", namespace: "$stock", id: pool, field: "amount", by: input.amount }
+          : { op: "insert", namespace: "$stock", id: pool, values: { model: input.namespace, row: input.id, field: input.field, amount: input.amount } }],
+      });
+      return result !== null;
+    } catch (error) {
+      // Two deliveries of one transfer met: the receipt says which won.
+      if (error instanceof TxError) return sql.one(`SELECT 1 AS found FROM "_tx_receipts" WHERE id = ?`, clientTxId) !== undefined;
+      throw error;
+    }
+  }
+
+  /** Trusted RPC only: the other shard has the transfer; forget it was in flight. */
+  async stockSettle(transferId: string): Promise<void> {
+    if (!(await this.bootAgain()) || this.recovering || this.erased) return;
+    const pools = findNamespace("$stock");
+    if (pools === undefined) return;
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    if (sql.one(`SELECT 1 AS found FROM "${pools.table}" WHERE id = ? AND transfer IS NOT NULL`, transferId) === undefined) return;
+    await this.stockWrite({ txId: crypto.randomUUID(), ops: [{ op: "delete", namespace: "$stock", id: transferId }] });
+  }
+
+  /** Delivers transfers a shard asked for and never confirmed, from the alarm. */
+  private async settleStock(): Promise<void> {
+    const pools = findNamespace("$stock");
+    if (pools === undefined || this.recovering || this.erased) return;
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    const waiting = sql.all<{ id: string; model: string; row: string; field: string; amount: number; to: string; created_at: number }>(
+      `SELECT id, model, "row", field, amount, "to", created_at FROM "${pools.table}" WHERE transfer IS NOT NULL ORDER BY id LIMIT 200`
+    );
+    let left = false;
+    for (const transfer of waiting) {
+      if (Date.now() - Number(transfer.created_at) < this.stockSettleMs) { left = true; continue; }
+      try {
+        const accepted = await this.shardStub(transfer.to).stockAccept({ namespace: transfer.model, id: transfer.row, field: transfer.field, amount: Number(transfer.amount), transferId: transfer.id });
+        if (accepted) await this.stockSettle(transfer.id);
+        else left = true;
+      } catch (error) {
+        left = true;
+        console.error("workspace_stock_settle_failed", { workspaceId: this.workspaceId, shard: this.storageId, to: transfer.to, error: errorMessage(error) });
+      }
+    }
+    if (left || waiting.length === 200) await this.ensureAlarmBy(Date.now() + this.stockSettleMs);
   }
 
   private storePrepared(): void {
@@ -4293,6 +4570,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       await this.resolvePrepared().catch((error) => console.error("workspace_tx_resolve_failed", { workspaceId: this.workspaceId, error: errorMessage(error) }));
     }
     await this.trackWork(() => this.runAlarm());
+    await this.settleStock().catch((error) => console.error("workspace_stock_settle_failed", { workspaceId: this.workspaceId, shard: this.storageId, error: errorMessage(error) }));
     await this.maybeAutoSplit().catch((error) => console.error("workspace_auto_split_failed", { workspaceId: this.workspaceId, shard: this.storageId, error: errorMessage(error) }));
     // Whatever the alarm scheduled next, a part still prepared is asked about in time.
     if (this.preparedTx !== null) await this.ensureAlarmBy(Math.max(Date.now() + 50, this.preparedTx.at + this.prepareTimeoutMs));
@@ -4920,6 +5198,19 @@ function errorMessage(error: unknown): string {
 
 /** The window the write rate for an automatic split is measured over. */
 const AUTO_SPLIT_WINDOW_S = 30;
+/** How often one write goes back to the other shards for more of a t.stock() quantity. */
+const STOCK_BORROW_ATTEMPTS = 3;
+/** How long a quantity that no shard had any of is taken to be gone, before asking again. */
+const STOCK_EMPTY_MS = 500;
+/** How long a transfer waits for the shard that asked to confirm it, before this shard delivers it. */
+const STOCK_SETTLE_MS = 5_000;
+
+/** What `stockGive` answers: how much it gave, and whether this shard holds any part of the quantity. */
+export interface StockGift {
+  amount: number;
+  transferId?: string;
+  known: boolean;
+}
 /** A shard that just considered splitting waits this long before it considers it again. */
 const AUTO_SPLIT_COOLDOWN_MS = 30_000;
 

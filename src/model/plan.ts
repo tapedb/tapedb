@@ -46,9 +46,11 @@ function splitAdjusts(model: ModelInfo, rowId: string, data: Record<string, unkn
       ? (value as { increment?: unknown; decrement?: unknown; min?: unknown; max?: unknown })
       : null;
     if (counted === null || (counted.increment === undefined && counted.decrement === undefined)) {
+      if (model.scalars[key]?.stock) throw new Error(`"${model.key}.update": ${key} is a stock field. Change it with { increment: n } or { decrement: n }; it cannot be set.`);
       rest[key] = value;
       continue;
     }
+    if (model.scalars[key]?.stock && (counted.min !== undefined || counted.max !== undefined)) throw new Error(`"${model.key}.update": ${key} is a stock field: it stops at zero and takes no other bound.`);
     const amount = counted.increment ?? counted.decrement;
     if (counted.increment !== undefined && counted.decrement !== undefined) throw new Error(`"${model.key}.update": ${key} takes increment or decrement, not both.`);
     if (typeof amount !== "number" || !Number.isFinite(amount) || amount === 0) throw new Error(`"${model.key}.update": ${key}.${counted.increment !== undefined ? "increment" : "decrement"} must be a number other than 0.`);

@@ -22,6 +22,13 @@ import { type ShardDirectory, controlShard, shardForKey, shardsOf } from "./dire
  */
 export const REPLICATED_MODELS: ReadonlySet<string> = new Set(["$users"]);
 
+/**
+ * Models whose rows belong to the shard that wrote them: a split neither
+ * copies nor deletes them. `$stock` is each shard's pool of a `t.stock()`
+ * quantity.
+ */
+export const LOCAL_MODELS: ReadonlySet<string> = new Set(["$stock"]);
+
 export interface ReadModel {
   readonly partitionColumn: string;
   readonly relations: Readonly<Record<string, { readonly kind: "belongsTo" | "hasMany"; readonly target: string; readonly foreignKey?: string }>>;

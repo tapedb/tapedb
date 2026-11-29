@@ -49,6 +49,11 @@ export interface AttributeDefinition {
    */
   dimensions?: number;
   references?: AttributeReference;
+  /**
+   * For `t.stock()`: a quantity changed only by `adjust`, never below zero,
+   * and kept as pools across shards (tx-apply.ts, src/shards/stock.ts).
+   */
+  stock?: boolean;
 }
 
 export interface NamespaceDefinition {

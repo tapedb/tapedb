@@ -11,7 +11,7 @@
 import { type ShardDirectory, shardForKey, shardsOf } from "./directory";
 
 /** The part of the schema graph routing needs: each model's partition column. */
-export type Placements = Readonly<Record<string, { readonly partitionColumn: string }>>;
+export type Placements = Readonly<Record<string, { readonly partitionColumn: string; readonly stock?: readonly string[] }>>;
 
 /** The codes the Worker answers a transaction it cannot route with. */
 export type RouteErrorCode = "partition_key_missing" | "partition_key_immutable" | "invalid_op";
@@ -30,6 +30,7 @@ interface WireOp {
   op?: unknown;
   namespace?: unknown;
   id?: unknown;
+  field?: unknown;
   key?: unknown;
   values?: unknown;
   create?: unknown;
@@ -41,17 +42,27 @@ const BULK = new Set(["patchMany", "deleteMany"]);
  * The ops of a transaction by the shard each lands on, in their order. A
  * bulk write that does not pin its key goes to every shard. Throws a
  * RouteError for an op that cannot be placed.
+ *
+ * A change to a `t.stock()` field is not tied to its row's shard: every
+ * shard holds a pool of the quantity. It goes with the rest of the
+ * transaction, so buying a seat stays on the buyer's shard, and alone it
+ * goes to the shard `spread` hashes to, which a retry names again.
  */
-export function partsForOps(directory: ShardDirectory, placements: Placements, ops: readonly unknown[]): Map<string, unknown[]> {
+export function partsForOps(directory: ShardDirectory, placements: Placements, ops: readonly unknown[], spread?: string): Map<string, unknown[]> {
   const parts = new Map<string, unknown[]>();
   const add = (shard: string, op: unknown) => {
     const list = parts.get(shard);
     if (list) list.push(op);
     else parts.set(shard, [op]);
   };
+  const floating: Array<{ raw: unknown; opIndex: number }> = [];
   ops.forEach((raw, opIndex) => {
     const op = (raw ?? {}) as WireOp;
     if (typeof op.namespace !== "string" || typeof op.op !== "string") throw new RouteError("invalid_op", "Every op needs an op and a namespace.", opIndex);
+    if (op.op === "adjust" && typeof op.field === "string" && placements[op.namespace]?.stock?.includes(op.field)) {
+      floating.push({ raw, opIndex });
+      return;
+    }
     const column = placements[op.namespace]?.partitionColumn ?? "id";
     const key = typeof op.key === "string" && op.key.length > 0 ? op.key : undefined;
 
@@ -82,6 +93,16 @@ export function partsForOps(directory: ShardDirectory, placements: Placements, o
     }
     add(shardForKey(directory, key), raw);
   });
+  if (floating.length > 0) {
+    const shard = parts.size > 0
+      ? [...parts.keys()].sort()[0]!
+      : shardForKey(directory, spread ?? String((floating[0]!.raw as WireOp).id ?? ""));
+    // Back in the order the client gave: an op after the adjust may depend on it.
+    const position = new Map<unknown, number>();
+    ops.forEach((raw, index) => { if (!position.has(raw)) position.set(raw, index); });
+    const list = [...(parts.get(shard) ?? []), ...floating.map((entry) => entry.raw)];
+    parts.set(shard, list.sort((a, b) => (position.get(a) ?? 0) - (position.get(b) ?? 0)));
+  }
   if (parts.size === 0) parts.set(directory.workspaceId, []);
   return parts;
 }

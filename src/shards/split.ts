@@ -49,7 +49,7 @@ import type { DeploymentConfig } from "../engine/config";
 import type { SqlExecutor, SqlRow, SqlValue } from "../engine/tx-sql";
 import { parseShardName, shardName } from "../engine/r2-keys";
 import { HASH_SPACE, type ShardDirectory, hashKey, shardForHash, shardsOf } from "./directory";
-import { REPLICATED_MODELS, type ReadGraph } from "./read-fanout";
+import { LOCAL_MODELS, REPLICATED_MODELS, type ReadGraph } from "./read-fanout";
 import { SPLIT_HIDDEN_TABLE } from "../engine/query-compile";
 
 export type SplitErrorCode = "split_unsupported" | "invalid_split" | "split_conflict" | "shard_splitting";
@@ -186,7 +186,7 @@ export function writeSplit(sql: SqlExecutor, record: SplitRecord | null): void {
 
 /** Tables in an order where a parent comes before the rows that reference it. */
 function parentFirst(): Array<{ model: string; table: string }> {
-  const remaining = Object.entries(NAMESPACES).map(([model, namespace]) => ({ model, table: namespace.table, refs: Object.values(namespace.attributes).map((a) => a.references?.table).filter((t): t is string => !!t && t !== namespace.table) }));
+  const remaining = Object.entries(NAMESPACES).filter(([model]) => !LOCAL_MODELS.has(model)).map(([model, namespace]) => ({ model, table: namespace.table, refs: Object.values(namespace.attributes).map((a) => a.references?.table).filter((t): t is string => !!t && t !== namespace.table) }));
   const done = new Set<string>();
   const order: Array<{ model: string; table: string }> = [];
   while (remaining.length > 0) {
@@ -261,6 +261,7 @@ export function installDirtyCapture(sql: SqlExecutor, placements: SplitPlacement
   sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_DIRTY_TABLE}" (table_name TEXT NOT NULL, id TEXT NOT NULL, key TEXT, deleted INTEGER NOT NULL, PRIMARY KEY (table_name, id)) WITHOUT ROWID`);
   installReceiptCapture(sql);
   for (const [model, namespace] of Object.entries(NAMESPACES)) {
+    if (LOCAL_MODELS.has(model)) continue;
     const table = namespace.table;
     const column = toSnakeCase(placements[model] ?? "id");
     const note = (row: "NEW" | "OLD", deleted: 0 | 1) =>

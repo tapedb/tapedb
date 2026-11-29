@@ -1,0 +1,344 @@
+/**
+ * `t.stock()`: a quantity many writers take from at once. With one shard it
+ * is a number that stops at zero; with several it is kept as pools, and a
+ * shard that runs short borrows from the others. On real rooms behind the
+ * real Worker.
+ */
+
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, mock, test } from "bun:test";
+
+import { WORKSPACE_ROLE_LEVELS } from "../src/claims";
+import { signRoleClaim } from "../src/mint";
+import { check, model, role, schema, t } from "../src/schema";
+import { shardName } from "../src/engine/r2-keys";
+import { HASH_SPACE, hashKey, shardForKey, type ShardDirectory } from "../src/shards/directory";
+import { partsForOps } from "../src/shards/route-tx";
+import { useStoredDirectorySource } from "../src/shards/router";
+import { storeDirectory } from "../src/shards/stored";
+import { FakeR2Bucket } from "./fixtures/test-support";
+import { FakeRoomContext } from "./fixtures/room-harness";
+
+class MockDurableObject {
+  constructor(protected ctx: unknown, protected env: unknown) {}
+}
+mock.module("cloudflare:workers", () => ({ DurableObject: MockDurableObject }));
+const { defineTapeDB } = await import("../src/worker/index");
+
+const SECRET = "stock-test-secret-long-enough-32-chars";
+const WS = "0190a5b2-7c3d-4e8f-9a0b-1c2d3e4f5d33";
+const anyone = { read: role("member"), create: role("member"), update: role("member"), delete: role("member") } as const;
+const four: ShardDirectory = { workspaceId: WS, epoch: 1, ranges: [0, 1, 2, 3].map((i) => ({ from: (HASH_SPACE / 4) * i, shard: shardName(WS, i) })) };
+const shards = four.ranges.map((range) => range.shard);
+const models = () => ({
+  event: model({ name: t.string(), seats: t.stock() }).access(anyone),
+  order: model({ buyer: t.string(), eventId: t.string() }).access(anyone),
+});
+const define = () => defineTapeDB({ schema: schema(models()) });
+const SETTLE = 30;
+
+function idOn(index: number, label: string): string {
+  for (let n = 0; ; n += 1) {
+    const id = `${label}-${n}`;
+    if (shardForKey(four, id) === shards[index]) return id;
+  }
+}
+
+async function harness(directory?: ShardDirectory) {
+  useStoredDirectorySource();
+  const app = define();
+  const data = new FakeR2Bucket();
+  if (directory) await storeDirectory(data as never, directory, null);
+  const rooms = new Map<string, { context: FakeRoomContext; room: InstanceType<typeof app.WorkspaceRoom>; db: Database }>();
+  const hooks: { rpc?: (shard: string, method: string, args: unknown[]) => void | Promise<void> } = {};
+  const open = (name: string) => {
+    let entry = rooms.get(name);
+    if (!entry) {
+      const db = new Database(":memory:");
+      const context = new FakeRoomContext(db, name);
+      entry = { context, db, room: new app.WorkspaceRoom(context as never, env as never, { stockSettleMs: SETTLE } as never) };
+      rooms.set(name, entry);
+    }
+    return entry;
+  };
+  const env = {
+    DATA: data, FILES: new FakeR2Bucket(), TAPEDB_CLAIM_SECRET: SECRET, ENVIRONMENT: "development",
+    WORKSPACE: { idFromName: (name: string) => name, get: (name: string) => new Proxy({}, { get: (_t, method: string) => async (...args: unknown[]) => {
+      const entry = open(name);
+      await entry.context.ready;
+      if (method === "fetch") { const [input, init] = args as [Request | string, RequestInit | undefined]; return entry.room.fetch(typeof input === "string" ? new Request(input, init) : input); }
+      await hooks.rpc?.(name, method, args);
+      return (entry.room as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
+    } }) },
+  } as never;
+  const transact = async (ops: unknown[], clientTxId: string = crypto.randomUUID()) => {
+    const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER });
+    const response = await app.worker.fetch(new Request(`https://tapedb.test/engine/workspaces/${WS}/transact`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ txId: crypto.randomUUID(), clientTxId, ops }) }), env, {} as ExecutionContext);
+    const body = (await response.json()) as { ok: boolean; error?: { code: string; message: string } };
+    return { status: response.status, code: body.error?.code ?? null, message: body.error?.message ?? "" };
+  };
+  const left = async (id: string, role: number = WORKSPACE_ROLE_LEVELS.MEMBER) => {
+    const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role });
+    const response = await app.worker.fetch(new Request(`https://tapedb.test/engine/workspaces/${WS}/stock`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ model: "event", id, field: "seats" }) }), env, {} as ExecutionContext);
+    const body = (await response.json()) as { stock?: { left: number; moving: number }; error?: { code: string } };
+    return response.ok ? body.stock! : body.error!.code;
+  };
+  const split = async (body: unknown) => {
+    const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.OWNER });
+    const response = await app.worker.fetch(new Request(`https://tapedb.test/engine/workspaces/${WS}/shards/split`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }), env, {} as ExecutionContext);
+    return (await response.json()) as { ok: boolean; epoch?: number };
+  };
+  const one = (shard: string, sql: string, ...args: string[]) => {
+    try { return (rooms.get(shard)?.db.query(sql).get(...args) as { v: number | null } | null)?.v ?? null; } catch { return null; }
+  };
+  /** What every shard holds of a quantity: the row's column, the pools, and what is in flight. */
+  const held = (id: string) => {
+    const names = [...rooms.keys()];
+    const column = names.map((shard) => one(shard, `SELECT seats AS v FROM event WHERE id = ?`, id) ?? 0);
+    const pools = names.map((shard) => one(shard, `SELECT amount AS v FROM tapedb_stock WHERE id = ?`, `event:${id}:seats`) ?? 0);
+    const flying = names.map((shard) => one(shard, `SELECT COALESCE(SUM(amount), 0) AS v FROM tapedb_stock WHERE "row" = ? AND transfer IS NOT NULL`, id) ?? 0);
+    const sum = (list: number[]) => list.reduce((a, b) => a + b, 0);
+    return { column, pools, flying, total: sum(column) + sum(pools) + sum(flying), lowest: Math.min(...column, ...pools) };
+  };
+  const orders = () => [...rooms.keys()].reduce((n, shard) => n + (one(shard, `SELECT COUNT(*) AS v FROM "order"`) ?? 0), 0);
+  const take = (event: string, by = -1) => ({ op: "adjust", namespace: "event", id: event, field: "seats", by });
+  const buy = (event: string, order: string) => transact([{ op: "insert", namespace: "order", id: order, values: { buyer: "u", eventId: event } }, take(event)]);
+  return { transact, rooms, open, hooks, held, orders, take, buy, left, split };
+}
+
+afterEach(() => useStoredDirectorySource());
+
+describe("t.stock() in the schema", () => {
+  test("is a whole number that starts at zero or more, and takes no index, null or rule that reads the row", () => {
+    expect(() => t.stock().default(-1)).toThrow("zero or more");
+    expect(() => t.stock().default(1.5)).toThrow("whole number");
+    expect(() => (t.stock() as never as { optional(): unknown }).optional()).toThrow("cannot be optional");
+    expect(() => (t.stock() as never as { index(): unknown }).index()).toThrow("cannot be indexed");
+    expect(() => schema({ event: model({ seats: t.stock() }).access({ ...anyone, update: check(({ row }) => row !== undefined) }) })).toThrow("must be a role");
+    expect(() => schema({ $stock: model({ a: t.string() }) } as never)).toThrow("managed by tapedb");
+    const compiled = schema(models());
+    expect(Object.keys((compiled as never as { models: object }).models)).toContain("$stock");
+    expect(Object.keys((schema({ plain: model({ n: t.number() }) }) as never as { models: object }).models)).not.toContain("$stock");
+  });
+
+  test("a change to it goes with the rest of its transaction, or to the shard its retry key names", () => {
+    const placements = { event: { partitionColumn: "id", stock: ["seats"] }, order: { partitionColumn: "id" } };
+    const event = idOn(0, "show");
+    const order = idOn(2, "order");
+    const take = { op: "adjust", namespace: "event", id: event, field: "seats", by: -1 };
+    const insert = { op: "insert", namespace: "order", id: order, values: {} };
+    const together = partsForOps(four, placements, [insert, take], "k");
+    expect([...together.keys()]).toEqual([shards[2]!]);
+    expect(together.get(shards[2]!)).toEqual([insert, take]);
+    const alone = new Set(Array.from({ length: 64 }, (_, n) => [...partsForOps(four, placements, [take], `retry-${n}`).keys()][0]));
+    expect(alone.size).toBe(4);
+    expect([...partsForOps(four, placements, [take], "same").keys()]).toEqual([...partsForOps(four, placements, [take], "same").keys()]);
+    // Any other field of the row is written where the row is.
+    expect([...partsForOps(four, placements, [{ op: "patch", namespace: "event", id: event, values: { name: "x" } }], "k").keys()]).toEqual([shards[0]!]);
+  });
+});
+
+describe("t.stock() on one shard", () => {
+  test("twenty seats, fifty buyers at once: twenty get one, and it is never set directly", async () => {
+    const h = await harness();
+    expect((await h.transact([{ op: "insert", namespace: "event", id: "show", values: { name: "Show", seats: 20 } }])).status).toBe(200);
+    const results = await Promise.all(Array.from({ length: 50 }, (_, n) => h.buy("show", `o${n}`)));
+    expect(results.filter((r) => r.status === 200).length).toBe(20);
+    expect(results.filter((r) => r.code === "bound_exceeded").length).toBe(30);
+    expect(h.orders()).toBe(20);
+    expect(h.held("show")).toMatchObject({ total: 0, lowest: 0 });
+
+    expect((await h.transact([{ op: "patch", namespace: "event", id: "show", values: { seats: 500 } }])).message).toContain("stock field");
+    expect((await h.transact([{ op: "insert", namespace: "event", id: "bad", values: { name: "Bad", seats: -3 } }])).message).toContain("zero or more");
+    expect((await h.transact([{ op: "adjust", namespace: "event", id: "show", field: "seats", by: -1, min: -5 }])).message).toContain("stops at zero");
+    expect((await h.transact([h.take("show", 0.5)])).message).toContain("whole numbers");
+    expect((await h.transact([h.take("nowhere", 1)])).code).toBe("not_found");
+    expect((await h.transact([h.take("show", 3)])).status).toBe(200);
+    expect(h.held("show").total).toBe(3);
+    expect(await h.left("show")).toEqual({ left: 3, moving: 0 });
+    expect(await h.left("nowhere")).toBe("not_found");
+  });
+});
+
+describe("t.stock() across shards", () => {
+  test("a hundred seats, three hundred buyers on four shards: a hundred orders, and no seat sold twice", async () => {
+    const h = await harness(four);
+    const event = idOn(1, "show");
+    expect((await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 100 } }])).status).toBe(200);
+    const results = await Promise.all(Array.from({ length: 300 }, (_, n) => h.buy(event, `order-${n}`)));
+    const sold = results.filter((r) => r.status === 200).length;
+    const refused = results.filter((r) => r.code === "bound_exceeded").length;
+    expect(sold + refused).toBe(300);
+    expect(h.orders()).toBe(sold);
+    const held = h.held(event);
+    // Every seat is either sold or still held somewhere; none was made or lost.
+    expect(sold + held.total).toBe(100);
+    expect(held.lowest).toBe(0);
+    expect(sold).toBeGreaterThan(90);
+    // Buyers on every shard were served, not only the one the event is on.
+    expect(h.rooms.size).toBe(4);
+
+    // What the rush left behind on other shards is still for sale.
+    await new Promise((resolve) => setTimeout(resolve, 520));
+    let more = 0;
+    for (let n = 0; n < 40 && sold + more < 100; n += 1) if ((await h.buy(event, `late-${n}`)).status === 200) more += 1;
+    expect(sold + more).toBe(100);
+    expect(h.held(event).total).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 520));
+    expect((await h.buy(event, "too-late")).code).toBe("bound_exceeded");
+    expect(h.orders()).toBe(100);
+  });
+
+  test("a shard with none borrows half of what another has, and the next sale needs no one else", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "show");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 40 } }]);
+    const calls: string[] = [];
+    h.hooks.rpc = (shard, method) => { if (method.startsWith("stock")) calls.push(`${method}@${shards.indexOf(shard)}`); };
+    expect((await h.buy(event, idOn(2, "order"))).status).toBe(200);
+    expect(calls.filter((call) => call === "stockGive@0").length).toBe(1);
+    const held = h.held(event);
+    expect(held.total).toBe(39);
+    expect(held.flying.every((n) => n === 0)).toBe(true);
+    expect(Math.max(...held.pools)).toBe(19);
+    // The row holds its own shard's part; the quantity is the sum.
+    expect(held.column.reduce((x, y) => x + y, 0)).toBe(20);
+    expect(await h.left(event)).toEqual({ left: 39, moving: 0 });
+    expect(await h.left(event, WORKSPACE_ROLE_LEVELS.GUEST)).toBe("permission_denied");
+    expect(await h.left("no-such-event")).toBe("not_found");
+    calls.length = 0;
+    expect((await h.buy(event, idOn(2, "second"))).status).toBe(200);
+    expect(calls).toEqual([]);
+    expect(h.held(event).total).toBe(38);
+  });
+
+  test("seats come back on any shard, and a row that is nowhere is not found", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "show");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 5 } }]);
+    const refund = (order: string) => h.transact([{ op: "insert", namespace: "order", id: order, values: { buyer: "u", eventId: event } }, h.take(event, 2)]);
+    expect((await refund(idOn(3, "refund"))).status).toBe(200);
+    expect(h.held(event).total).toBe(7);
+    expect((await h.transact([{ op: "insert", namespace: "order", id: idOn(3, "ghost"), values: { buyer: "u", eventId: "none" } }, h.take("none", 2)])).code).toBe("not_found");
+    expect(h.held("none").total).toBe(0);
+    // More than one shard has: the write is refused, with everything still in place.
+    expect((await h.transact([h.take(event, -8)])).code).toBe("bound_exceeded");
+    expect(h.held(event).total).toBe(7);
+    expect((await h.transact([h.take(event, -7)])).status).toBe(200);
+    expect(h.held(event).total).toBe(0);
+    // Sold out, and a shard has just found that out. Seats put back on
+    // another shard are for sale there at once, not after the memory fades.
+    const buyer = idOn(2, "eager");
+    expect((await h.buy(event, buyer)).code).toBe("bound_exceeded");
+    expect((await refund(idOn(1, "restock"))).status).toBe(200);
+    expect((await h.buy(event, buyer)).status).toBe(200);
+    expect(h.held(event).total).toBe(1);
+  });
+
+  test("a transfer the asking shard never took is delivered by the giver, once", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "show");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 10 } }]);
+    const buyer = idOn(1, "order");
+    // The asking shard is cut off after the giver gave: the amount is in flight.
+    const original = h.open(shards[1]!).room.stockAccept.bind(h.open(shards[1]!).room);
+    let cut = true;
+    (h.open(shards[1]!).room as never as { stockAccept: unknown }).stockAccept = async (input: never) => (cut ? false : original(input));
+    expect((await h.buy(event, buyer)).code).toBe("bound_exceeded");
+    let held = h.held(event);
+    expect(held.total).toBe(10);
+    expect(held.flying.reduce((a, b) => a + b, 0)).toBe(5);
+    expect(await h.left(event)).toEqual({ left: 5, moving: 5 });
+    cut = false;
+    await new Promise((resolve) => setTimeout(resolve, SETTLE + 10));
+    await h.open(shards[0]!).room.alarm();
+    await h.open(shards[0]!).room.alarm();
+    held = h.held(event);
+    expect(held.total).toBe(10);
+    expect(held.flying.every((n) => n === 0)).toBe(true);
+    expect(held.pools[[...h.rooms.keys()].indexOf(shards[1]!)]).toBe(5);
+    await new Promise((resolve) => setTimeout(resolve, 520));
+    expect((await h.buy(event, buyer)).status).toBe(200);
+    expect(h.held(event).total).toBe(9);
+  });
+
+  test("shards rebuilt from the tape hold what they held: the row's part, the pools, and nothing twice", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "show");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 40 } }]);
+    expect((await h.buy(event, idOn(2, "first"))).status).toBe(200);
+    // A snapshot here, so the sales after it come back by replaying the log.
+    for (const shard of [shards[0]!, shards[2]!]) await h.open(shard).room.alarm();
+    for (let n = 0; n < 2; n += 1) expect((await h.buy(event, idOn(2, `away-${n}`))).status).toBe(200);
+    for (let n = 0; n < 2; n += 1) expect((await h.buy(event, idOn(0, `home-${n}`))).status).toBe(200);
+    const before = h.held(event);
+    expect(before.total).toBe(35);
+    for (const shard of [shards[0]!, shards[2]!]) await h.open(shard).room.alarm();
+    for (const shard of [shards[0]!, shards[2]!]) {
+      h.rooms.delete(shard);
+      const reborn = h.open(shard);
+      await reborn.context.ready;
+      for (let i = 0; i < 12; i += 1) await reborn.room.alarm();
+    }
+    const after = h.held(event);
+    expect(after.total).toBe(35);
+    expect([...after.column, ...after.pools].sort()).toEqual([...before.column, ...before.pools].sort());
+    expect((await h.buy(event, idOn(2, "after"))).status).toBe(200);
+    expect(h.held(event).total).toBe(34);
+  });
+
+  test("a split takes the row's part with the row, and the old shard finds it there at once", async () => {
+    const two: ShardDirectory = { workspaceId: WS, epoch: 1, ranges: [{ from: 0, shard: shardName(WS, 0) }, { from: HASH_SPACE / 2, shard: shardName(WS, 1) }] };
+    const h = await harness(two);
+    const within = (label: string, from: number, to: number) => {
+      for (let n = 0; ; n += 1) if (hashKey(`${label}-${n}`) >= from && hashKey(`${label}-${n}`) < to) return `${label}-${n}`;
+    };
+    const quarter = HASH_SPACE / 4;
+    const event = within("show", quarter, quarter * 2);
+    const stays = (label: string) => within(label, 0, quarter);
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 1 } }]);
+    expect((await h.buy(event, stays("first"))).status).toBe(200);
+    // Sold out, and the first shard has just learned that no shard has any.
+    expect((await h.buy(event, stays("refused"))).code).toBe("bound_exceeded");
+    expect((await h.transact([h.take(event, 3)], stays("restock"))).status).toBe(200);
+    expect((await h.split({ at: quarter })).ok).toBe(true);
+    const moved = shardName(WS, 2);
+    expect(h.rooms.get(moved)?.db.query("SELECT seats FROM event WHERE id = ?").get(event)).toEqual({ seats: 3 });
+    expect(await h.left(event)).toEqual({ left: 3, moving: 0 });
+    expect((await h.buy(event, stays("after"))).status).toBe(200);
+    expect(await h.left(event)).toEqual({ left: 2, moving: 0 });
+  });
+
+  test("inside a transaction on two shards, the shard that is short borrows before it votes", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "show");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 4 } }]);
+    const result = await h.transact([
+      { op: "insert", namespace: "order", id: idOn(2, "one"), values: { buyer: "u", eventId: event } },
+      { op: "insert", namespace: "order", id: idOn(3, "two"), values: { buyer: "u", eventId: event } },
+      h.take(event, -2),
+    ]);
+    expect(result.status).toBe(200);
+    expect(h.orders()).toBe(2);
+    expect(h.held(event).total).toBe(2);
+    const over = await h.transact([
+      { op: "insert", namespace: "order", id: idOn(2, "three"), values: { buyer: "u", eventId: event } },
+      { op: "insert", namespace: "order", id: idOn(3, "four"), values: { buyer: "u", eventId: event } },
+      h.take(event, -3),
+    ]);
+    expect(over.code).toBe("bound_exceeded");
+    expect(h.orders()).toBe(2);
+    expect(h.held(event).total).toBe(2);
+  });
+});
+
+describe("t.stock() from the client", () => {
+  test("update counts on it and refuses to set it", async () => {
+    const { plan } = await import("../src/model/plan");
+    const graph = (schema(models()) as never as { graph: Record<string, never> }).graph;
+    const taken = plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { decrement: 2 } } }) as { ops: unknown[] };
+    expect(taken.ops).toEqual([{ op: "adjust", namespace: "event", id: "show", field: "seats", by: -2 }]);
+    expect(() => plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: 9 } })).toThrow("cannot be set");
+    expect(() => plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { decrement: 1, min: 3 } } })).toThrow("stops at zero");
+  });
+});

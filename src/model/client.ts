@@ -238,6 +238,15 @@ export interface ModelClient<M extends Models, F extends Fields> {
   search<A extends SearchArgs<M, F> = SearchArgs<M, F>>(
     args: A
   ): Promise<SearchResult<Array<Result<M, F, A> & { score: number }>>>;
+  /**
+   * How much of a `t.stock()` quantity is left. With several shards the row
+   * holds only its own shard's part, so read the quantity here, not from the
+   * row: this adds up every shard's part. One round trip, not cached and not
+   * live. `moving` is what was passing between shards as the answer was
+   * taken; `left` may be short by that much, and is exact when it is 0.
+   * `field` may be left out when the model has one stock field.
+   */
+  stock(args: { id: string; field?: string }): Promise<{ left: number; moving: number }>;
   findFirst<A extends FindArgs<M, F> = FindArgs<M, F>>(args?: A): Query<Result<M, F, A> | null>;
   findUnique<A extends { where: { id: string }; include?: Include<M, F>; select?: Select<M, F> }>(
     args: A
@@ -776,6 +785,15 @@ function modelClient(runtime: Runtime, model: ModelInfo): ModelClient<Models, Fi
   for (const method of ["create", "update", "upsert", "delete"]) client[method] = (args: unknown) => write(method, args);
   for (const method of ["updateMany", "deleteMany"]) client[method] = (args: unknown) => bulk(method, args);
   client.search = (args: SearchArgs<Models, Fields>) => search(args);
+  client.stock = (args: { id: string; field?: string }) => {
+    const fields = Object.entries(model.scalars).filter(([, scalar]) => scalar.stock).map(([name]) => name);
+    const field = args?.field ?? (fields.length === 1 ? fields[0] : undefined);
+    if (typeof args?.id !== "string") throw new Error(`"${model.key}.stock" needs the row: pass { id }.`);
+    if (field === undefined || !fields.includes(field)) {
+      throw new Error(fields.length === 0 ? `"${model.key}" has no t.stock() field.` : `"${model.key}.stock" needs field: one of ${fields.join(", ")}.`);
+    }
+    return runtime.impl.stockOnce({ model: model.key, id: args.id, field });
+  };
   return client as unknown as ModelClient<Models, Fields>;
 }
 

@@ -293,6 +293,7 @@
         "shape": {
           "findMany": "<A extends FindArgs<M, F> = FindArgs<M, F>>(args?: A) => Query<Result<M, F, A>[]>",
           "search": "<A extends SearchArgs<M, F> = SearchArgs<M, F>>(args: A) => Promise<SearchResult<Array<Result<M, F, A> & { score: number; }>>>",
+          "stock": "(args: { id: string; field?: string; }) => Promise<{ left: number; moving: number; }>",
           "findFirst": "<A extends FindArgs<M, F> = FindArgs<M, F>>(args?: A) => Query<Result<M, F, A> | null>",
           "findUnique": "<A extends { where: { id: string; }; include?: Include<M, F>; select?: Select<M, F>; }>(args: A) => Query<Result<M, F, A> | null>",
           "findPage": "<A extends PageArgs<M, F> = PageArgs<M, F>>(args?: A) => PageQuery<Result<M, F, A>>",
@@ -573,7 +574,7 @@
       },
       "t": {
         "kind": "value",
-        "shape": "{ string: () => Field<\"string\", false, false>; number: () => Field<\"number\", false, false>; boolean: () => Field<\"boolean\", false, false>; date: () => Field<\"date\", false, false>; json: () => Field<\"json\", false, false>; vector: (options: { dimensions: number; }) => VectorField<false>; enum: <const V extends readonly string[]>(values: V) => EnumField<V[number], boolean, boolean>; belongsTo: <T extends string>(target: T, options?: BelongsToOptions) => BelongsTo<T, false>; hasMany: <T extends string, const O extends HasManyOptions = {}>(target: T, options?: O) => HasMany<T, \"inverse\" extends keyof O ? O[\"inverse\"] : undefined>; }"
+        "shape": "{ stock: () => StockField<false>; string: () => Field<\"string\", false, false>; number: () => Field<\"number\", false, false>; boolean: () => Field<\"boolean\", false, false>; date: () => Field<\"date\", false, false>; json: () => Field<\"json\", false, false>; vector: (options: { dimensions: number; }) => VectorField<false>; enum: <const V extends readonly string[]>(values: V) => EnumField<V[number], boolean, boolean>; belongsTo: <T extends string>(target: T, options?: BelongsToOptions) => BelongsTo<T, false>; hasMany: <T extends string, const O extends HasManyOptions = {}>(target: T, options?: O) => HasMany<T, \"inverse\" extends keyof O ? O[\"inverse\"] : undefined>; }"
       },
       "TopicGap": {
         "kind": "interface",
@@ -945,7 +946,7 @@
       },
       "t": {
         "kind": "value",
-        "shape": "{ string: () => Field<\"string\", false, false>; number: () => Field<\"number\", false, false>; boolean: () => Field<\"boolean\", false, false>; date: () => Field<\"date\", false, false>; json: () => Field<\"json\", false, false>; vector: (options: { dimensions: number; }) => VectorField<false>; enum: <const V extends readonly string[]>(values: V) => EnumField<V[number], boolean, boolean>; belongsTo: <T extends string>(target: T, options?: BelongsToOptions) => BelongsTo<T, false>; hasMany: <T extends string, const O extends HasManyOptions = {}>(target: T, options?: O) => HasMany<T, \"inverse\" extends keyof O ? O[\"inverse\"] : undefined>; }"
+        "shape": "{ stock: () => StockField<false>; string: () => Field<\"string\", false, false>; number: () => Field<\"number\", false, false>; boolean: () => Field<\"boolean\", false, false>; date: () => Field<\"date\", false, false>; json: () => Field<\"json\", false, false>; vector: (options: { dimensions: number; }) => VectorField<false>; enum: <const V extends readonly string[]>(values: V) => EnumField<V[number], boolean, boolean>; belongsTo: <T extends string>(target: T, options?: BelongsToOptions) => BelongsTo<T, false>; hasMany: <T extends string, const O extends HasManyOptions = {}>(target: T, options?: O) => HasMany<T, \"inverse\" extends keyof O ? O[\"inverse\"] : undefined>; }"
       },
       "UpdateData": {
         "kind": "type",
@@ -1250,6 +1251,10 @@
           "syncAuthUsers": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
           "syncAuthUsersOnShard": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
           "txPrepare": "(part: TxPart) => Promise<TxVote>",
+          "stockRefilled": "(keys: string[]) => Promise<void>",
+          "stockGive": "(input: { namespace: string; id: string; field: string; need: number; to: string; }) => Promise<StockGift>",
+          "stockAccept": "(input: { namespace: string; id: string; field: string; amount: number; transferId: string; }) => Promise<boolean>",
+          "stockSettle": "(transferId: string) => Promise<void>",
           "txDecide": "(part: TxPart) => Promise<TxVote>",
           "txCommit": "(txId: string) => Promise<TxVote>",
           "txAbort": "(txId: string, attempt: string) => Promise<void>",
@@ -1754,7 +1759,8 @@
           "unique": "boolean | undefined",
           "values": "readonly string[] | undefined",
           "dimensions": "number | undefined",
-          "references": "AttributeReference | undefined"
+          "references": "AttributeReference | undefined",
+          "stock": "boolean | undefined"
         }
       },
       "AttributeReference (src/engine/registry.ts)": {
@@ -2202,7 +2208,7 @@
         "kind": "interface",
         "shape": {
           "key": "string",
-          "scalars": "Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number; }>",
+          "scalars": "Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number; stock?: boolean; }>",
           "relations": "Record<string, RelationInfo>",
           "filterable": "Set<string>",
           "partitionColumn": "string"
@@ -2527,6 +2533,14 @@
       "SqlValue (src/engine/tx-sql.ts)": {
         "kind": "type",
         "shape": "string | number | null | ArrayBuffer"
+      },
+      "StockGift (src/engine/workspace-room.ts)": {
+        "kind": "interface",
+        "shape": {
+          "amount": "number",
+          "transferId": "string | undefined",
+          "known": "boolean"
+        }
       },
       "StorageFetch (src/client/storage-client.ts)": {
         "kind": "type",
