@@ -207,16 +207,40 @@ export interface ModelOptions {
   table?: string;
 }
 
+/**
+ * Where a model's rows live once a workspace has more than one shard (ADR
+ * 0002): by the value of one field, or of one relation's key. Rows with the
+ * same value always share a shard, so a transaction over them stays on one.
+ */
+export interface Placement {
+  /** A required string or number field, or a required belongsTo relation. */
+  readonly by: string;
+}
+
+/** The fields a model can be partitioned by. */
+export type PartitionKey<F> = ScalarKeys<F> | BelongsToKeys<F>;
+
 export class Model<F extends Fields = Fields> {
   constructor(
     readonly fields: F,
     readonly options: ModelOptions = {},
-    readonly rules: Access<F> = {}
+    readonly rules: Access<F> = {},
+    readonly placement?: Placement
   ) {}
 
   /** Who may read, create, update and delete rows of this model. */
   access(rules: Access<F>): Model<F> {
-    return new Model(this.fields, this.options, rules);
+    return new Model(this.fields, this.options, rules, this.placement);
+  }
+
+  /**
+   * Places rows by `key` instead of by id, so rows that share it share a
+   * shard. Partition by a relation to keep rows with their parent: a seat
+   * partitioned by its section lives where the section does. The key cannot
+   * change after a row is created.
+   */
+  partitionBy(key: PartitionKey<F>): Model<F> {
+    return new Model(this.fields, this.options, this.rules, { by: key });
   }
 }
 
@@ -490,6 +514,11 @@ export interface ModelInfo {
   relations: Record<string, RelationInfo>;
   /** Attributes a filter may name: id, non-json scalars, foreign keys. */
   filterable: Set<string>;
+  /**
+   * The column whose value places a row on a shard: `id` unless the model
+   * declares `partitionBy`, then the field, or the relation's foreign key.
+   */
+  partitionColumn: string;
 }
 
 export interface Schema<M extends Models = Models, Q extends SqlQueries = {}> extends TapeDBSchema {
@@ -582,7 +611,7 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
     if (!(definition instanceof Model)) {
       throw new Error(`"${key}" is not a model(). Wrap its fields in model({ ... }).`);
     }
-    const info: ModelInfo = { key, scalars: {}, relations: {}, filterable: new Set(["id"]) };
+    const info: ModelInfo = { key, scalars: {}, relations: {}, filterable: new Set(["id"]), partitionColumn: "id" };
     const attributes: EntityConfig = {};
 
     for (const [name, member] of Object.entries(definition.fields)) {
@@ -689,6 +718,34 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
       pairedInverse.set(inverse.link, name);
       relation.link = inverse.link;
       relation.foreignKey = `${inverseField}Id`;
+    }
+  }
+
+  // Placement (ADR 0002): a model is placed by its id, by a required string or
+  // number field, or by a required relation's key. A model placed by a
+  // relation hashes the parent's id, so it lands with the parent only when the
+  // parent is placed by its id; a parent placed by something else would split
+  // them, and that is refused here rather than discovered as cross-shard
+  // transactions.
+  for (const [key, definition] of Object.entries(allModels)) {
+    const by = (definition as Model).placement?.by;
+    if (by === undefined) continue;
+    const member = (definition as Model).fields[by];
+    const where = `${key}.partitionBy("${by}")`;
+    if (member instanceof Field) {
+      if (member.kind !== "string" && member.kind !== "number") throw new Error(`${where}: partition by a string or number field, not a ${member.kind}.`);
+      if (member.isOptional) throw new Error(`${where}: the field is optional; a row without it would have no shard.`);
+      if ("personalSubject" in member) throw new Error(`${where}: a personal field cannot place rows, because erasing it would leave the row without a shard.`);
+      graph[key].partitionColumn = by;
+    } else if (member instanceof BelongsTo) {
+      if (member.isOptional) throw new Error(`${where}: the relation is optional; a row without a parent would have no shard.`);
+      const parent = (allModels[member.target] as Model).placement?.by;
+      if (parent !== undefined) {
+        throw new Error(`${where}: "${member.target}" is placed by "${parent}", not by its id, so a ${key} would not land with its ${member.target}. Partition ${key} by the same value as ${member.target}, or leave ${member.target} placed by its id.`);
+      }
+      graph[key].partitionColumn = `${by}Id`;
+    } else {
+      throw new Error(`${where}: "${by}" is not a field or a belongsTo relation of ${key}.`);
     }
   }
 
