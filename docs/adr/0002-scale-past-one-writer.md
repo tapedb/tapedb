@@ -898,8 +898,18 @@ voting and a refused one leaves everything in place. The workerd drill
 sells 200 of 200 seats to 500 concurrent buyers on three shards through the
 client.
 
-Not done: pools folded back into the row in an export and re-made by an
-import; pools of a deleted row removed; the read of a quantity as a live
-query; a workspace with personal fields is covered by the same code path
+Exports (2026-11-29, later). The Worker reads every shard's pools and
+transfers in flight before the rows, counts a transfer where it is (on the
+giver until the receiver's receipt for it exists), and adds the sum to the
+row as the merged export passes it; `$stock` rows and the model are left
+out of the export. An import therefore needs nothing new: the quantity is
+in the row. Deleting a row with a stock field (the `delete` op) removes its
+pools on every shard. Tests: an export of four shards with pools and an
+amount in flight carries 36 and 7, imports into one shard as 36 and 7; a
+deleted row's pools are gone and the same id starts over from its create.
+
+Not done: pools of rows removed by `deleteMany` or a cascade; an export
+exact while sales run (it reads pools, then rows); the read of a quantity
+as a live query; a workspace with personal fields is covered by the same code path
 but has no test of its own. The on-sale drill of phase 5 (100,000 seats,
 250,000 buyers) is what will measure the rate this gives.

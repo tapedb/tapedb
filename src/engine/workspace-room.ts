@@ -2395,6 +2395,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
 
   /** What follows a committed transaction: metrics, the log's shipping, webhooks, the index and live queries. */
   private async afterWrite(sql: SqlExecutor, envelope: unknown, result: TxResult): Promise<void> {
+    if (!result.deduped) await this.dropStockOfDeleted(envelope);
     if (!result.deduped && this.config.shards.auto !== null) {
       const second = Math.floor(Date.now() / 1000);
       this.writeSeconds.set(second, (this.writeSeconds.get(second) ?? 0) + 1);
@@ -2710,6 +2711,40 @@ export class WorkspaceRoom extends DurableObject<Env> {
       this.shardStub(shard).stockRefilled(keys).catch((error) => console.error("workspace_stock_refill_notice_failed", { workspaceId: this.workspaceId, shard: this.storageId, to: shard, error: errorMessage(error) }))));
   }
 
+  /**
+   * A row with a `t.stock()` field was deleted here: its parts on the other
+   * shards go too, so a quantity does not outlive its row. Only a `delete`
+   * of the row itself; a row removed by `deleteMany` or a cascade leaves its
+   * pools, which an export leaves out with the row.
+   */
+  private async dropStockOfDeleted(envelope: unknown): Promise<void> {
+    const directory = this.shardDirectory;
+    if (directory === null || directory.ranges.length < 2) return;
+    const ops = (envelope as { ops?: unknown } | null)?.ops;
+    if (!Array.isArray(ops)) return;
+    const rows: Array<{ model: string; row: string }> = [];
+    for (const raw of ops as Array<{ op?: unknown; namespace?: unknown; id?: unknown } | null>) {
+      if (raw?.op !== "delete" || typeof raw.namespace !== "string" || typeof raw.id !== "string") continue;
+      const namespace = findNamespace(raw.namespace);
+      if (namespace !== undefined && Object.values(namespace.attributes).some((attribute) => attribute.stock)) rows.push({ model: raw.namespace, row: raw.id });
+    }
+    if (rows.length === 0) return;
+    await this.stockDrop(rows);
+    await Promise.all(shardsOf(directory).filter((shard) => shard !== this.storageId).map((shard) =>
+      this.shardStub(shard).stockDrop(rows).catch((error) => console.error("workspace_stock_drop_failed", { workspaceId: this.workspaceId, shard: this.storageId, to: shard, error: errorMessage(error) }))));
+  }
+
+  /** Trusted RPC only: removes this shard's pools of rows that were deleted. */
+  async stockDrop(rows: Array<{ model: string; row: string }>): Promise<void> {
+    const pools = findNamespace("$stock");
+    if (pools === undefined || !(await this.bootAgain()) || this.recovering || this.erased) return;
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    const ids = rows.flatMap(({ model, row }) => sql.all<{ id: string }>(`SELECT id FROM "${pools.table}" WHERE model = ? AND "row" = ? AND transfer IS NULL`, model, row).map((pool) => pool.id));
+    for (let index = 0; index < ids.length; index += 100) {
+      await this.stockWrite({ txId: crypto.randomUUID(), ops: ids.slice(index, index + 100).map((id) => ({ op: "delete", namespace: "$stock", id })) });
+    }
+  }
+
   /** Trusted RPC only: another shard holds some of these quantities again; ask before refusing. */
   async stockRefilled(keys: string[]): Promise<void> {
     for (const key of keys) this.stockEmptyUntil.delete(key);
@@ -2864,6 +2899,27 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     if (sql.one(`SELECT 1 AS found FROM "${pools.table}" WHERE id = ? AND transfer IS NOT NULL`, transferId) === undefined) return;
     await this.stockWrite({ txId: crypto.randomUUID(), ops: [{ op: "delete", namespace: "$stock", id: transferId }] });
+  }
+
+  /** Trusted RPC only: this shard's pools and transfers in flight, for an export of every shard. */
+  async stockLedger(): Promise<StockLedger> {
+    const pools = findNamespace("$stock");
+    if (!(await this.bootAgain()) || pools === undefined || this.erased) return { pools: [], flying: [] };
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    const rows = sql.all<{ id: string; model: string; row: string; field: string; amount: number; transfer: string | null; to: string | null }>(
+      `SELECT id, model, "row", field, amount, transfer, "to" FROM "${pools.table}" WHERE amount > 0`
+    );
+    return {
+      pools: rows.filter((row) => row.transfer === null).map(({ model, row, field, amount }) => ({ model, row, field, amount: Number(amount) })),
+      flying: rows.filter((row) => row.transfer !== null && row.to !== null).map(({ id, model, row, field, amount, to }) => ({ id, model, row, field, amount: Number(amount), to: to! })),
+    };
+  }
+
+  /** Trusted RPC only: which of these transfers this shard has already added to its pool. */
+  async stockAccepted(ids: string[]): Promise<string[]> {
+    if (!(await this.bootAgain())) return [];
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    return ids.filter((id) => sql.one(`SELECT 1 AS found FROM "_tx_receipts" WHERE id = ?`, `stock-accept:${id}`) !== undefined);
   }
 
   /** Delivers transfers a shard asked for and never confirmed, from the alarm. */
@@ -5206,6 +5262,12 @@ const STOCK_EMPTY_MS = 500;
 const STOCK_SETTLE_MS = 5_000;
 
 /** What `stockGive` answers: how much it gave, and whether this shard holds any part of the quantity. */
+/** What `stockLedger` answers: this shard's pools, and the amounts it gave that the other shard has not confirmed. */
+export interface StockLedger {
+  pools: Array<{ model: string; row: string; field: string; amount: number }>;
+  flying: Array<{ id: string; model: string; row: string; field: string; amount: number; to: string }>;
+}
+
 export interface StockGift {
   amount: number;
   transferId?: string;

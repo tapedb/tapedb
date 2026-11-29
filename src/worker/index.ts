@@ -29,7 +29,7 @@ import { fileRulesConfigured, resolveFileRules } from "../engine/file-access";
 import { deploymentConfig, type DeploymentConfig } from "../engine/config";
 import { configureRetention, type RetentionOptions } from "../engine/durability/retention";
 import { isWorkspaceId, parseShardName } from "../engine/r2-keys";
-import { WorkspaceRoom, type WorkspaceRoomOptions } from "../engine/workspace-room";
+import { WorkspaceRoom, type StockLedger, type WorkspaceRoomOptions } from "../engine/workspace-room";
 import { sourceEnvironment, readMove } from "../engine/workspace-move";
 import { ADMIN_PREFIX, handleAdminRequest, resolveHttpApi, type HttpApiOptions } from "./admin";
 import { apiError, discardBody, json } from "../http";
@@ -43,7 +43,7 @@ import type { Env } from "../types";
 import { sendToShard, stampRequest, workerRouter } from "../shards/router";
 import { colocationProblems } from "../shards/split";
 import type { ShardsConfig } from "../engine/config";
-import { mergeExports } from "../shards/export-merge";
+import { mergeExports, stockFold, type StockFold } from "../shards/export-merge";
 import { RouteError, partsForOps, type Placements } from "../shards/route-tx";
 import { runAcrossShards, type TxParticipant } from "../shards/two-phase";
 import { readTrustedRoleClaim } from "../engine/trusted-claim";
@@ -583,16 +583,31 @@ async function sqlFetch(env: Env, request: Request, directory: ShardDirectory, q
 }
 
 /** One export of every shard, joined into the format of a single shard's (export-merge.ts). */
-async function exportFetch(env: Env, request: Request, directory: ShardDirectory): Promise<Response> {
+async function exportFetch(env: Env, request: Request, directory: ShardDirectory, placements: Placements): Promise<Response> {
   const control = controlShard(directory);
   const shards = [control, ...shardsOf(directory).filter((shard) => shard !== control)];
+  // The pools first, while they are small to hold: the rows stream after.
+  let fold: StockFold = new Map();
+  if (Object.values(placements).some((placement) => placement.stock !== undefined)) {
+    const ledgers = await Promise.all(shards.map(async (shard) => ({ shard, ledger: await workspaceStub(env, shard).stockLedger() })));
+    const parts = ledgers.flatMap(({ ledger }) => ledger.pools);
+    // An amount in flight is counted where it is: on the giver until the
+    // shard it went to has added it to a pool.
+    const flying = new Map<string, StockLedger["flying"]>();
+    for (const { ledger } of ledgers) for (const transfer of ledger.flying) flying.set(transfer.to, [...(flying.get(transfer.to) ?? []), transfer]);
+    for (const [to, transfers] of flying) {
+      const taken = new Set(shards.includes(to) ? await workspaceStub(env, to).stockAccepted(transfers.map((transfer) => transfer.id)) : []);
+      parts.push(...transfers.filter((transfer) => !taken.has(transfer.id)));
+    }
+    fold = stockFold(parts);
+  }
   const responses = await Promise.all(shards.map((shard) => workspaceStub(env, shard).fetch(stampRequest(request, directory))));
   const refused = responses.find((response) => !response.ok || response.body === null);
   if (refused) {
     await Promise.all(responses.filter((response) => response !== refused).map((response) => response.body?.cancel()));
     return refused;
   }
-  return new Response(mergeExports(responses.map((response) => response.body!)), {
+  return new Response(mergeExports(responses.map((response) => response.body!), fold), {
     headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" },
   });
 }
@@ -1029,7 +1044,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
         if (routed.ranges.length > 1) {
           if (roomPath === "/sql" && request.method === "POST") return sqlFetch(env, forwarded, routed, config.queries, (sqlBody ??= await forwarded.text()));
           if (roomPath === "/history" && request.method === "GET") return historyFetch(env, forwarded, routed);
-          if (roomPath === "/export" && request.method === "GET") return exportFetch(env, forwarded, routed);
+          if (roomPath === "/export" && request.method === "GET") return exportFetch(env, forwarded, routed, placements);
           if (PER_SHARD_ROUTES.has(roomPath) || roomPath.startsWith("/vector/")) {
             await discardBody(request);
             return apiError(409, "shard_required", `${roomPath} answers for one shard, and this workspace has ${shardsOf(routed).length}. Add ?shard=<name> for each shard that GET /shards lists.`);
