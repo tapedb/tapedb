@@ -1236,6 +1236,7 @@
         "kind": "class",
         "shape": {
           "resumeVectorPurge": "() => Promise<VectorPurgeStatus | null>",
+          "vectorInventory": "() => Promise<string[]>",
           "fetch": "(request: Request) => Promise<Response>",
           "splitShard": "(input: { at?: number; placements: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
           "acceptSplitRows": "(batch: SplitBatch & { source: string; }) => Promise<number>",
@@ -2487,7 +2488,8 @@
           "rows": "readonly { table: string; row: SqlRow; }[]",
           "receipts": "readonly { id: string; ops_hash: SqlValue; at: SqlValue; }[] | undefined",
           "audit": "readonly AuditRow[] | undefined",
-          "floor": "number | undefined"
+          "floor": "number | undefined",
+          "vectorState": "readonly SqlRow[] | undefined"
         }
       },
       "SplitErrorCode (src/shards/split.ts)": {
