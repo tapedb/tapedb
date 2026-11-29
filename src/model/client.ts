@@ -448,6 +448,15 @@ export interface ClientExtras {
   $queryProfile(options?: { sort?: QueryProfile["sort"]; limit?: number; reset?: boolean }): Promise<QueryProfile | null>;
   /** Retries queued writes now (also runs on reconnect and when back online). */
   $flush(): Promise<void>;
+  /**
+   * Goes offline on purpose, as when the network is gone: closes the socket,
+   * and keeps writes in the outbox, applied optimistically, until
+   * `$reconnect()`. Live reads keep the rows they had. For a "work offline"
+   * switch, or to show what an app does without a connection.
+   */
+  $disconnect(): void;
+  /** Ends `$disconnect()`: a new socket resubscribes and sends the queued writes, in order. */
+  $reconnect(): void;
   /** Closes the socket. */
   $close(): void;
 }
@@ -796,6 +805,14 @@ export function createClient<M extends Models, Q extends SqlQueries = {}>(
     $query: (name: string, params?: Record<string, unknown>) => impl.sqlQuery(name, params),
     $export: () => impl.exportRecords() as AsyncIterable<ExportRecord<Models>>,
     $flush: () => impl.flushOutbox(),
+    $disconnect: () => {
+      impl.disconnect();
+      for (const other of acrossClients.values()) other.$disconnect();
+    },
+    $reconnect: () => {
+      impl.reconnect();
+      for (const other of acrossClients.values()) other.$reconnect();
+    },
     $close: () => {
       impl.close();
       for (const other of acrossClients.values()) other.$close();
