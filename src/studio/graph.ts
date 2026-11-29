@@ -27,7 +27,9 @@ export function graphFromSchemaDocument(document: SchemaDocument): Record<string
   const foreignKeys = new Set(document.links.map((link) => `${link.foreignKey.namespace}.${link.foreignKey.attribute}`));
 
   for (const namespace of document.namespaces) {
-    const info: ModelInfo = { key: namespace.apiName, scalars: {}, relations: {}, filterable: new Set(["id"]) };
+    // The schema document carries no placement, and the studio does not route
+    // by it: the Worker does. Read as placed by id.
+    const info: ModelInfo = { key: namespace.apiName, scalars: {}, relations: {}, filterable: new Set(["id"]), partitionColumn: "id" };
     for (const [name, attribute] of Object.entries(namespace.attributes)) {
       if (SYSTEM.has(name) || foreignKeys.has(`${namespace.apiName}.${name}`)) continue;
       const kind = attribute.type as ScalarKind;

@@ -2148,7 +2148,9 @@
           "fields": "F",
           "options": "ModelOptions",
           "rules": "Access<F>",
+          "placement": "Placement | undefined",
           "access": "(rules: Access<F>) => Model<F>",
+          "partitionBy": "(key: PartitionKey<F>) => Model<F>",
           "(declaration)": "<F extends Fields = Fields>"
         }
       },
@@ -2158,7 +2160,8 @@
           "key": "string",
           "scalars": "Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number; }>",
           "relations": "Record<string, RelationInfo>",
-          "filterable": "Set<string>"
+          "filterable": "Set<string>",
+          "partitionColumn": "string"
         }
       },
       "ModelMember (src/model/fields.ts)": {

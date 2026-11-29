@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `model(...).partitionBy(key)` declares where a model's rows will live once a workspace has more than one shard (ADR 0002): by a required string or number field, or with the parent of a required relation. The schema refuses a key that is optional, personal or of another kind, and a child placed by a parent that is not placed by its id. Nothing routes by it yet; a workspace still has one shard.
+
 - Workspace traffic goes through a shard router, the first step of ADR 0002. Every workspace still has one shard, the Durable Object it always had, so nothing moves and every request reaches the same object. A shard can now answer `moved` (HTTP 421, socket close 4421): the Worker asks again once for a request without a body, the outbox retries a write answered `moved`, and a socket closed as moved reconnects without backing off.
 
 - `tapedb deploy` keeps an email sending domain the zone already has. It ran `wrangler email sending enable` on every deploy with auth, and Cloudflare answers "Subdomain already exists" (code 2040) the second time, so a project whose domain was already set up stopped before deploying. That answer is now reported as `kept`, like an existing bucket; any other failure still stops the deploy.

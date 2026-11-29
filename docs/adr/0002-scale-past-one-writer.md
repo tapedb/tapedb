@@ -46,7 +46,7 @@ single writer is how it is delivered cheaply when it can be.
 ### Placement
 
 ```ts
-section: model({ eventId: t.string(), name: t.string() }).partitionBy("eventId"),
+section: model({ event: t.belongsTo("event"), name: t.string(), seats: t.hasMany("seat") }),
 seat: model({
   section: t.belongsTo("section"),
   row: t.string(),
@@ -56,9 +56,14 @@ seat: model({
 ```
 
 - Rows with the same partition key are always on the same shard. A model
-  partitioned by a relation is placed with its parent, so a section and its
-  seats share a shard and a hold on several seats in one section is a
-  single-shard transaction.
+  partitioned by a relation is placed by the foreign key's value, which is
+  the parent's id, so it lands with the parent when the parent is placed by
+  its id: a section and its seats share a shard, and a hold on several seats
+  in one section is a single-shard transaction. The sections of one event
+  spread over many shards, which is what an on-sale needs.
+- A child cannot follow a parent that is placed by something other than its
+  id (the schema refuses it), because the two would hash different values.
+- The partition key cannot change after a row is created.
 - Keys map to shards by ranges over a hash of the key, so sequential keys do
   not pile onto one shard. `partitionBy(key, { order: "range" })` keeps key
   order instead, for range scans over time or alphabet.
@@ -262,3 +267,11 @@ has one shard and must go through the router before any workspace gets a
 second: subject erasure (`src/auth/erasure.ts`), the auth server's workspace
 calls (`src/auth/server.ts`), and the room calling itself during a move
 (`src/engine/workspace-room.ts`). Erasure must then reach every shard.
+
+**Phase 1, step 1: `partitionBy` (2026-11-29).** Models declare their
+placement and the schema records each model's partition column
+(`graph[model].partitionColumn`), refusing a key that is optional, personal,
+not a string or number, or a relation to a parent not placed by its id.
+Nothing routes by it yet. The example above was corrected: the first draft
+partitioned sections by event and seats by section, which would have put
+seats on different shards from their sections.
