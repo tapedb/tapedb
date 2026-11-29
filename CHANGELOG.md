@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `tapedb deploy` keeps an email sending domain the zone already has. It ran `wrangler email sending enable` on every deploy with auth, and Cloudflare answers "Subdomain already exists" (code 2040) the second time, so a project whose domain was already set up stopped before deploying. That answer is now reported as `kept`, like an existing bucket; any other failure still stops the deploy.
+
 ## 0.5.5 - 2026-11-29
 
 - A refused claim stops the client from asking again. When `getToken` failed, the socket reconnected with a backoff capped at five seconds, forever, and a refusal was treated like a network error; the outbox retried on its own timer as well. A tab whose claims the route refused (a stale page, a person no longer in the workspace) asked about a dozen times a minute per client, every ask counted against the person's 30-a-minute claim limit, and the same person was locked out of every other app on the same sign-in with "Too many claim requests". Now a `ClaimRefusedError`, or any error from `getToken` with `status` 401 or 403, is asked once: live queries report `unauthenticated`, queued writes stay queued without a retry timer, and the client waits for `db.$reconnect()`, a new subscription, or the browser's `online` event. Network errors, 5xx and 429 still back off and retry. The dev token provider throws `ClaimRefusedError` for 401 and 403. New exports: `ClaimRefusedError`, `isClaimRefused`.

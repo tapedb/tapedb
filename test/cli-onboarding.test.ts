@@ -53,6 +53,40 @@ test("deployment reuses a bucket and secret, scopes commands to the chosen accou
   expect(existsSync(secretFile)).toBe(false);
 });
 
+test("deployment keeps an email sending domain the zone already has", async () => {
+  const root = project();
+  writeFileSync(join(root, "auth.ts"), "export const auth = {};\n");
+  const calls: string[][] = [];
+  let deployed = false;
+  const command: WranglerCommand = (args) => {
+    calls.push(args);
+    if (args[0] === "whoami") return { status: 0, stdout: JSON.stringify({ accounts: [{ id: "account", name: "My account" }] }), stderr: "" };
+    if (args[0] === "email") return { status: 1, stdout: "", stderr: "\u001b[31m✘ [ERROR]\u001b[0m A request to the Cloudflare API failed.\n  Subdomain already exists [code: 2040]" };
+    if (args[0] === "secret") return { status: 0, stdout: "[]", stderr: "" };
+    if (args[0] === "deploy") deployed = true;
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  const config: DeployConfig = { account_id: "account", name: "app", vars: { EMAIL_FROM: "app@auth.example.com" }, r2_buckets: [{ binding: "DATA", bucket_name: "app-data" }] };
+  expect(await provisionAndDeploy(root, config, undefined, true, () => command)).toBe(0);
+  expect(calls.find(args => args[0] === "email")).toEqual(["email", "sending", "enable", "auth.example.com"]);
+  expect(deployed).toBe(true);
+});
+
+test("deployment stops when email sending cannot be enabled for another reason", async () => {
+  const root = project();
+  writeFileSync(join(root, "auth.ts"), "export const auth = {};\n");
+  let deployed = false;
+  const command: WranglerCommand = (args) => {
+    if (args[0] === "whoami") return { status: 0, stdout: JSON.stringify({ accounts: [{ id: "account", name: "My account" }] }), stderr: "" };
+    if (args[0] === "email") return { status: 1, stdout: "", stderr: "Authentication error [code: 10000]" };
+    if (args[0] === "deploy") deployed = true;
+    return { status: 0, stdout: "[]", stderr: "" };
+  };
+  const config: DeployConfig = { account_id: "account", name: "app", vars: { EMAIL_FROM: "app@auth.example.com" }, r2_buckets: [] };
+  await expect(provisionAndDeploy(root, config, undefined, true, () => command)).rejects.toThrow("Email sending domain setup failed");
+  expect(deployed).toBe(false);
+});
+
 test("a secret lookup permission error stops deployment instead of generating replacement secrets", async () => {
   const root = project();
   let deployed = false;
