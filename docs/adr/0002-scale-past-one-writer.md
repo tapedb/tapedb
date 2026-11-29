@@ -852,3 +852,54 @@ The workerd drill sells 30 of 30 to 80 concurrent buyers through the client.
 This is one row on one shard, so it has one shard's write rate. `t.stock()`,
 which spreads one quantity over pools on several shards so that a decrement
 needs only the local pool, is built on this op and is the next step.
+
+**Phase 4, step 1: `t.stock()`, a quantity kept as pools (2026-11-29).** A
+stock field is a whole number that stops at zero and changes only by
+`adjust`. On one shard it is the row's column. On several, each shard holds
+a part: the row's column on the shard that has the row, and a row of the
+engine's own model `$stock` (id `<model>:<row>:<field>`) on the others. The
+Worker does not send a stock change to the row's shard: it sends it with
+the rest of the transaction, or to the shard the `clientTxId` hashes to
+when it is alone, so a purchase is one write on one shard.
+
+A shard with too little throws inside the transaction, which rolls back;
+the room then asks the other shards, outside the write, and runs the
+transaction again (at most three rounds). A giver takes
+`min(held, max(asked, held / 2))` out of its part and records it as a row
+in flight in the same transaction. The asking shard adds it to its pool
+under a receipt named for the transfer, so a second delivery adds nothing,
+and tells the giver, which deletes the row in flight. If that message never
+arrives the giver's alarm delivers the transfer itself. An amount is
+therefore always in exactly one place: a pool, a column, or a row in
+flight. One sweep runs per quantity per shard; writes that arrive meanwhile
+wait for it. A sweep that got nothing is remembered for 500 ms, so a
+sold-out quantity is not asked for on every shard by every late buyer; an
+increment on a shard that held none tells the others to forget it. In a
+transaction across shards the shard that is short borrows before it votes.
+
+`$stock` is a local model: a split neither copies nor deletes its rows, and
+the check after a rebuild from R2 leaves them alone. A row a split has
+handed over is no longer this shard's part, so the column moves with the
+row and the old shard goes on with its pool. The log keeps the `adjust`,
+and a replay lands it on the row or the pool as the first run did; either
+one already holding the line's sequence means it is applied.
+
+`POST /stock` adds up every shard's part, and answers only when the shard
+that holds the row says the caller may read it.
+
+Tests, on real rooms behind the Worker: 100 seats and 300 concurrent buyers
+on four shards give no more than 100 orders, every seat is either sold or
+still held, and the rest sell afterwards to exactly 100; a shard with none
+borrows half and sells the next one alone; an increment opens a pool only
+when the row exists somewhere; a transfer the asking shard never took is
+delivered once by the giver's alarm; shards rebuilt from a snapshot and a
+replayed log hold what they held; a two-shard transaction borrows before
+voting and a refused one leaves everything in place. The workerd drill
+sells 200 of 200 seats to 500 concurrent buyers on three shards through the
+client.
+
+Not done: pools folded back into the row in an export and re-made by an
+import; pools of a deleted row removed; the read of a quantity as a live
+query; a workspace with personal fields is covered by the same code path
+but has no test of its own. The on-sale drill of phase 5 (100,000 seats,
+250,000 buyers) is what will measure the rate this gives.

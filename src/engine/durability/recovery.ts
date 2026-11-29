@@ -42,7 +42,7 @@ import {
   registryGeneration,
   toSnakeCase,
 } from "../registry";
-import { applyOps, quoteIdentifier } from "../tx-apply";
+import { applyOps, quoteIdentifier, stockPoolId } from "../tx-apply";
 import { opsHash, stableStringify } from "../tx-hash";
 import { expandLogOps } from "../tx-log";
 import type {
@@ -1027,8 +1027,17 @@ function replayLine(
   for (const op of tx.ops) {
     const target = targetFor(op);
     const key = `${target.table}:${target.id}`;
+    // A change to a t.stock() field lands on the row, on this shard's pool
+    // of it, or on both: either one holding this line's sequence means the
+    // change is already here.
+    const pools = op.kind === "adjust" && findNamespace(op.namespace)?.attributes[op.field]?.stock ? findNamespace("$stock") : undefined;
+    const pool = pools === undefined || op.kind !== "adjust" ? null : { table: pools.table, id: stockPoolId(op.namespace, op.id, op.field) };
+    const poolKey = pool === null ? null : `${pool.table}:${pool.id}`;
 
     if (!touched.has(key) && alreadyApplied(sql, target, line.seq, op)) {
+      continue;
+    }
+    if (pool !== null && !touched.has(poolKey!) && !touched.has(key) && alreadyApplied(sql, pool, line.seq, op)) {
       continue;
     }
 
@@ -1044,6 +1053,7 @@ function replayLine(
     );
 
     touched.add(key);
+    if (poolKey !== null) touched.add(poolKey);
     applied = true;
   }
 

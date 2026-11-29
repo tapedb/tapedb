@@ -30,6 +30,8 @@ export type CounterName =
   | "transactions.conflicts"
   | "transactions.deduped"
   | "transactions.rows"
+  | "stock.borrowed"
+  | "stock.given"
   // Reads.
   | "queries.served"
   | "queries.refused"
@@ -70,6 +72,8 @@ const COUNTER_NAMES: readonly CounterName[] = [
   "transactions.conflicts",
   "transactions.deduped",
   "transactions.rows",
+  "stock.borrowed",
+  "stock.given",
   "queries.served",
   "queries.refused",
   "sql.served",

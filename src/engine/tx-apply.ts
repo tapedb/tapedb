@@ -13,7 +13,8 @@ import {
   type NamespaceDefinition,
 } from "./registry";
 import type { SqlExecutor, SqlValue } from "./tx-sql";
-import { TxError } from "./tx-types";
+import { StockError, TxError } from "./tx-types";
+import { SPLIT_HIDDEN_TABLE } from "./query-compile";
 import {
   isLinkOp,
   requiredColumns,
@@ -50,6 +51,10 @@ export function applyOps(context: ApplyContext, ops: ValidatedOp[]): number {
     try {
       // An adjust becomes a patch of the value it comes to, read here, inside
       // the transaction: the row rules then see that value like any update's.
+      if (op.kind === "adjust" && findNamespace(op.namespace)?.attributes[op.field]?.stock) {
+        applied += applyStock(context, op);
+        continue;
+      }
       const resolved = op.kind === "adjust" ? resolveAdjust(context, op) : op;
       if (resolved === null) continue;
       context.beforeOp?.(resolved);
@@ -83,6 +88,64 @@ function resolveAdjust(context: ApplyContext, op: ValidatedAdjustOp): ValidatedV
     if (op.max !== undefined && next > op.max) throw new TxError("bound_exceeded", `"${namespace.apiName}.${op.field}" is ${current}; +${op.by} would take it above ${op.max}.`);
   }
   return { kind: "patch", namespace: op.namespace, id: op.id, values: { [op.column]: next } };
+}
+
+/** The id of a shard's pool of one `t.stock()` quantity, in `$stock`. */
+export function stockPoolId(model: string, row: string, field: string): string {
+  return `${model}:${row}:${field}`;
+}
+
+/**
+ * This shard's part of a `t.stock()` quantity: the row's own column when the
+ * row is here, and the shard's pool row in `$stock`. A row a split has
+ * handed to another shard, and not yet deleted here, is not here.
+ */
+export function stockHere(sql: SqlExecutor, namespace: NamespaceDefinition, id: string, field: string): { row: number | null; pool: number | null } {
+  const column = toSnakeCase(field);
+  const row = sql.one<{ value: number | null }>(
+    `SELECT ${quoteIdentifier(column)} AS "value" FROM ${quoteIdentifier(namespace.table)} WHERE "id" = ? AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`,
+    id, namespace.table
+  );
+  const pools = findNamespace("$stock");
+  const pool = pools === undefined ? undefined : sql.one<{ amount: number | null }>(`SELECT "amount" FROM ${quoteIdentifier(pools.table)} WHERE "id" = ?`, stockPoolId(namespace.apiName, id, field));
+  return {
+    row: row === undefined ? null : typeof row.value === "number" ? row.value : 0,
+    pool: pool === undefined ? null : typeof pool.amount === "number" ? pool.amount : 0,
+  };
+}
+
+/**
+ * An adjust of a `t.stock()` field. It changes what this shard holds of the
+ * quantity and never takes that below zero: the row's column when the row is
+ * here (a pool this shard also holds is folded into it), the pool otherwise.
+ * A shard with too little, or with no part at all, throws a StockError; the
+ * room borrows from the other shards and runs the write again.
+ */
+function applyStock(context: ApplyContext, op: ValidatedAdjustOp): number {
+  const namespace = findNamespace(op.namespace)!;
+  const here = stockHere(context.sql, namespace, op.id, op.field);
+  const need = (short: number): StockError => short > 0
+    ? new StockError("bound_exceeded", `"${namespace.apiName}.${op.field}" has ${(here.row ?? 0) + (here.pool ?? 0)} left on this shard; ${-op.by} is more than that.`, { namespace: op.namespace, id: op.id, field: op.field, short })
+    : new StockError("not_found", `No "${namespace.apiName}" row with id "${op.id}" to update.`, { namespace: op.namespace, id: op.id, field: op.field, short: 0 });
+  if (here.row === null && here.pool === null) {
+    if (context.replay) return 0;
+    throw need(Math.max(0, -op.by));
+  }
+  const next = (here.row ?? 0) + (here.pool ?? 0) + op.by;
+  if (next < 0 && !context.replay) throw need(-next);
+  let applied = 0;
+  if (here.row !== null) {
+    const patch: ValidatedValuesOp = { kind: "patch", namespace: op.namespace, id: op.id, values: { [op.column]: next } };
+    context.beforeOp?.(patch);
+    applied += applyOp(context, patch);
+  }
+  // Written by the engine on the writer's behalf: the model's update rule,
+  // a role, was the writer's permission to do this.
+  if (here.pool !== null && (here.row === null || here.pool !== 0)) {
+    applyOp(context, { kind: "patch", namespace: "$stock", id: stockPoolId(namespace.apiName, op.id, op.field), values: { amount: here.row === null ? next : 0 } });
+    if (here.row === null) applied += 1;
+  }
+  return applied;
 }
 
 function applyOp(context: ApplyContext, op: ValidatedOp): number {
@@ -301,6 +364,9 @@ export function toTxError(error: unknown, context: ErrorContext = {}): TxError {
   if (error instanceof TxError) {
     const txId = error.txId ?? context.txId;
     const opIndex = error.opIndex ?? context.opIndex;
+    if (error instanceof StockError) {
+      return new StockError(error.code as "bound_exceeded" | "not_found", error.message, error.stock, { ...(txId === undefined ? {} : { txId }), ...(opIndex === undefined ? {} : { opIndex }) });
+    }
     return new TxError(error.code, error.message, {
       ...(txId === undefined ? {} : { txId }),
       ...(opIndex === undefined ? {} : { opIndex }),

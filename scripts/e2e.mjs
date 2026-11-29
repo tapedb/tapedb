@@ -656,6 +656,8 @@ async function shardsDrill() {
 export default schema({
   account: model({ owner: t.string(), balance: t.number().default(0), entries: t.hasMany("entry") }),
   entry: model({ amount: t.number(), account: t.belongsTo("account", { onDelete: "cascade" }) }).partitionBy("account"),
+  show: model({ name: t.string(), seats: t.stock() }),
+  ticket: model({ buyer: t.string(), show: t.string() }),
 });
 `;
   writeFileSync(join(dir, "tapedb.schema.ts"), source);
@@ -734,15 +736,46 @@ export default schema({
     assert.equal((await db.account.findUnique({ where: { id: "stock" } })).balance, 0);
     await db.account.delete({ where: { id: "stock" } });
 
+    // A quantity kept as pools: 200 seats, 500 buyers at once on three
+    // shards, each buying in the transaction that writes their ticket. No
+    // seat is sold twice, and every seat is sold in the end.
+    await db.show.create({ data: { id: "gig", name: "Gig", seats: 200 } });
+    const buy = (n) => db.$transaction([db.ticket.create({ data: { id: `ticket-${n}`, buyer: `buyer-${n}`, show: "gig" } }), db.show.update({ where: { id: "gig" }, data: { seats: { decrement: 1 } } })]);
+    const rush = await Promise.allSettled(Array.from({ length: 500 }, (_, n) => buy(n)));
+    let seated = rush.filter((result) => result.status === "fulfilled").length;
+    assert.equal(seated <= 200, true, `sold ${seated} of 200`);
+    assert.equal(await db.ticket.count(), seated);
+    assert.equal((await db.show.stock({ id: "gig" })).left, 200 - seated);
+    const rushed = seated;
+    for (let n = 500; seated < 200 && n < 900; n += 1) {
+      try { await buy(n); seated += 1; } catch { await sleep(600); }
+    }
+    assert.equal(seated, 200);
+    await sleep(600);
+    await assert.rejects(buy(1000));
+    assert.equal(await db.ticket.count(), 200);
+    assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 0, moving: 0 });
+    assert.throws(() => db.show.update({ where: { id: "gig" }, data: { seats: 50 } }), /cannot be set/);
+    await db.show.update({ where: { id: "gig" }, data: { seats: { increment: 5 } } });
+    assert.equal((await db.show.stock({ id: "gig" })).left, 5);
+    // A split moves rows, not pools: the quantity is the same after it, and still sells.
+    assert.match(shards("split"), /directory epoch 3/);
+    assert.equal((await db.show.stock({ id: "gig" })).left, 5);
+    for (let n = 2000; n < 2005; n += 1) await buy(n);
+    await sleep(600);
+    await assert.rejects(buy(2005));
+    assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 0, moving: 0 });
+    assert.equal(await db.ticket.count(), 205);
+
     // One export of the whole workspace.
     const { token } = await (await fetch(`${url}/_tapedb/claim`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceId: workspace }) })).json();
     const text = await (await fetch(`${url}/engine/workspaces/${workspace}/export`, { headers: { authorization: `Bearer ${token}` } })).text();
     const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
-    assert.equal(lines[0].shards, 3);
+    assert.equal(lines[0].shards, 4);
     assert.equal(lines.filter((line) => line.type === "row" && line.model === "account").length, 370);
     assert.equal(lines.at(-1).consistent, true);
     db.$close();
-    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, one export`);
+    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), one export`);
   } catch (error) {
     console.log(log.join("").split("\n").slice(-40).join("\n"));
     throw error;

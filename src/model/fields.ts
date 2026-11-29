@@ -232,7 +232,36 @@ export class HasMany<T extends string = string, I extends string | undefined = s
 export type AnyField = Field<ScalarKind, boolean, boolean>;
 export type ModelMember = AnyField | BelongsTo | HasMany;
 
+/**
+ * A quantity that many writers take from at once: seats left, units in
+ * stock, a budget. A whole number, never below zero.
+ *
+ * It is changed only by `update({ data: { field: { decrement: n } } })` and
+ * `{ increment: n }`, never set, after `create` gives it its first value.
+ * With one shard it is a number that cannot go below zero. With several, the
+ * quantity is kept as pools: a decrement takes from the pool of whichever
+ * shard its transaction runs on, and a shard that runs short borrows from
+ * the others. So one quantity is not held to one shard's write rate, and the
+ * pools together never go below zero. `db.<model>.stock()` reads the total.
+ */
+export class StockField<D extends boolean = boolean> extends Field<"number", false, D> {
+  readonly isStock = true as const;
+  constructor(hasDefault: D, defaultValue?: number) {
+    super("number", false, hasDefault, defaultValue);
+  }
+  override personal(): never { throw new Error("t.stock() cannot be personal."); }
+  override optional(): never { throw new Error("t.stock() cannot be optional: a quantity is always a number."); }
+  override index(): never { throw new Error("t.stock() cannot be indexed: with several shards the row holds only its own shard's part of the quantity."); }
+  override unique(): never { throw new Error("t.stock() cannot be unique."); }
+  override default(value: number): StockField<true> {
+    if (!Number.isInteger(value) || value < 0) throw new Error("t.stock() starts at a whole number of zero or more.");
+    return new StockField(true, value);
+  }
+}
+
 export const t = {
+  /** A quantity many writers take from at once; see `StockField`. */
+  stock: () => new StockField(false),
   string: () => new Field("string", false, false),
   number: () => new Field("number", false, false),
   boolean: () => new Field("boolean", false, false),

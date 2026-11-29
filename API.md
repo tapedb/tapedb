@@ -342,7 +342,68 @@ order created beside the decrement in `$transaction` is not created either.
 Without `min` or `max` it is a plain counter. A row rule sees the value the
 count comes to. The engine op is `{ op: "adjust", namespace, id, field, by,
 min?, max? }`. One row's count is still written on one shard, so it has that
-shard's write rate.
+shard's write rate. `t.stock()` is the field for a quantity that needs more.
+
+### `t.stock()`: a quantity many writers take from
+
+```ts
+const models = {
+  show: model({ name: t.string(), seats: t.stock() }).access({ update: role("member") }),
+  ticket: model({ buyer: t.string(), show: t.string() }),
+};
+
+await db.show.create({ data: { id: "gig", name: "Gig", seats: 100_000 } });
+await db.$transaction([
+  db.ticket.create({ data: { buyer, show: "gig" } }),
+  db.show.update({ where: { id: "gig" }, data: { seats: { decrement: 1 } } }),
+]);
+const { left } = await db.show.stock({ id: "gig" });
+```
+
+A stock field is a whole number that never goes below zero. `create` gives
+it its first value; after that it changes only by `increment` and
+`decrement`, and a decrement that would pass zero is refused with
+`bound_exceeded` like any other. It cannot be set, indexed, optional or
+personal, it takes no `min` or `max`, and the model's `update` access must
+be a role, not a rule that reads the row.
+
+With one shard that is all it is. With several, the quantity is kept as
+pools, one per shard, and a change to it runs on whichever shard the rest
+of its transaction runs on: buying a ticket is one write on the buyer's
+shard, not a transaction between that shard and the show's. A shard whose
+pool is too small asks the others, and one that has some gives what was
+asked for or half of what it holds, whichever is more, so a busy shard does
+not come back for every unit. The pools together never go below zero, so no
+unit is sold twice, and the quantity is no longer held to one shard's write
+rate. A stock change sent alone goes to the shard its `clientTxId` hashes
+to.
+
+What follows from the pools:
+
+- The row holds only its own shard's part. Read the quantity with
+  `db.<model>.stock({ id, field? })` (`POST /engine/workspaces/<id>/stock`
+  with `{ model, id, field }`), which adds up every shard's part and answers
+  `{ left, moving }`. `moving` is what was passing between shards when the
+  answer was taken; `left` can be short by that much and is exact when it is
+  0. It is one round trip: not cached and not live. A filter or a sort on
+  the field sees the row's part, not the quantity.
+- When the last units are spread over several shards, a buyer can be
+  refused while another shard still holds some: a shard that asked every
+  other shard and got nothing does not ask again for half a second. The
+  units are not lost, and the next buyer gets them. An `increment` on a
+  shard that held none tells the others, so units put back are for sale
+  everywhere at once.
+- An amount a shard gave is recorded on the giver until the other shard
+  confirms it, and the giver delivers it itself after five seconds if that
+  never comes, so an amount is not lost or counted twice when a shard stops
+  between the two steps.
+- Pools live in a model the engine adds, `$stock` (table `tapedb_stock`),
+  written only by the engine and readable by admins. A split leaves them on
+  the shard that holds them. `GET /metrics` counts `stock.borrowed` and
+  `stock.given`.
+- Not done yet: an export of a workspace with several shards lists each
+  shard's `$stock` rows as they are, and an import does not put them back
+  together; deleting a row leaves its pools on the other shards.
 
 A `Query` is awaitable, and live through `subscribe(listener)`, which receives
 a `LiveState` (`{ data, isLoading, error }`) and returns an unsubscribe
@@ -1588,7 +1649,7 @@ usually handles:
 | `role_above_membership` | 403 | the claim route was asked for a role above the caller's own |
 | `rate_limited` | 429 | a claim limit or `identity.allowRequest` refused a claim request, or a write budget (`limits.writes`) refused a write; `Retry-After` is set, and a write budget's error also carries `model`, `limit`, `windowSeconds` and `retryAfterMs` |
 | `unique_violation`, `foreign_key_violation` | 409 | a constraint refused the write |
-| `bound_exceeded` | 409 | an `increment` or `decrement` would take the field past its `min` or `max`; nothing in the transaction was written |
+| `bound_exceeded` | 409 | an `increment` or `decrement` would take the field past its `min` or `max`, or a `t.stock()` field below zero; nothing in the transaction was written |
 | `conflict` | 409 | a `clientTxId` reused with different operations |
 | `retry_expired` | 410 | an unknown retry before the fixed receipt boundary of a legacy upgrade or restore; send it as a new write if it still applies |
 | `workspace_moving` | 409 | writes are frozen during a move; keep them queued and retry |

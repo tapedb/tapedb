@@ -412,7 +412,7 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
     }
     let parts: Map<string, unknown[]>;
     try {
-      parts = partsForOps(directory, placements, envelope.ops as unknown[]);
+      parts = partsForOps(directory, placements, envelope.ops as unknown[], typeof envelope.clientTxId === "string" ? envelope.clientTxId : crypto.randomUUID());
     } catch (error) {
       if (!(error instanceof RouteError)) throw error;
       return apiError(400, error.code, error.message);
@@ -444,6 +444,32 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
  * so the caller names the shard.
  */
 const PER_SHARD_ROUTES: ReadonlySet<string> = new Set(["/import", "/log", "/metrics", "/webhooks", "/webhooks/deliveries", "/webhooks/retry"]);
+
+/**
+ * How much of a `t.stock()` quantity is left: every shard's part, added up.
+ * Answered only when the shard that holds the row says the caller may read
+ * it. While sales are moving amounts between shards the sum can be short by
+ * what is in flight (`moving`); it is exact when they are not.
+ */
+async function stockFetch(env: Env, request: Request, directory: ShardDirectory, body: string): Promise<Response> {
+  const responses = await Promise.all(shardsOf(directory).map((shard) => postTo(env, shard, request, directory, body)));
+  const refused = responses.find((response) => !response.ok);
+  if (refused) {
+    await Promise.all(responses.filter((response) => response !== refused).map((response) => response.body?.cancel()));
+    return refused;
+  }
+  let found = false;
+  let left = 0;
+  let moving = 0;
+  for (const response of responses) {
+    const answer = (await response.json()) as { stock?: { found?: boolean; left?: number; moving?: number } };
+    found ||= answer.stock?.found === true;
+    left += answer.stock?.left ?? 0;
+    moving += answer.stock?.moving ?? 0;
+  }
+  if (!found) return apiError(404, "not_found", "No such row, or it is not yours to read.");
+  return json({ ok: true, stock: { left, moving } });
+}
 
 /**
  * A vector search across shards. The index is the workspace's, so every
@@ -710,8 +736,11 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
   const claimLimits = resolveClaimLimits(options.identity?.limits);
   // Each model's partition column, for routing transactions (ADR 0002). A
   // schema from before partitionBy has no graph entry for it: placed by id.
-  const graph = (schema as { graph?: Record<string, { partitionColumn?: string }> }).graph ?? {};
-  const placements: Placements = Object.fromEntries(Object.entries(graph).map(([key, info]) => [key, { partitionColumn: info.partitionColumn ?? "id" }]));
+  const graph = (schema as { graph?: Record<string, { partitionColumn?: string; scalars?: Record<string, { stock?: boolean }> }> }).graph ?? {};
+  const placements: Placements = Object.fromEntries(Object.entries(graph).map(([key, info]) => {
+    const stock = Object.entries(info.scalars ?? {}).filter(([, scalar]) => scalar.stock).map(([field]) => field);
+    return [key, { partitionColumn: info.partitionColumn ?? "id", ...(stock.length > 0 ? { stock } : {}) }];
+  }));
   const readGraph = Object.fromEntries(Object.entries(graph).map(([key, info]) => [key, { partitionColumn: info.partitionColumn ?? "id", relations: (info as { relations?: ReadGraph[string]["relations"] }).relations ?? {} }])) as ReadGraph;
 
   // One schema per Worker instance. Installed at module evaluation, before any
@@ -986,6 +1015,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
 
       let searchBody: string | undefined;
       let sqlBody: string | undefined;
+      let stockBody: string | undefined;
       const dispatch = async (routed: ShardDirectory): Promise<Response> => {
         if (pinned !== null) return workspaceStub(env, pinned).fetch(stampRequest(forwarded, routed));
         if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
@@ -995,6 +1025,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
           searchBody ??= await forwarded.text();
           return routed.ranges.length > 1 ? searchFetch(env, forwarded, routed, searchBody) : postTo(env, controlShard(routed), forwarded, routed, searchBody);
         }
+        if (roomPath === "/stock" && request.method === "POST") return stockFetch(env, forwarded, routed, (stockBody ??= await forwarded.text()));
         if (routed.ranges.length > 1) {
           if (roomPath === "/sql" && request.method === "POST") return sqlFetch(env, forwarded, routed, config.queries, (sqlBody ??= await forwarded.text()));
           if (roomPath === "/history" && request.method === "GET") return historyFetch(env, forwarded, routed);

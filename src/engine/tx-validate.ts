@@ -296,7 +296,7 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
         kind: opKind,
         namespace: namespaceName,
         id,
-        values: validateValues(namespace, value.values, context),
+        values: validateValues(namespace, value.values, context, opKind === "insert" ? "start" : "refuse"),
       };
     case "upsert":
       return {
@@ -304,7 +304,7 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
         namespace: namespaceName,
         id,
         values: validateValues(namespace, value.values, context),
-        createValues: validateValues(namespace, value.create, context),
+        createValues: validateValues(namespace, value.create, context, "start"),
       };
     case "adjust": {
       const field = value.field;
@@ -321,6 +321,11 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
       const min = number("min", value.min, false);
       const max = number("max", value.max, false);
       if (min !== undefined && max !== undefined && min > max) throw invalidOp('adjust "min" is above "max".', context);
+      if (attribute.stock) {
+        if (!Number.isInteger(by)) throw invalidOp(`"${field}" is a stock field: it changes by whole numbers.`, context);
+        if (max !== undefined || (min !== undefined && min !== 0)) throw invalidOp(`"${field}" is a stock field: it stops at zero and takes no other bound.`, context);
+        return { kind: "adjust", namespace: namespaceName, id, field, column: toSnakeCase(field), by };
+      }
       return { kind: "adjust", namespace: namespaceName, id, field, column: toSnakeCase(field), by, ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) };
     }
     case "delete":
@@ -334,7 +339,9 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
 function validateValues(
   namespace: NamespaceDefinition,
   value: unknown,
-  context: ValidationContext
+  context: ValidationContext,
+  /** A `t.stock()` field is given its first value by the op that creates the row, and changed only by `adjust`. */
+  stock: "start" | "refuse" = "refuse"
 ): Record<string, SqlValue> {
   if (!isPlainObject(value)) {
     throw invalidOp("update/merge values must be a plain object.", context);
@@ -366,6 +373,11 @@ function validateValues(
       attributeValue,
       context
     );
+
+    if (definition.stock) {
+      if (stock === "refuse") throw invalidOp(`"${attribute}" is a stock field: change it with increment or decrement (the "adjust" op), which is what keeps it from going below zero.`, context);
+      if (typeof normalisedValue !== "number" || !Number.isInteger(normalisedValue) || normalisedValue < 0) throw invalidOp(`"${attribute}" is a stock field: it starts at a whole number of zero or more.`, context);
+    }
 
     // The engine sets these columns itself; accept them on the wire but do not
     // let a client claim them.

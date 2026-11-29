@@ -18,6 +18,7 @@ import {
   t,
   BelongsTo,
   EnumField,
+  StockField,
   Field,
   HasMany,
   VectorField,
@@ -527,7 +528,7 @@ export interface RelationInfo {
 
 export interface ModelInfo {
   key: string;
-  scalars: Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number }>;
+  scalars: Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number; stock?: boolean }>;
   relations: Record<string, RelationInfo>;
   /** Attributes a filter may name: id, non-json scalars, foreign keys. */
   filterable: Set<string>;
@@ -587,6 +588,18 @@ type SchemaErrors<M extends Models> = string extends keyof M ? never : {
 type ValidSchema<M extends Models> = [SchemaErrors<M>] extends [never]
   ? unknown : { readonly __schemaError: SchemaErrors<M> };
 
+/**
+ * Each shard's part of a `t.stock()` quantity that it does not hold in the
+ * row itself (the row is on one shard; the other shards' pools are here), and
+ * amounts on their way from one shard to another. Rows are written only by
+ * the engine, and stay on the shard that wrote them.
+ */
+const stockModel=()=>model({model:t.string(),row:t.string().index(),field:t.string(),amount:t.number(),transfer:t.string().optional(),to:t.string().optional()},{table:"tapedb_stock"}).access({
+ read:role("admin"),
+ create:check(({auth})=>auth.sub==='__tapedb_stock' && auth.role===WORKSPACE_ROLE_LEVELS.DEVELOPER),
+ update:check(({auth})=>auth.sub==='__tapedb_stock' && auth.role===WORKSPACE_ROLE_LEVELS.DEVELOPER),
+ delete:check(({auth})=>auth.sub==='__tapedb_stock' && auth.role===WORKSPACE_ROLE_LEVELS.DEVELOPER),
+});
 const usersModel=()=>model({name:t.string().personal({subject:"self"}),image:t.string().personal({subject:"self"}).optional()},{table:"tapedb_users"}).access({
  read:role("guest"),
  create:check(({auth})=>auth.sub==='__tapedb_auth' && auth.role===WORKSPACE_ROLE_LEVELS.DEVELOPER),
@@ -615,14 +628,16 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
     }
   }
   const usesUsers=Object.values(models).some(definition=>Object.values(definition.fields).some(member=>member instanceof BelongsTo && member.target==='$users'));
-  const allModels:Models=usesUsers?{...models,"$users":usersModel()}:models;
+  if(Object.hasOwn(appModels,"$stock"))throw new Error("$stock is managed by tapedb: it holds each shard's part of a t.stock() quantity.");
+  const usesStock=Object.values(models).some(definition=>Object.values(definition.fields).some(member=>member instanceof StockField));
+  const allModels:Models={...models,...(usesUsers?{"$users":usersModel()}:{}),...(usesStock?{"$stock":stockModel()}:{})};
   const entities: Record<string, EntityConfig> = {};
   const links: LinkDefinition[] = [];
   const graph: Record<string, ModelInfo> = {};
   const permissions: PermissionOverrides = {};
 
   for (const [key, definition] of Object.entries(allModels)) {
-    if (key!=="$users" && !/^[A-Za-z][A-Za-z0-9]*$/.test(key)) {
+    if (key!=="$users" && key!=="$stock" && !/^[A-Za-z][A-Za-z0-9]*$/.test(key)) {
       throw new Error(`Model name "${key}" must be letters and digits, starting with a letter.`);
     }
     if (!(definition instanceof Model)) {
@@ -655,6 +670,7 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
           unique: member.isUnique || undefined,
           ...(member instanceof EnumField ? { values: member.values } : {}),
           ...(member instanceof VectorField ? { dimensions: member.dimensions } : {}),
+          ...(member instanceof StockField ? { stock: true } : {}),
           ...(member.hasDefault && !subject ? { default: storedDefault(member.kind, member.defaultValue) } : {}),
         } as AttributeDefinition;
         info.scalars[name] = {
@@ -663,6 +679,7 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
           hasDefault: member.hasDefault,
           defaultValue: member.defaultValue,
           ...(member instanceof VectorField ? { dimensions: member.dimensions } : {}),
+          ...(member instanceof StockField ? { stock: true } : {}),
         };
         // An embedding is a fixed-length blob of base64: no filter, sort or
         // group can mean anything on it, and the engine refuses one that tries.
@@ -701,6 +718,11 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
       }
     }
 
+    // A decrement may run on a shard that does not hold the row, where a rule
+    // that reads the row has nothing to read.
+    if (Object.values(info.scalars).some((scalar) => scalar.stock) && definition.rules.update !== undefined && definition.rules.update.decision !== "role") {
+      throw new Error(`"${key}" has a t.stock() field, so its update access must be a role (role("member")), not a rule that reads the row.`);
+    }
     entities[key] = attributes;
     graph[key] = info;
     const overrides = accessOverrides(key, definition.rules, graph);
