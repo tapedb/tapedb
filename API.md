@@ -152,7 +152,12 @@ using the default IndexedDB outbox must supply `userId` matching the claim subje
 (`dev-user` in development). The client reuses a token until 30 seconds before
 its `exp`, and callers waiting at the same time share one `getToken` call; a
 token without a readable `exp` is asked for each time. A `401` on a write asks
-`getToken` for a fresh token and sends the write once more. Close and recreate clients on account changes;
+`getToken` for a fresh token and sends the write once more. When `getToken`
+throws a `ClaimRefusedError`, or an error whose `status` is 401 or 403, the
+client asks once and stops: live queries report `unauthenticated`, queued
+writes stay queued without a retry timer, and the next subscription, write,
+`$reconnect()` or `online` event asks again. Other `getToken` errors back off
+and retry. Close and recreate clients on account changes;
 legacy unscoped queues are retained but never automatically replayed.
 
 `outbox` replaces that default: pass an `Outbox` — or a factory, which is called once and shared with
