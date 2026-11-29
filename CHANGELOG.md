@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.4 - 2026-11-29
+
+- The client reuses a claim until 30 seconds before its `exp`, and calls waiting at the same time share one `getToken` call. It used to ask `getToken` again for every write and read, so an app past 30 writes a minute per user ran into the claim route's per-subject limit, and those writes failed with an invalid token. A `401` on a write now asks for a fresh token and sends the same write once more; a second `401` is a refusal. A token without a readable `exp` is still asked for each time.
+
+- A refused write no longer comes back after its rollback. The client restored the snapshot taken when a write started, and with several writes in flight that snapshot could hold another write the server had already refused, which then reappeared; after a server push in the meantime, the refused write was not rolled back at all. A refused write now rolls back at once only when it was the only write in flight, and in every case the client asks for its live queries again, so what it shows is the server's rows with the still-pending writes over them.
+
 ## 0.5.3 - 2026-11-29
 
 - `db.$disconnect()` and `db.$reconnect()` take a client offline and back on purpose. While disconnected the socket is closed, writes apply optimistically and wait in the outbox (they resolve as `queued`), live reads keep their rows and queries opened meanwhile wait; the browser's `online` event does not end it. `$reconnect()` opens a new socket, which resubscribes, rejoins presence rooms and topics, and sends the queued writes in order. For a "work offline" switch, or to show what an app does without a network.

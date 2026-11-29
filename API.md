@@ -149,7 +149,10 @@ Everything in `@tapedb/tapedb/schema`, plus:
 `Client`. Without `getToken` the client asks the development claim route for a
 token, which only `tapedb dev` (or a gated test Worker) serves. Browser clients
 using the default IndexedDB outbox must supply `userId` matching the claim subject
-(`dev-user` in development). Close and recreate clients on account changes;
+(`dev-user` in development). The client reuses a token until 30 seconds before
+its `exp`, and callers waiting at the same time share one `getToken` call; a
+token without a readable `exp` is asked for each time. A `401` on a write asks
+`getToken` for a fresh token and sends the write once more. Close and recreate clients on account changes;
 legacy unscoped queues are retained but never automatically replayed.
 
 `outbox` replaces that default: pass an `Outbox` — or a factory, which is called once and shared with
