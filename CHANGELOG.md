@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A workspace's shards are their own Durable Objects: shard 0 is the workspace id as before, and shard *n* is `<workspace id>.s<n>`, which answers as its workspace and keeps its log and snapshots under `ws/<id>/s/<n>/` in R2. The partition key hash now spreads short keys that differ in one character across every shard; no released version placed rows by the old hash.
+
 - Live queries span shards: when a workspace has more than one shard, the client subscribes a live query on a read-only socket per shard it may touch, sharing one claim, and merges their answers. A query pinned to one key reads that shard alone. Paging a live query across shards with `loadMore` is refused for now.
 
 - `GET /engine/workspaces/<id>/shards` answers a workspace's shard directory, `?shard=<name>` addresses one shard (`unknown_shard` when the directory has no such shard), and `session:ready` carries `shards: { count, epoch }`, for clients that read live queries across shards.

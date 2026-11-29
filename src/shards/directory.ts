@@ -41,9 +41,12 @@ export function controlShard(directory: ShardDirectory): string {
 }
 
 /**
- * FNV-1a over the key's UTF-8 bytes: fast, synchronous and stable across
- * runtimes. Placement needs spread, not secrecy; the hash only ever decides
- * which shard a key lives on.
+ * FNV-1a over the key's UTF-8 bytes, then MurmurHash3's 32-bit finaliser:
+ * fast, synchronous and stable across runtimes. Ranges split the hash space
+ * by its high bits, and FNV-1a alone barely moves them when short keys differ
+ * in their last character ("r0" to "r9" all landed in one quarter), so the
+ * finaliser spreads every input bit over the whole hash. Placement needs
+ * spread, not secrecy; the hash only ever decides which shard a key lives on.
  */
 export function hashKey(key: string): number {
   let hash = 0x811c9dc5;
@@ -51,6 +54,11 @@ export function hashKey(key: string): number {
     hash ^= byte;
     hash = Math.imul(hash, 0x01000193);
   }
+  hash ^= hash >>> 16;
+  hash = Math.imul(hash, 0x85ebca6b);
+  hash ^= hash >>> 13;
+  hash = Math.imul(hash, 0xc2b2ae35);
+  hash ^= hash >>> 16;
   return hash >>> 0;
 }
 

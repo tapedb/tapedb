@@ -44,7 +44,7 @@ import {
   type QueryPageInfo,
   type QueryResult,
 } from "./query-types";
-import { filesPrefix, isWorkspaceId, manifestKey, workspacePrefix } from "./r2-keys";
+import { filesPrefix, isShardName, isWorkspaceId, manifestKey, parseShardName, workspacePrefix } from "./r2-keys";
 import { deleteR2Keys, listAllR2 } from "./r2-list";
 import { WORKSPACE_ROLE_LEVELS } from "../claims";
 import { ENGINE_TABLES, LINKS, NAMESPACES, type AttributeDefinition } from "./registry";
@@ -472,7 +472,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const fence = this.config.vectorize;
     // A room addressed by something that is not a workspace id (a limiter, a
     // move coordinator) has no purge to check, and asking for one would throw.
-    if (fence !== null && isWorkspaceId(ctx.id.name ?? "")) {
+    if (fence !== null && isShardName(ctx.id.name ?? "")) {
       try {
         if (await isVectorPurgeFenced(this.roomEnv.DATA, {
           deployment: this.deploymentName(),
@@ -491,9 +491,9 @@ export class WorkspaceRoom extends DurableObject<Env> {
       }
     }
 
-    if (isWorkspaceId(ctx.id.name ?? "")) {
+    if (isShardName(ctx.id.name ?? "")) {
       try {
-        this.moveState = await readMoveWithRetries(env.DATA, ctx.id.name!);
+        this.moveState = await readMoveWithRetries(env.DATA, this.workspaceId);
       } catch (error) {
         // Whether the workspace moved is unknown, so nothing is served:
         // requests answer 503 and the next one boots again.
@@ -586,7 +586,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const recovery = await recoverWorkspace(
       this.roomEnv.DATA,
       durableObjectRecoverySqlExecutor(this.ctx.storage),
-      this.workspaceId,
+      this.storageId,
       {
         config: this.config,
         // Called between chunks, segments and the parts of a large log
@@ -1095,11 +1095,26 @@ export class WorkspaceRoom extends DurableObject<Env> {
     }
   }
 
+  /**
+   * The workspace this room is a shard of: what claims, rules and messages
+   * name. The control shard is named by it; shard n is `<id>.s<n>` (ADR 0002).
+   */
   private get workspaceId(): string {
-    const name = this.ctx.id.name;
-    if (!name || !isWorkspaceId(name)) {
+    const parsed = parseShardName(this.ctx.id.name ?? "");
+    if (!parsed) {
       throw new Error("Workspace DO must be addressed by a UUID name.");
     }
+    return parsed.workspaceId;
+  }
+
+  /**
+   * Where this shard's durable copy lives in R2: its Durable Object name. The
+   * control shard's is the workspace id, so its log and snapshots stay where
+   * they always were; shard n has its own, under the workspace's prefix.
+   */
+  private get storageId(): string {
+    const name = this.ctx.id.name ?? "";
+    if (!parseShardName(name)) throw new Error("Workspace DO must be addressed by a UUID name.");
     return name;
   }
 
@@ -3436,7 +3451,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       const tick = await durabilityTick(
         this.roomEnv.DATA,
         this.ctx.storage.sql,
-        workspaceId,
+        this.storageId,
         Date.now(),
         { config: this.config }
       );
