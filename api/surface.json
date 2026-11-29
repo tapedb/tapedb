@@ -128,6 +128,17 @@
           "(declaration)": "<F extends Fields = Fields>"
         }
       },
+      "ClaimRefusedError": {
+        "kind": "class",
+        "shape": {
+          "status": "number",
+          "name": "string",
+          "message": "string",
+          "stack": "string | undefined",
+          "cause": "unknown",
+          "(declaration)": "extends Error"
+        }
+      },
       "Client": {
         "kind": "type",
         "shape": "<M extends Models, Q extends SqlQueries = {}> { [K in keyof M & string]: ModelClient<M, FieldsOf<M[K]>>; } & Omit<ClientExtras, \"$export\" | \"$history\" | \"$query\"> & { $query<N extends keyof Q & string>(name: N, ...args: QueryArgs<Q[N]>): Promise<QueryRows<Q[N]>>; readonly clientId: string | undefined; $export(): AsyncIterable<ExportRecord<M>>; $history(target: { model: keyof M & string; id: string }): Promise<HistoryEntry[]>; $across(workspaceIds: string[], options?: AcrossOptions): Across<M>; }"
@@ -249,6 +260,10 @@
           "clear": "(workspaceId?: string) => Promise<void>",
           "(declaration)": "implements Outbox"
         }
+      },
+      "isClaimRefused": {
+        "kind": "function",
+        "shape": "(error: unknown) => boolean"
       },
       "LiveState": {
         "kind": "interface",

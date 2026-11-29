@@ -7,6 +7,7 @@
  */
 
 import { randomUuid } from "./id";
+import { isClaimRefused } from "./claim-refused";
 import { MAX_SOCKET_MESSAGE_BYTES, MAX_SOCKET_PENDING_BYTES, MAX_SOCKET_MESSAGE_PARTS, socketProtocols } from "../socket-protocol";
 import type { ClientMessage, ServerMessage } from "./types";
 
@@ -29,6 +30,11 @@ export interface QuerySocketOptions {
   onMessage: (message: ServerMessage) => void;
   /** Called on every `session:ready`, including reconnects. */
   onSessionReady?: () => void;
+  /**
+   * Called when `getToken` throws a refusal (`isClaimRefused`). The socket
+   * stops reconnecting until an explicit `connect()` or an `online` event.
+   */
+  onClaimRefused?: (error: unknown) => void;
   createWebSocket?: WebSocketFactory;
   minReconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
@@ -172,6 +178,7 @@ export class QuerySocket {
   private readonly onMessage: (message: ServerMessage) => void;
   private readonly topicParts = new TopicParts();
   private readonly onSessionReady: (() => void) | undefined;
+  private readonly onClaimRefused: ((error: unknown) => void) | undefined;
   private readonly createWebSocket: WebSocketFactory;
   private readonly minReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
@@ -192,6 +199,7 @@ export class QuerySocket {
     this.getToken = options.getToken;
     this.onMessage = options.onMessage;
     this.onSessionReady = options.onSessionReady;
+    this.onClaimRefused = options.onClaimRefused;
     this.createWebSocket = options.createWebSocket ?? defaultWebSocketFactory();
     this.minReconnectDelayMs =
       options.minReconnectDelayMs ?? DEFAULT_MIN_RECONNECT_DELAY_MS;
@@ -379,6 +387,15 @@ export class QuerySocket {
       if (!settled) {
         settled = true;
         reject(error);
+      }
+      if (isClaimRefused(error)) {
+        // Asking again gets the same refusal and spends the person's claim
+        // limit; a stale tab retrying every few seconds locked them out of
+        // every other app on the same sign-in. Wait for an explicit connect().
+        this.suspended = true;
+        this.clearRetryTimer();
+        this.onClaimRefused?.(error);
+        return;
       }
       if (!this.manuallyClosed) this.scheduleReconnect();
     }

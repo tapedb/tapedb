@@ -159,6 +159,23 @@ const page = await db.task.findPage({ orderBy: { due: "asc" }, take: 50 });
 // { rows, hasMore, cursor } — pass cursor back as `after`
 ```
 
+`getToken` returns a workspace claim. When your claim route says no (401, not
+signed in; 403, not a member), throw `ClaimRefusedError`, or any error whose
+`status` is 401 or 403. The client then asks once, reports `unauthenticated`
+to live queries, keeps queued writes, and waits for `db.$reconnect()` instead
+of asking again every few seconds:
+
+```ts
+import { ClaimRefusedError } from "@tapedb/tapedb";
+
+const getToken = async () => {
+  const response = await fetch("/_tapedb/claim", { method: "POST", body: JSON.stringify({ workspaceId: workspace }) });
+  if (response.status === 401 || response.status === 403) throw new ClaimRefusedError(response.status);
+  if (!response.ok) throw new Error(`claim ${response.status}`); // retried with backoff
+  return (await response.json()).token;
+};
+```
+
 `findMany` returns every matching row unless you pass `take`; `take` and
 `findPage` sizes have no ceiling. Wide reads run as bounded statements under
 the hood (keyset chunks of 1000 rows, includes hydrated 1000 parents at a

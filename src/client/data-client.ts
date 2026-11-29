@@ -16,6 +16,7 @@ import { createStorageClient, type StorageFetch } from "./storage-client";
 import { createOutbox, indexedDbAvailable, scopedOutboxName, type Outbox } from "./outbox";
 import { applyOptimisticOps, applyQueryDiff, certainMatches } from "./query-cache";
 import { QuerySocket, type WebSocketFactory } from "./socket";
+import { ClaimRefusedError, asClaimRefused } from "./claim-refused";
 import { cloneJson, stableStringify } from "./stable";
 import type {
   DataClient,
@@ -456,10 +457,11 @@ function createDevTokenProvider(apiUrl: string, workspaceId: string) {
       body: JSON.stringify({ workspaceId }),
     });
     if (!response.ok) {
-      throw new Error(
+      const message =
         `tapedb: no getToken provided and the dev claim route returned ${response.status}. ` +
-          `Pass init({ getToken: () => Promise<string> }) for production.`
-      );
+        `Pass init({ getToken: () => Promise<string> }) for production.`;
+      if (response.status === 401 || response.status === 403) throw new ClaimRefusedError(response.status, message);
+      throw new Error(message);
     }
     const body = (await response.json()) as { token?: unknown };
     if (typeof body.token !== "string") {
@@ -512,6 +514,11 @@ function cachedToken(getToken: () => Promise<string>): TokenSource {
           // An invalidate() during the request wins: do not keep what it asked to drop.
           if (started === generation) cached = exp === undefined ? undefined : { token, exp };
           return token;
+        })
+        // A refusal from the app's getToken becomes a ClaimRefusedError here,
+        // so the rest of the client tells it apart from a write the engine refused.
+        .catch((error: unknown) => {
+          throw asClaimRefused(error);
         })
         .finally(() => {
           pending = undefined;
@@ -739,6 +746,12 @@ class DataClientImpl {
       this.clearRetryTimer();
       return { status: "applied", result };
     } catch (error) {
+      if (error instanceof ClaimRefusedError) {
+        // Keep the write queued for when the person can claim again (the next
+        // session:ready flushes it), but do not retry on a timer: every retry
+        // would ask the claim route again and get the same refusal.
+        return { status: "queued" };
+      }
       if (error instanceof AuthScopeError || (isServerError(error) && !isRetryableServerError(error))) {
         try {
           await this.outbox.remove(clientTxId);
@@ -1676,6 +1689,13 @@ class DataClientImpl {
         this.flushTopicQueue();
         void this.flushOutbox();
       },
+      onClaimRefused: (error) => {
+        this.config.getToken?.invalidate();
+        this.failActiveQueries(
+          "unauthenticated",
+          error instanceof Error && error.message ? error.message : "The claim was refused; sign in again to resume."
+        );
+      },
       onMessage: (message) => this.handleServerMessage(message),
     });
 
@@ -2094,7 +2114,7 @@ class DataClientImpl {
         this.pendingOps.delete(entry.clientTxId);
         this.retryAttempt = 0;
       } catch (error) {
-        if (error instanceof AuthScopeError) { this.clearRetryTimer(); return; }
+        if (error instanceof AuthScopeError || error instanceof ClaimRefusedError) { this.clearRetryTimer(); return; }
         if (isServerError(error) && !isRetryableServerError(error)) {
           await this.outbox.remove(entry.clientTxId).catch(() => undefined);
           this.pendingOps.delete(entry.clientTxId);
