@@ -132,13 +132,18 @@ with `replicated_across_shards` (include it from the other model instead).
 Files stay on the control shard with their index. A moved row is not a
 change: webhooks and extensions hear nothing, `/log` skips it, and its audit
 history goes with it (`/history` asks every shard). The new shard's sequence
-starts above the source's, so a row's `updatedSeq` only goes up. A split
-cannot yet carry vector search, files whose rules attach them to rows, or a
-relation between models that are not placed together, and is refused with
+starts above the source's, so a row's `updatedSeq` only goes up. Vector search
+works across shards: the index is the workspace's, vectors stay in it when
+their rows move, and `/search` asks every shard and merges the answers by
+score. Each shard embeds a text query and queries the index itself, so a
+search costs one embedding and one index query per shard; with keyword
+recall and no reranker, the merged order is approximate across shards. A
+split cannot yet carry files whose rules attach them to rows, or a relation
+between models that are not placed together, and is refused with
 `split_unsupported` while a workspace uses one.
 
 Some routes answer for the one shard they reach: `/export`, `/import`,
-`/log`, `/metrics`, `/search` and the `/webhooks` routes. Once a workspace has
+`/log`, `/metrics`, the `/vector` operator routes and the `/webhooks` routes. Once a workspace has
 several shards they are refused with `shard_required` unless the request
 names one with `?shard=<name>`; `GET /shards` lists them. Moving a workspace
 with several shards to another jurisdiction is refused with

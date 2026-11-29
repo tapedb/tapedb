@@ -490,3 +490,37 @@ asking again, or the alarm, finishes it. Before this, the other shards kept
 their rows in SQLite and would have shipped new log segments after the
 erase. Left for step 5: moving a workspace with several shards, and one
 call for `/export` across shards.
+
+**Phase 1, step 4c-3: vector search across shards (2026-11-29).** Vector
+search no longer refuses a split.
+
+- **The index is the workspace's.** A vector's id is derived from the
+  workspace, model, field and row id, not from a shard, so a moved row's
+  vector is already where it should be. The split copies each moved row's
+  `_vector_state` (the digest the provider accepted) to the new shard, which
+  can then match the index's candidates to its rows at once, and whose
+  materialise step drops the upsert its capture trigger queued, because the
+  digest is unchanged. A change still waiting in the source's queue is sent
+  by the new shard instead, since its digest differs.
+- **The source must not delete.** Deleting the moved rows fires the capture
+  trigger, which queues a delete of each vector. The split removes those
+  queue rows, and the rows' state, in the same transaction. A test with that
+  step taken out loses 9 of 16 vectors.
+- **Search.** The Worker reads the `/search` body and sends it to every
+  shard. Each asks the index the same question and answers with the
+  candidates whose rows it holds; a row is on one shard, so the union is
+  the single-shard answer, ordered by score and cut to the limit once.
+  Costs: one embedding call and one index query per shard, where a split
+  workspace should pay one. And with keyword recall but no reranker, the
+  score is a rank fused inside each shard, so the merged order is
+  approximate. Both are for the relay/global-index work to fix, by ranking
+  in one place.
+- **Erasure.** The purge's inventory is read from SQLite, so the control
+  shard now asks every shard for its vector ids (`vectorInventory`), each
+  answering inside its own serialised vector step after the fence stands.
+  A shard that finds the fence at boot waits for that before wiping itself.
+  A test with the fan-out taken out leaves 8 vectors in the index.
+- The `/vector` operator routes stay per shard (`shard_required`).
+
+With this, a split refuses only files whose rules attach them to rows and
+relations between models that are not placed together.

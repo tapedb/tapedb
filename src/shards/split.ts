@@ -29,8 +29,12 @@
  * The new shard counts its sequence from above the source's, so a row's
  * `updatedSeq` only ever goes up.
  *
- * Not yet carried across: files attached to rows, vector search, and
- * relations between rows that are not placed together. A workspace that
+ * The vector index is the workspace's, and a vector's id does not name a
+ * shard, so vectors stay where they are: the new shard takes over each moved
+ * row's index state, and the source forgets it without deleting the vector.
+ *
+ * Not yet carried across: files attached to rows, and relations between
+ * rows that are not placed together. A workspace that
  * uses any of them is refused.
  */
 
@@ -193,6 +197,21 @@ export interface SplitBatch {
    * collide with a later write here.
    */
   readonly floor?: number;
+  /**
+   * What the vector index already holds for rows of this batch (the digest
+   * the provider accepted). With it the new shard can match the index's
+   * candidates to its rows at once, and does not send an unchanged vector again.
+   */
+  readonly vectorState?: ReadonlyArray<SqlRow>;
+}
+
+const hasTable = (sql: SqlExecutor, name: string): boolean => sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, name) !== undefined;
+
+/** The vector index's accepted state for these rows, for the new shard. */
+export function vectorStateOf(sql: SqlExecutor, rows: ReadonlyArray<{ table: string; id: string }>): SqlRow[] {
+  if (!hasTable(sql, "_vector_state")) return [];
+  const models = new Map(Object.entries(NAMESPACES).map(([model, namespace]) => [namespace.table, model]));
+  return rows.flatMap(({ table, id }) => sql.all(`SELECT model, row_id, digest, mutation_id, updated_at FROM "_vector_state" WHERE model = ? AND row_id = ?`, models.get(table) ?? "", id));
 }
 
 /** A moving row is not a change: nothing a write would report is kept for the split's own writes. */
@@ -239,6 +258,13 @@ export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: Sp
       // Recovery replays the rows with capture on, so it is told to forget too.
       log.push({ op: "state:audit-clear" });
       forgetSplitWrites(sql, seq);
+    }
+    if (batch.vectorState?.length && hasTable(sql, "_vector_state")) {
+      // Local bookkeeping, like the rest of the index queue: not logged.
+      for (const state of batch.vectorState) {
+        sql.exec(`INSERT OR REPLACE INTO "_vector_state" (model, row_id, digest, mutation_id, updated_at) VALUES (?, ?, ?, ?, ?)`,
+          String(state.model), String(state.row_id), String(state.digest), state.mutation_id ?? null, Number(state.updated_at));
+      }
     }
     for (const entry of batch.audit ?? []) {
       log.push({ op: "state:audit", entry });
@@ -293,6 +319,14 @@ export function dropRows(sql: SqlExecutor, config: DeploymentConfig, rows: Reado
       sql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, id);
     }
     if (sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_webhook_changes'`)) sql.exec(`DELETE FROM "_webhook_changes" WHERE seq = ?`, seq);
+    // The vectors of moved rows stay in the index, which is the workspace's:
+    // the delete the capture trigger just queued must never be sent, and the
+    // new shard now keeps their state and any change still to send.
+    const models = new Map(Object.entries(NAMESPACES).map(([model, namespace]) => [namespace.table, model]));
+    for (const table of ["_vector_queue", "_vector_state"]) {
+      if (!hasTable(sql, table)) continue;
+      for (const row of rows) sql.exec(`DELETE FROM "${table}" WHERE model = ? AND row_id = ?`, models.get(row.table) ?? "", row.id);
+    }
     log.push({ op: "state:end" });
     log.close();
     forgetCapturedChanges(sql, rows);

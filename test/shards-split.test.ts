@@ -18,6 +18,7 @@ import { readStoredDirectory } from "../src/shards/stored";
 import { colocationProblems, planSplit } from "../src/shards/split";
 import { FakeR2Bucket } from "./fixtures/test-support";
 import { FakeRoomContext } from "./fixtures/room-harness";
+import { MemoryVectorIndex } from "../src/engine/vector-index/memory";
 
 class MockDurableObject {
   constructor(protected ctx: unknown, protected env: unknown) {}
@@ -372,12 +373,75 @@ describe("a moved row is not a change", () => {
   });
 });
 
+describe("vector search across a split", () => {
+  afterEach(() => useStoredDirectorySource());
+
+  test("vectors stay in the workspace's index, search merges every shard, and an erase purges them all", async () => {
+    useStoredDirectorySource();
+    const notes = defineTapeDB({
+      schema: schema({ note: model({ title: t.string(), embedding: t.vector({ dimensions: 3 }).optional() }).access(anyone) }),
+      vectorize: { index: "NOTES_VECTORIZE", model: "note", field: "embedding" },
+    });
+    const index = new MemoryVectorIndex("NOTES_VECTORIZE", 3);
+    const h = harness(notes as never, {}, { vectorIndex: index });
+    const drain = async () => { for (const entry of h.rooms.values()) await entry.room.alarm(); };
+    const ids = Array.from({ length: 16 }, (_, i) => `note-${String(i).padStart(2, "0")}`);
+    for (const [i, id] of ids.entries()) {
+      expect((await h.call("/transact", { txId: crypto.randomUUID(), ops: [{ op: "insert", namespace: "note", id, values: { title: id, embedding: [1, i / 50, 0] } }] })).status).toBe(200);
+    }
+    await drain();
+    expect(index.size).toBe(16);
+    const search = async (body: Record<string, unknown> = {}) => {
+      const response = await h.call("/search", { model: "note", vector: [1, 0, 0], ...body });
+      expect(response.status).toBe(200);
+      return (await response.json()) as { data: { note: Array<{ id: string }> }; search: { scores: Record<string, number>; truncated: boolean } };
+    };
+    const before = await search({ limit: 16 });
+    expect(before.data.note.map((n) => n.id)).toEqual(ids);
+
+    const upserts = index.upsertCalls.length;
+    expect((await h.split()).status).toBe(200);
+    await drain();
+    const moved = h.rooms.get(shardName(WS, 1))!.db.query("SELECT id FROM note ORDER BY id").all() as Array<{ id: string }>;
+    expect(moved.length).toBeGreaterThan(0);
+    expect(moved.length).toBeLessThan(16);
+    // Nothing was deleted from the index, and no unchanged vector was sent again.
+    expect(index.size).toBe(16);
+    expect(index.deleteCalls.flat()).toEqual([]);
+    expect(index.upsertCalls.length).toBe(upserts);
+
+    // A fresh isolate, then the same answer from two shards as from one.
+    useStoredDirectorySource();
+    // (A moved row's updatedSeq went up, so the rows are compared by id and score.)
+    const after = await search({ limit: 16 });
+    expect(after.data.note.map((n) => n.id)).toEqual(ids);
+    expect(after.search.scores).toEqual(before.search.scores);
+    const top = await search({ limit: 5 });
+    expect(top.data.note.map((n) => n.id)).toEqual(ids.slice(0, 5));
+    expect(Object.keys(top.search.scores).sort()).toEqual(ids.slice(0, 5));
+    expect(top.search.truncated).toBe(true);
+
+    // The new shard keeps the index current for the rows it took.
+    const victim = moved[0]!.id;
+    expect((await h.call("/transact", { txId: crypto.randomUUID(), ops: [{ op: "delete", namespace: "note", id: victim }] })).status).toBe(200);
+    await drain();
+    expect(index.size).toBe(15);
+    expect((await search({ limit: 16 })).data.note.map((n) => n.id)).toEqual(ids.filter((id) => id !== victim));
+
+    // Erasing the workspace purges every shard's vectors.
+    expect((await h.call("/", undefined, WORKSPACE_ROLE_LEVELS.OWNER, "DELETE")).status).toBe(200);
+    await drain();
+    expect(index.size).toBe(0);
+  });
+});
+
 describe("erasing a workspace with several shards", () => {
   afterEach(() => useStoredDirectorySource());
 
   test("wipes every shard's rows and objects, and resumes when a shard failed", async () => {
     useStoredDirectorySource();
-    const h = harness();
+    // Defining a deployment installs its schema, and the test before this one defined another.
+    const h = harness(defineTapeDB({ schema: schema({ message: model({ room: t.string(), body: t.string(), n: t.number() }).partitionBy("room").access(anyone) }) }) as never);
     for (let i = 0; i < 30; i++) await h.insert(`z${i}`, `key-${i}`, i);
     expect((await h.split()).status).toBe(200);
     expect((await h.split({ shard: shardName(WS, 1) })).status).toBe(200);

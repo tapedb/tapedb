@@ -1,7 +1,7 @@
 import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
 import { shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
 import { StoreDirectoryError, readStoredDirectoryWithRetries, storeDirectory, type StoreDirectoryErrorCode } from "../shards/stored";
-import { SPLIT_BATCH_ROWS, acceptRows, auditOf, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
+import { SPLIT_BATCH_ROWS, acceptRows, auditOf, vectorStateOf, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
 import { EXTENSION_SCHEME } from "../worker/extensions";
 import { DurableObject } from "cloudflare:workers";
@@ -370,6 +370,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
   /** A split this shard is running or left part-way (src/shards/split.ts); null when none. */
   private splitRecord: SplitRecord | null = null;
   private splitting = false;
+  /** The control shard asked this shard to erase itself (eraseShard). */
+  private eraseAsked = false;
   /** Boot stopped on a storage read that failed; the next request boots again. */
   private bootDeferred = false;
   private readonly roomEnv: Env;
@@ -881,12 +883,15 @@ export class WorkspaceRoom extends DurableObject<Env> {
           model: config.model,
           // Read from SQLite here, before the wipe below: after it there is no
           // workspace to read IDs from, and the inventory in R2 is the record.
-          inventory: () =>
-            vectorIdsInWorkspace(sql, {
-              binding: config.binding,
-              workspaceId: this.workspaceId,
-              config,
-            }),
+          // Every shard's, since the index is the workspace's. Each shard
+          // answers from inside its own serialised vector step, after the
+          // fence above stands: a submission it began earlier has finished
+          // and is in its answer, and none begins afterwards.
+          inventory: async () => {
+            const ids = await vectorIdsInWorkspace(sql, { binding: config.binding, workspaceId: this.workspaceId, config });
+            for (const shard of await this.otherShards(true)) ids.push(...(await this.shardStub(shard).vectorInventory()));
+            return ids;
+          },
         })
       );
       console.log("workspace_vector_purge", {
@@ -906,6 +911,18 @@ export class WorkspaceRoom extends DurableObject<Env> {
       console.error("workspace_vector_purge_failed", { workspaceId: this.workspaceId, error: errorMessage(error) });
       return erasure.status({ binding: config.binding, workspaceId: this.workspaceId }).catch(() => null);
     }
+  }
+
+  /**
+   * Trusted RPC only, from the control shard erasing the workspace: every
+   * vector ID this shard could have written, read in one serialised vector
+   * step so it cannot miss a submission in flight.
+   */
+  async vectorInventory(): Promise<string[]> {
+    const config = this.config.vectorize;
+    if (config === null) return [];
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    return this.serializeVectorStep(() => vectorIdsInWorkspace(sql, { binding: config.binding, workspaceId: this.workspaceId, config }));
   }
 
   /**
@@ -1291,7 +1308,6 @@ export class WorkspaceRoom extends DurableObject<Env> {
 
   /** Why this workspace cannot be split yet, or null. */
   private splitUnsupported(sql: SqlExecutor): string | null {
-    if (this.config.vectorize !== null) return "it uses vector search";
     // Files and their index stay on the control shard, which every file
     // route reaches. A rule that attaches a file to a row reads the row
     // there, and the row may have moved.
@@ -1337,7 +1353,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
         for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
           const batch = movingRows(sql, input.placements, record.at, record.to, cursor);
           if (batch.rows.length > 0) {
-            await target.acceptSplitRows({ source: this.storageId, floor, rows: batch.rows });
+            const ids = batch.rows.map(({ table, row }) => ({ table, id: String(row.id) }));
+            await target.acceptSplitRows({ source: this.storageId, floor, rows: batch.rows, vectorState: vectorStateOf(sql, ids) });
             const audit = this.config.audit ? auditOf(sql, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) }))) : [];
             for (let at = 0; at < audit.length; at += SPLIT_BATCH_ROWS) await target.acceptSplitRows({ source: this.storageId, floor, rows: [], audit: audit.slice(at, at + SPLIT_BATCH_ROWS) });
           }
@@ -3309,6 +3326,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
   async eraseShard(): Promise<void> {
     if (!(await this.bootAgain())) throw new Error("The shard could not read its state from storage.");
     if (this.erased && !this.erasurePending) return;
+    this.eraseAsked = true;
     try {
       await this.eraseNow();
     } catch (error) {
@@ -3329,6 +3347,16 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // No external deletion starts until this local intent is durably stored.
     await Promise.allSettled([...this.activeWork]);
     const sql = this.ctx.storage.sql;
+    // A shard that found the workspace's vector fence at boot must not wipe
+    // itself before the control shard has taken its vector IDs: they are
+    // read from this SQLite. It waits until the control shard asks, or until
+    // the purge's ledger, written after the inventory, exists.
+    const vectors = this.config.vectorize;
+    if (vectors !== null && parseShardName(this.ctx.id.name ?? "")?.shard !== 0 && !this.eraseAsked
+      && sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, ERASING_TABLE).toArray().length === 0
+      && (await this.vectorErasure(vectors).status({ binding: vectors.binding, workspaceId: this.workspaceId }))?.phase === "inventory") {
+      throw new Error("Waiting for the control shard to take this shard's vector inventory.");
+    }
     sql.exec(`CREATE TABLE IF NOT EXISTS "${ERASING_TABLE}" (at INTEGER NOT NULL)`);
     sql.exec(`INSERT INTO "${ERASING_TABLE}" (at) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM "${ERASING_TABLE}")`, Date.now());
     await this.ctx.storage.sync?.();

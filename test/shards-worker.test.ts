@@ -69,10 +69,10 @@ describe("the Worker routes through shards", () => {
 
   test("a request with a streamed body is not sent twice; moved goes back to the client", async () => {
     const { response, asked } = await call([() => movedResponse(1)], {
-      path: "/search",
+      path: "/vector/retry",
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ query: "x" }),
+      body: JSON.stringify({ ids: [] }),
     });
     expect(response.status).toBe(MOVED_STATUS);
     expect(asked).toHaveLength(1);

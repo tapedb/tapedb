@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Vector search works across shards. A split leaves vectors in the workspace's index: the new shard takes over each moved row's index state, the source forgets it without deleting the vector, and unchanged vectors are not sent again. `/search` asks every shard and merges by score (one embedding and one index query per shard; hybrid order without a reranker is approximate across shards). Erasing a workspace purges the vectors of every shard.
+
 - Erasing a workspace erases every shard. `DELETE /engine/workspaces/<id>` has each other shard wipe its rows and its own log and snapshots before the control shard deletes the rest, and a shard that fails stops the erase so that asking again finishes it. Before, a split workspace's other shards kept their rows after an erase.
 
 - A split carries the audit log and works with webhooks and extensions. A moved row is not reported as a change: no webhook or extension event, nothing in `/log`, and no audit entry for the move; the row's audit history moves with it, and `/history` asks every shard. The new shard's sequence starts above the source's, so a row's `updatedSeq` never goes backwards. With several shards, `/export`, `/import`, `/log`, `/metrics`, `/search` and the `/webhooks` routes need `?shard=<name>` (`shard_required`) rather than answering for the control shard alone, and `/move` is refused (`move_across_shards`). `?shard=` no longer answers `unknown_shard` from a Worker isolate that had not yet heard of a split.

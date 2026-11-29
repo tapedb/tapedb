@@ -408,7 +408,47 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
  * answer from the control shard alone would pass for the whole workspace's,
  * so the caller names the shard.
  */
-const PER_SHARD_ROUTES: ReadonlySet<string> = new Set(["/export", "/import", "/log", "/metrics", "/webhooks", "/webhooks/deliveries", "/webhooks/retry", "/search"]);
+const PER_SHARD_ROUTES: ReadonlySet<string> = new Set(["/export", "/import", "/log", "/metrics", "/webhooks", "/webhooks/deliveries", "/webhooks/retry"]);
+
+/**
+ * A vector search across shards. The index is the workspace's, so every
+ * shard asks it the same question and answers with the candidates whose rows
+ * it holds; each row is on one shard, so together they are the answer one
+ * shard would give. Rows are ordered by score and cut to the limit once.
+ * With keyword recall and no reranker the score is a rank fused inside each
+ * shard, so the merged order is approximate across shards.
+ */
+async function searchFetch(env: Env, request: Request, directory: ShardDirectory, body: string): Promise<Response> {
+  const responses = await Promise.all(shardsOf(directory).map((shard) => postTo(env, shard, request, directory, body)));
+  const refused = responses.find((response) => !response.ok);
+  if (refused) {
+    await Promise.all(responses.filter((response) => response !== refused).map((response) => response.body?.cancel()));
+    return refused;
+  }
+  type Answer = { ok?: boolean; data: Record<string, Array<Record<string, unknown>>>; search?: { mode?: string; scores?: Record<string, number>; truncated?: boolean; reranked?: boolean } };
+  const answers = (await Promise.all(responses.map((response) => response.json()))) as Answer[];
+  let limit = 10;
+  try {
+    const asked = (JSON.parse(body) as { limit?: unknown }).limit;
+    if (typeof asked === "number" && Number.isInteger(asked) && asked >= 1) limit = asked;
+  } catch { /* every shard already refused a malformed body */ }
+  const model = Object.keys(answers[0]?.data ?? {})[0] ?? "";
+  const scores: Record<string, number> = {};
+  for (const answer of answers) Object.assign(scores, answer.search?.scores ?? {});
+  const rows = answers.flatMap((answer) => answer.data[model] ?? []).sort((a, b) => (scores[String(b.id)] ?? 0) - (scores[String(a.id)] ?? 0));
+  const kept = rows.slice(0, limit);
+  const first = answers[0]?.search ?? {};
+  return json({
+    ok: true,
+    data: { [model]: kept },
+    search: {
+      ...first,
+      scores: Object.fromEntries(kept.map((row) => [String(row.id), scores[String(row.id)] ?? 0])),
+      truncated: rows.length > limit || answers.some((answer) => answer.search?.truncated === true),
+      ...(first.reranked === undefined ? {} : { reranked: answers.every((answer) => answer.search?.reranked === true) }),
+    },
+  });
+}
 
 /** A row's audit history, from whichever shard holds the row (and so its history). */
 async function historyFetch(env: Env, request: Request, directory: ShardDirectory): Promise<Response> {
@@ -835,10 +875,16 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
         }
       }
 
+      let searchBody: string | undefined;
       const dispatch = async (routed: ShardDirectory): Promise<Response> => {
         if (pinned !== null) return workspaceStub(env, pinned).fetch(stampRequest(forwarded, routed));
         if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
         if (roomPath === "/query" && request.method === "POST") return queryFetch(env, workspaceId, forwarded, readGraph);
+        if (roomPath === "/search" && request.method === "POST") {
+          // Read here, so the search can be sent again after a `moved`, and to every shard.
+          searchBody ??= await forwarded.text();
+          return routed.ranges.length > 1 ? searchFetch(env, forwarded, routed, searchBody) : postTo(env, controlShard(routed), forwarded, routed, searchBody);
+        }
         if (routed.ranges.length > 1) {
           if (roomPath === "/sql") {
             await discardBody(request);
@@ -861,7 +907,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       const epoch = movedEpoch(first);
       if (epoch === null) return first;
       router.invalidate(workspaceId, epoch);
-      if (forwarded.body !== null) return first;
+      if (forwarded.body !== null && searchBody === undefined) return first;
       await first.body?.cancel();
       return dispatch(await router.directory(workspaceId));
     },
