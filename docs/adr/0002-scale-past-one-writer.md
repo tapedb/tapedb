@@ -286,3 +286,16 @@ rows land on two shards is refused with `cross_shard_transaction` until
 phase 2. Step 1 left `Placement` out of `@tapedb/tapedb/schema`, which broke
 declaration output for a consumer's schema file; step 2 exports it and
 `RowAddress`, and runs `verify` (with its package smoke test) before merging.
+
+**Phase 1, step 3a: one-off reads across shards (2026-11-29).** `/query`
+goes to every shard a query may touch, or only to the key's shard when its
+`where` pins the partition key, and the Worker merges the answers: rows
+merge-sorted by the query's order and cut to its limit once, counts added,
+aggregate groups combined (an average from each shard's sum and non-null
+count, which the Worker asks for; a group limit after combining). With one
+shard the request is forwarded unread. Refused with codes until later steps:
+paging with `after` (`paging_across_shards`), an include between models not
+placed together (`include_across_shards`), named SQL (`sql_across_shards`).
+`test/partition-reads.test.ts` checks the merged top N and aggregates against
+one shard holding every row, over randomized data. Live queries across
+shards are step 3b.

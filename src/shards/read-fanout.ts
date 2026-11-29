@@ -1,0 +1,244 @@
+/**
+ * One-off reads across shards (ADR 0002, phase 1, step 3a).
+ *
+ * Shards hold disjoint rows, so a query can go to every shard it might touch
+ * and the answers can be combined: rows merge-sorted by the query's order and
+ * cut to its limit once, counts added, aggregate groups combined. A query
+ * whose top-level `where` pins each model's partition key to one value goes
+ * only to that value's shard.
+ *
+ * Refused until later steps, with a code that says so: paging with `after`
+ * (a cursor is one shard's), and an include between models that are not
+ * placed together (the related rows may be on another shard).
+ */
+
+import { type ShardDirectory, shardForKey, shardsOf } from "./directory";
+
+export interface ReadModel {
+  readonly partitionColumn: string;
+  readonly relations: Readonly<Record<string, { readonly kind: "belongsTo" | "hasMany"; readonly target: string; readonly foreignKey?: string }>>;
+}
+export type ReadGraph = Readonly<Record<string, ReadModel>>;
+
+/** The codes a read across shards is refused with. */
+export type ReadRouteErrorCode = "paging_across_shards" | "include_across_shards" | "sql_across_shards";
+
+export class ReadRouteError extends Error {
+  constructor(readonly code: ReadRouteErrorCode, message: string) {
+    super(message);
+  }
+}
+
+type Node = { $?: Options } & Record<string, unknown>;
+interface Options {
+  where?: Record<string, unknown>;
+  order?: Record<string, "asc" | "desc">;
+  limit?: number;
+  after?: string;
+  count?: boolean;
+  aggregate?: Aggregate;
+}
+interface Aggregate {
+  groupBy?: string[];
+  count?: boolean;
+  countOf?: string[];
+  sum?: string[];
+  avg?: string[];
+  min?: string[];
+  max?: string[];
+  order?: Record<string, "asc" | "desc">;
+  limit?: number;
+}
+interface Group {
+  key: Record<string, unknown>;
+  count?: number;
+  countOf?: Record<string, number>;
+  sum?: Record<string, number | null>;
+  avg?: Record<string, number | null>;
+  min?: Record<string, unknown>;
+  max?: Record<string, unknown>;
+}
+interface PageInfo {
+  limit: number | null;
+  returned: number;
+  hasMore: boolean;
+  nextCursor?: string;
+  count?: number;
+  aggregate?: Group[];
+}
+export interface ShardAnswer {
+  data: Record<string, Record<string, unknown>[]>;
+  pageInfo: Record<string, PageInfo>;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** The shards a query must ask: the pinned key's shard, or every shard. */
+export function shardsForQuery(directory: ShardDirectory, graph: ReadGraph, document: Record<string, Node>): string[] {
+  const shards = new Set<string>();
+  for (const [namespace, node] of Object.entries(document)) {
+    const column = graph[namespace]?.partitionColumn ?? "id";
+    const pinned = node.$?.where?.[column];
+    if (typeof pinned === "string" || (typeof pinned === "number" && Number.isFinite(pinned))) shards.add(shardForKey(directory, String(pinned)));
+    else return shardsOf(directory);
+  }
+  return shards.size === 0 ? shardsOf(directory) : [...shards];
+}
+
+/**
+ * Refuses what a merge cannot answer correctly. Two models are placed
+ * together when one is partitioned by its relation to the other and the
+ * other is placed by its id: then every related row is on the same shard.
+ */
+export function checkReadAcrossShards(graph: ReadGraph, document: Record<string, Node>): void {
+  const walk = (namespace: string, node: Node, top: boolean) => {
+    if (top && node.$?.after !== undefined) {
+      throw new ReadRouteError("paging_across_shards", `Paging "${namespace}" with a cursor reads one shard's order; until paging across shards ships, filter on ${namespace}'s partition key so the page comes from one shard.`);
+    }
+    for (const [label, child] of Object.entries(node)) {
+      if (label === "$" || !isRecord(child)) continue;
+      const model = graph[namespace];
+      const relation = model?.relations[label];
+      if (!model || !relation) continue;
+      const target = graph[relation.target];
+      const together =
+        relation.kind === "belongsTo"
+          ? model.partitionColumn === relation.foreignKey && target?.partitionColumn === "id"
+          : target?.partitionColumn === relation.foreignKey && model.partitionColumn === "id";
+      if (!together) {
+        throw new ReadRouteError("include_across_shards", `"${namespace}.${label}" includes ${relation.target} rows that may live on other shards. Partition ${relation.kind === "belongsTo" ? namespace : relation.target} by the relation so they live together, or read them separately.`);
+      }
+      walk(relation.target, child as Node, false);
+    }
+  };
+  for (const [namespace, node] of Object.entries(document)) walk(namespace, node, true);
+}
+
+/**
+ * The document each shard runs. An average cannot be combined from averages,
+ * so each shard also reports the sum and the non-null count it came from; a
+ * group limit applies after the groups are combined, so the shards return
+ * all their groups.
+ */
+export function shardDocument(document: Record<string, Node>): Record<string, Node> {
+  const out: Record<string, Node> = {};
+  for (const [namespace, node] of Object.entries(document)) {
+    const aggregate = node.$?.aggregate;
+    if (!aggregate) {
+      out[namespace] = node;
+      continue;
+    }
+    const avg = aggregate.avg ?? [];
+    const { limit: _limit, ...rest } = aggregate;
+    out[namespace] = {
+      ...node,
+      $: {
+        ...node.$,
+        aggregate: {
+          ...rest,
+          ...(avg.length > 0 ? { sum: union(aggregate.sum, avg), countOf: union(aggregate.countOf, avg) } : {}),
+        },
+      },
+    };
+  }
+  return out;
+}
+
+const union = (a: string[] | undefined, b: string[]) => [...new Set([...(a ?? []), ...b])];
+
+/** Combines the shards' answers to `document` into the one answer a single shard would give. */
+export function mergeAnswers(document: Record<string, Node>, answers: ShardAnswer[]): ShardAnswer {
+  const data: ShardAnswer["data"] = {};
+  const pageInfo: ShardAnswer["pageInfo"] = {};
+  for (const [namespace, node] of Object.entries(document)) {
+    const options = node.$ ?? {};
+    const infos = answers.map((answer) => answer.pageInfo[namespace]).filter((info): info is PageInfo => info !== undefined);
+    let rows = answers.flatMap((answer) => answer.data[namespace] ?? []);
+    if (options.order) rows = sortRows(rows, options.order);
+    const limit = typeof options.limit === "number" ? options.limit : null;
+    const cut = limit !== null && limit > 0 && rows.length > limit;
+    if (cut) rows = rows.slice(0, limit!);
+    data[namespace] = rows;
+    const info: PageInfo = {
+      limit,
+      returned: rows.length,
+      // A shard with more, or rows cut here: there is more. No cursor: one
+      // shard's cursor does not page the merged order.
+      hasMore: cut || infos.some((i) => i.hasMore),
+    };
+    if (options.count) info.count = infos.reduce((total, i) => total + (i.count ?? 0), 0);
+    if (options.aggregate) info.aggregate = mergeGroups(options.aggregate, infos.flatMap((i) => i.aggregate ?? []));
+    pageInfo[namespace] = info;
+  }
+  return { data, pageInfo };
+}
+
+function mergeGroups(spec: Aggregate, groups: Group[]): Group[] {
+  const byKey = new Map<string, { key: Record<string, unknown>; parts: Group[] }>();
+  for (const group of groups) {
+    const id = JSON.stringify(Object.keys(group.key).sort().map((k) => [k, group.key[k]]));
+    const entry = byKey.get(id) ?? { key: group.key, parts: [] };
+    entry.parts.push(group);
+    byKey.set(id, entry);
+  }
+  const merged: Group[] = [...byKey.values()].map(({ key, parts }) => {
+    const out: Group = { key };
+    if (spec.count) out.count = parts.reduce((t, p) => t + (p.count ?? 0), 0);
+    const countOf = (field: string) => parts.reduce((t, p) => t + (p.countOf?.[field] ?? 0), 0);
+    const sum = (field: string) => {
+      const present = parts.map((p) => p.sum?.[field]).filter((v): v is number => typeof v === "number");
+      return present.length === 0 ? null : present.reduce((t, v) => t + v, 0);
+    };
+    if (spec.countOf?.length) out.countOf = Object.fromEntries(spec.countOf.map((f) => [f, countOf(f)]));
+    if (spec.sum?.length) out.sum = Object.fromEntries(spec.sum.map((f) => [f, sum(f)]));
+    if (spec.avg?.length) {
+      out.avg = Object.fromEntries(spec.avg.map((f) => {
+        const total = sum(f);
+        const n = countOf(f);
+        return [f, total === null || n === 0 ? null : total / n];
+      }));
+    }
+    if (spec.min?.length) out.min = Object.fromEntries(spec.min.map((f) => [f, extreme(parts.map((p) => p.min?.[f]), -1)]));
+    if (spec.max?.length) out.max = Object.fromEntries(spec.max.map((f) => [f, extreme(parts.map((p) => p.max?.[f]), 1)]));
+    return out;
+  });
+  const keys = spec.groupBy ?? [];
+  const order = spec.order ?? Object.fromEntries(keys.map((k) => [k, "asc" as const]));
+  const sorted = merged.sort((a, b) => compareBy(a.key, b.key, order));
+  return typeof spec.limit === "number" ? sorted.slice(0, spec.limit) : sorted;
+}
+
+/** The smallest (sign -1) or largest (sign 1) value; nulls are not values. */
+function extreme(values: unknown[], sign: 1 | -1): unknown {
+  let best: unknown = null;
+  for (const value of values) {
+    if (value === null || value === undefined) continue;
+    if (best === null || compareValues(value, best) * sign > 0) best = value;
+  }
+  return best;
+}
+
+export function sortRows(rows: Record<string, unknown>[], order: Record<string, "asc" | "desc">): Record<string, unknown>[] {
+  return [...rows].sort((a, b) => compareBy(a, b, order) || compareValues(a.id, b.id));
+}
+
+function compareBy(a: Record<string, unknown>, b: Record<string, unknown>, order: Record<string, "asc" | "desc">): number {
+  for (const [field, direction] of Object.entries(order)) {
+    const result = compareValues(a[field], b[field]);
+    if (result !== 0) return direction === "desc" ? -result : result;
+  }
+  return 0;
+}
+
+/** SQLite's order: null first, then numbers (booleans as 0 and 1), then text. */
+function compareValues(a: unknown, b: unknown): number {
+  const rank = (v: unknown) => (v === null || v === undefined ? 0 : typeof v === "number" || typeof v === "boolean" ? 1 : 2);
+  const ra = rank(a);
+  const rb = rank(b);
+  if (ra !== rb) return ra - rb;
+  if (ra === 0) return 0;
+  if (ra === 1) return Number(a) - Number(b);
+  const sa = String(a);
+  const sb = String(b);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}

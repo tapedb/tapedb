@@ -111,6 +111,12 @@ placement changes no result; until multi-shard transactions ship, a
 transaction whose rows land on more than one shard is refused with
 `cross_shard_transaction`.
 
+Reads span shards on their own: the Worker asks every shard a query may
+touch, or only the key's shard when `where` pins the partition key, and merges
+the answers (ordered rows cut to the limit, counts, aggregate groups). Until
+later steps a read across shards cannot page with a cursor, include models
+that are not placed together, or run a named SQL query.
+
 ### Vectors
 
 `t.vector({ dimensions })` is an embedding: a fixed-length list of numbers.
@@ -1470,6 +1476,7 @@ usually handles:
 | `moved` | 421 | the rows moved to another shard; the Worker asks again once when it can, and the client retries a write. Socket close code 4421 means the same |
 | `cross_shard_transaction` | 409 | a transaction's rows land on more than one shard; keep them together with `partitionBy`, or write them separately |
 | `partition_key_missing`, `partition_key_immutable` | 400 | a write to a partitioned model without its key, or one changing it |
+| `paging_across_shards`, `include_across_shards`, `sql_across_shards` | 409 | a read the Worker cannot yet answer across shards: a cursor page, an include between models not placed together, or a named SQL query. Filter on the partition key, or place the models together |
 
 Socket refusals use their own codes rather than a status: `presence_denied`,
 `presence_rooms_exceeded`, `presence_state_too_large` and
