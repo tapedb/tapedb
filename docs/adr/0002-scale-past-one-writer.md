@@ -275,3 +275,14 @@ not a string or number, or a relation to a parent not placed by its id.
 Nothing routes by it yet. The example above was corrected: the first draft
 partitioned sections by event and seats by section, which would have put
 seats on different shards from their sections.
+
+**Phase 1, step 2: writes carry their key (2026-11-29).** Single-row writes to
+a partitioned model name the key in `where` (create takes it from `data`), the
+client puts it on the op as `key`, and the client and the Worker refuse a
+write that would change it. The Worker routes `/transact` by the ops' keys
+once a workspace has more than one shard, reading the body only then; with
+one shard the request is forwarded unread, as before. A transaction whose
+rows land on two shards is refused with `cross_shard_transaction` until
+phase 2. Step 1 left `Placement` out of `@tapedb/tapedb/schema`, which broke
+declaration output for a consumer's schema file; step 2 exports it and
+`RowAddress`, and runs `verify` (with its package smoke test) before merging.

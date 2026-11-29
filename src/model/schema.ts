@@ -286,6 +286,13 @@ export type Row<F> = { id: string; createdAt: number; updatedAt: number; $erased
   [K in BelongsToKeys<F> as `${K}Id`]: ForeignKeyOf<F[K]>;
 };
 
+/**
+ * The row a single-row write addresses: its id, and for a model with
+ * `partitionBy` its partition key too (ADR 0002), so the write goes straight
+ * to the shard that holds it. The key is the field, or `<relation>Id`.
+ */
+export type RowAddress<F> = { id: string } & Partial<Omit<Row<F>, "id" | "createdAt" | "updatedAt" | "$erased">>;
+
 /** Fields filterable and sortable: scalars except json, vectors, foreign keys and `id`. */
 export type FilterKeys<F> =
   | "id"

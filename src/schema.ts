@@ -332,6 +332,7 @@ export type {
   ModelOptions,
   Placement,
   PartitionKey,
+  RowAddress,
   SchemaExtension,
   ExtensionModels,
   Access,

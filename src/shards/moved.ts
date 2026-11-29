@@ -9,7 +9,9 @@
  */
 
 export const MOVED_STATUS = 421;
-export const MOVED_CODE = "moved";
+/** The code of a `moved` answer. */
+export type MovedErrorCode = "moved";
+export const MOVED_CODE: MovedErrorCode = "moved";
 export const MOVED_CLOSE_CODE = 4421;
 export const MOVED_EPOCH_HEADER = "x-tapedb-moved-epoch";
 
