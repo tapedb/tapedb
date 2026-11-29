@@ -369,3 +369,42 @@ one until a newer stamp reaches it, and until then a Worker that still
 assumes one shard is served by it. So the split (4b) must call
 `reloadShardDirectory()` on every shard, and close their sockets with 4421,
 after it stores the directory and before it unfreezes writes.
+
+**Phase 1, step 4b: splitting a shard (2026-11-29).** `POST
+/engine/workspaces/<id>/shards/split` (owner) with `{ shard?, at? }` splits a
+shard's range at `at`, the middle by default, and gives the upper part to
+`<id>.s<n>`, the next unused shard number (`src/shards/split.ts`). The source
+shard runs the split and records its state in `_tapedb_split`, so a split
+that stopped part-way resumes when asked again:
+
+- **Copying.** Writes answer 503 `shard_splitting`, which clients retry; reads
+  go on. Rows whose partition key hashes into the moving range are copied,
+  parents first, in batches of 500, and so is every write receipt. The new
+  shard stores each batch as one logged transaction of raw stored rows
+  (`state:row`), with its own sequence. So its recovery from R2 rebuilds them,
+  and a write retried after the split is answered `deduped` there. Until the
+  directory names it, the new shard answers `moved` to every request.
+- **Published.** The directory is stored with the next epoch (failing if it
+  changed meanwhile). Every shard reads it, and the source closes its
+  sockets with 4421. Until the moved rows are deleted from the source, it
+  answers everything 503, so no read sees a row on two shards.
+- **Done.** The deletes are one logged transaction of `state:delete` ops.
+
+The Worker refuses the split with `split_unsupported` when a relation joins
+models not placed together, because a foreign key cannot cross shards. The
+shard refuses it when the workspace uses anything else a split cannot carry:
+personal fields, files, vector search, webhooks or extensions, the audit log,
+or auth profiles. Those are 4c. A test splits real rooms three times and
+checks that every row is on the shard owning its key. It also checks that
+merged reads count every row, that a retried write dedupes on the new
+shard, and that a split interrupted mid-copy publishes nothing and resumes.
+Finally, it wipes the new shard's storage and rebuilds it from its own log.
+
+This step also found that 4a-1's shard manifests could not be read back:
+the manifest check wanted a workspace id, not a shard name. Recovery of a
+shard other than the control shard would have failed. The check now takes
+any shard name.
+
+Not yet: the copy is proportional to the shard's rows and holds writes for
+its length. A split taken from the tape instead, with writes held only for
+the tail, is the online split of phase 3.

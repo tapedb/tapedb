@@ -1,6 +1,7 @@
-import { SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
-import { shardsOf, type ShardDirectory } from "../shards/directory";
-import { readStoredDirectoryWithRetries } from "../shards/stored";
+import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
+import { shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
+import { StoreDirectoryError, readStoredDirectoryWithRetries, storeDirectory, type StoreDirectoryErrorCode } from "../shards/stored";
+import { acceptRows, dropRows, movingRows, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
 import { analyzeQuery, runQuery, SqlQueryError, type QueryAnalysis, type SqlQueryStorage } from "./sql-query";
 import { EXTENSION_SCHEME } from "../worker/extensions";
 import { DurableObject } from "cloudflare:workers";
@@ -366,6 +367,9 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * workspace never split. Requests routed by an older one are fenced.
    */
   private shardDirectory: ShardDirectory | null = null;
+  /** A split this shard is running or left part-way (src/shards/split.ts); null when none. */
+  private splitRecord: SplitRecord | null = null;
+  private splitting = false;
   /** Boot stopped on a storage read that failed; the next request boots again. */
   private bootDeferred = false;
   private readonly roomEnv: Env;
@@ -525,6 +529,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     dropWebhookCapture(durableObjectSqlExecutor(ctx.storage));
     dropVectorCapture(durableObjectSqlExecutor(ctx.storage));
     await this.applyMigrations();
+    this.splitRecord = readSplit(durableObjectSqlExecutor(ctx.storage));
     syncAuditCapture(durableObjectSqlExecutor(ctx.storage), this.config.audit);
     if (hasPersonalFields()) {
       this.personal = new PersonalRuntime(env, this.workspaceId);
@@ -1231,6 +1236,15 @@ export class WorkspaceRoom extends DurableObject<Env> {
       await discardBody(request);
       return fenced;
     }
+    if (this.splitRecord?.state === "published") {
+      // The directory gave part of this shard's rows to another, and they are
+      // still here until the split deletes them: answering now could show a
+      // row twice. That takes moments; clients retry a 503.
+      await discardBody(request);
+      const response = apiError(503, "shard_splitting", "This shard is finishing a split. Retry shortly.");
+      response.headers.set("retry-after", "1");
+      return response;
+    }
     if (this.recovering) {
       // Serving a partly restored workspace would show data as missing that
       // is only not restored yet.
@@ -1266,6 +1280,128 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (routed && routed.epoch < epoch) return movedResponse(epoch);
     if (parsed.shard > 0 && !(this.shardDirectory && shardsOf(this.shardDirectory).includes(name))) return movedResponse(epoch);
     return null;
+  }
+
+  /** Another shard of this workspace, in this deployment's jurisdiction. */
+  private shardStub(name: string): DurableObjectStub<WorkspaceRoom> {
+    let ns = this.roomEnv.WORKSPACE;
+    if (this.roomEnv.TAPEDB_JURISDICTION) ns = ns.jurisdiction(this.roomEnv.TAPEDB_JURISDICTION as DurableObjectJurisdiction);
+    return ns.get(ns.idFromName(name)) as unknown as DurableObjectStub<WorkspaceRoom>;
+  }
+
+  /** Why this workspace cannot be split yet, or null. */
+  private splitUnsupported(sql: SqlExecutor): string | null {
+    if (hasPersonalFields()) return "it has personal fields";
+    if (this.config.vectorize !== null) return "it uses vector search";
+    if (this.config.webhooks.length > 0 || this.config.extensionHandlers.size > 0) return "it has webhooks or extensions";
+    if (this.config.audit) return "it records an audit log";
+    if (findNamespace("$users")) return "it mirrors auth profiles";
+    if ((sql.one<{ n: number }>(`SELECT COUNT(*) AS n FROM "${ENGINE_TABLES.files}"`)?.n ?? 0) > 0) return "it has files";
+    return null;
+  }
+
+  /**
+   * Trusted RPC only: splits this shard's range and gives its upper part to a
+   * new shard (src/shards/split.ts). Asked again after it stopped part-way,
+   * it resumes. Answers rather than throws, since an RPC error loses its code.
+   */
+  async splitShard(input: { at?: number; placements: SplitPlacements }): Promise<
+    { ok: true; directory: ShardDirectory; shard: string; moved: number } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string }
+  > {
+    if (!(await this.bootAgain())) return { ok: false, code: "shard_splitting", message: "The shard could not read its state from storage. Retry shortly." };
+    if (this.splitting) return { ok: false, code: "split_conflict", message: "A split of this shard is already running." };
+    this.splitting = true;
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    try {
+      let record = readSplit(sql);
+      if (record === null) {
+        const unsupported = this.splitUnsupported(sql);
+        if (unsupported) return { ok: false, code: "split_unsupported", message: `This workspace cannot be split yet: ${unsupported}.` };
+      }
+      let stored = await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId);
+      const current = stored?.directory ?? singleShardDirectory(this.workspaceId);
+      if (record === null) {
+        const plan = planSplit(current, this.storageId, input.at);
+        record = { state: "copying", target: plan.target, from: plan.from, to: plan.to, at: plan.at };
+        writeSplit(sql, record);
+        this.splitRecord = record;
+      }
+      const target = this.shardStub(record.target);
+      let moved = 0;
+      if (record.state === "copying") {
+        // Copied from the start on every attempt: the source takes no writes
+        // while copying, and the new shard replaces what it already holds.
+        for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
+          const batch = movingRows(sql, input.placements, record.at, record.to, cursor);
+          if (batch.rows.length > 0) await target.acceptSplitRows({ source: this.storageId, rows: batch.rows });
+          moved += batch.rows.length;
+          cursor = batch.next;
+        }
+        for (let after = ""; ;) {
+          const receipts = receiptBatch(sql, after);
+          if (receipts.length === 0) break;
+          await target.acceptSplitRows({ source: this.storageId, rows: [], receipts });
+          after = receipts[receipts.length - 1]!.id;
+        }
+        const plan = planSplit(current, this.storageId, record.at);
+        if (plan.target !== record.target || plan.from !== record.from || plan.to !== record.to) {
+          return { ok: false, code: "split_conflict", message: "The shard directory changed while this split copied rows; nothing was published. Ask again to start over." };
+        }
+        try {
+          stored = await storeDirectory(this.roomEnv.DATA, plan.next, stored);
+        } catch (error) {
+          if (error instanceof StoreDirectoryError) return { ok: false, code: error.code, message: error.message };
+          throw error;
+        }
+        record = { ...record, state: "published", epoch: plan.next.epoch };
+        writeSplit(sql, record);
+        this.splitRecord = record;
+      }
+
+      // Published: every shard reads the directory, and this one's sockets
+      // reconnect through it, before the moved rows leave this shard.
+      await this.reloadShardDirectory();
+      const directory = this.shardDirectory ?? current;
+      for (const shard of shardsOf(directory)) {
+        if (shard !== this.storageId) await this.shardStub(shard).reloadShardDirectory();
+      }
+      for (const socket of this.ctx.getWebSockets()) {
+        try { socket.close(MOVED_CLOSE_CODE, "This shard split; reconnect."); } catch { /* already closing */ }
+      }
+      let dropped = 0;
+      for (let cursor: { table: number; after: string } | null = { table: 0, after: "" }; cursor;) {
+        const batch = movingRows(sql, input.placements, record.at, record.to, cursor);
+        dropRows(sql, this.config, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) })));
+        dropped += batch.rows.length;
+        cursor = batch.next;
+      }
+      writeSplit(sql, null);
+      this.splitRecord = null;
+      this.subscriptionResults.clear();
+      this.scheduleInvalidation(Object.keys(NAMESPACES));
+      await this.scheduleNextDurabilityAlarm(Date.now());
+      return { ok: true, directory, shard: record.target, moved: Math.max(moved, dropped) };
+    } catch (error) {
+      if (error instanceof SplitError) return { ok: false, code: error.code, message: error.message };
+      throw error;
+    } finally {
+      this.splitting = false;
+    }
+  }
+
+  /**
+   * Trusted RPC only, from the shard splitting into this one: stores a batch
+   * of its rows or receipts. Refused once this shard is in the directory,
+   * since then it owns those rows and serves writes to them.
+   */
+  async acceptSplitRows(batch: { source: string; rows: Array<{ table: string; row: SqlRow }>; receipts?: Array<{ id: string; ops_hash: SqlValue; at: SqlValue }> }): Promise<number> {
+    if (!(await this.bootAgain())) throw new Error("The shard could not read its state from storage.");
+    const name = this.storageId;
+    if (parseShardName(batch.source)?.workspaceId !== this.workspaceId) throw new Error("Rows can only come from a shard of this workspace.");
+    if (this.shardDirectory && shardsOf(this.shardDirectory).includes(name)) throw new Error(`${name} is already in the directory; it takes no more copied rows.`);
+    const seq = acceptRows(durableObjectSqlExecutor(this.ctx.storage), this.config, batch);
+    await this.scheduleNextDurabilityAlarm(Date.now());
+    return seq;
   }
 
   /**
@@ -1377,6 +1513,12 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (this.moveState?.state === "frozen" &&
       !(request.method === "GET" || url.pathname === "/query" || url.pathname === "/sql" || url.pathname === "/files/authorize")) {
       return apiError(409, "workspace_moving", "Writes resume after this workspace finishes moving.");
+    }
+    if (this.splitRecord !== null &&
+      !(request.method === "GET" || url.pathname === "/query" || url.pathname === "/sql" || url.pathname === "/files/authorize")) {
+      const response = apiError(503, "shard_splitting", "This shard is copying rows to a new shard; writes resume when it is done. Retry shortly.");
+      response.headers.set("retry-after", "2");
+      return response;
     }
 
     if (url.pathname.startsWith("/storage/")) {

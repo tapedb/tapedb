@@ -1,0 +1,224 @@
+/**
+ * Splitting a shard (ADR 0002, phase 1, step 4b).
+ *
+ * A split hands the upper part of one shard's hash range to a new shard. The
+ * source shard runs it, one step at a time, keeping where it got to in
+ * `_tapedb_split` so a split that stopped part-way resumes when it is asked
+ * again:
+ *
+ * 1. `copying`: writes to the source answer 503 and are retried by clients,
+ *    while rows whose partition key hashes into the moving range, and every
+ *    write receipt, are copied to the new shard in batches. The new shard is
+ *    in no directory yet, so it answers `moved` to every request.
+ * 2. `published`: the new directory is stored with the next epoch, every
+ *    shard reads it, and the source closes its sockets as moved. Until the
+ *    moved rows are gone from the source it answers every request 503, so no
+ *    read sees a row on both shards.
+ * 3. The source deletes the moved rows and the split ends.
+ *
+ * Every change on either side is a transaction in its shard's log, as raw
+ * stored rows (`state:row`, `state:delete`), so recovery from R2 rebuilds it.
+ *
+ * Not yet carried across (step 4c): personal fields, files, vector search,
+ * webhooks and extensions, the audit log, and relations between rows that are
+ * not placed together. A workspace that uses any of them is refused.
+ */
+
+import { appendLogEntry } from "../engine/tx-pipeline";
+import { LogWriter } from "../engine/tx-log";
+import { opsHash } from "../engine/tx-hash";
+import { NAMESPACES, toSnakeCase } from "../engine/registry";
+import type { DeploymentConfig } from "../engine/config";
+import type { SqlExecutor, SqlRow, SqlValue } from "../engine/tx-sql";
+import { parseShardName, shardName } from "../engine/r2-keys";
+import { HASH_SPACE, type ShardDirectory, hashKey, shardsOf } from "./directory";
+import type { ReadGraph } from "./read-fanout";
+
+export type SplitErrorCode = "split_unsupported" | "invalid_split" | "split_conflict" | "shard_splitting";
+
+export class SplitError extends Error {
+  constructor(readonly code: SplitErrorCode, message: string) {
+    super(message);
+    this.name = "SplitError";
+  }
+}
+
+/** Rows read from the source per pass, and sent to the new shard per call. */
+export const SPLIT_BATCH_ROWS = 500;
+
+export const SPLIT_TABLE = "_tapedb_split";
+
+export interface SplitRecord {
+  readonly state: "copying" | "published";
+  readonly target: string;
+  /** The source's range before the split: [from, to). */
+  readonly from: number;
+  readonly to: number;
+  /** The first hash the new shard owns. */
+  readonly at: number;
+  /** The directory stored at `published`. */
+  readonly epoch?: number;
+}
+
+/** Each model's partition column, by model name: what the Worker routes by. */
+export type SplitPlacements = Readonly<Record<string, string>>;
+
+/**
+ * Why rows of this schema cannot be split yet: a relation between rows that
+ * may land on different shards. A child is placed with its parent only when
+ * it is partitioned by that relation and the parent is placed by its id.
+ */
+export function colocationProblems(graph: ReadGraph): string[] {
+  const problems: string[] = [];
+  for (const [name, model] of Object.entries(graph)) {
+    for (const [label, relation] of Object.entries(model.relations)) {
+      if (relation.kind !== "belongsTo") continue;
+      const target = graph[relation.target];
+      if (model.partitionColumn === relation.foreignKey && target?.partitionColumn === "id") continue;
+      problems.push(`${name}.${label} links to ${relation.target} rows that may live on another shard; partition ${name} by ${label} to keep them together`);
+    }
+  }
+  return problems;
+}
+
+/** What a split of `shard` at `at` would do: its range, the new shard and the next directory. */
+export function planSplit(directory: ShardDirectory, shard: string, at?: number): { from: number; to: number; at: number; target: string; next: ShardDirectory } {
+  const index = directory.ranges.findIndex((range) => range.shard === shard);
+  if (index < 0) throw new SplitError("invalid_split", `"${shard}" is not a shard of this workspace.`);
+  if (directory.ranges.filter((range) => range.shard === shard).length > 1) throw new SplitError("invalid_split", `"${shard}" owns more than one range; split one of them by naming its start with "at".`);
+  const from = directory.ranges[index]!.from;
+  const to = directory.ranges[index + 1]?.from ?? HASH_SPACE;
+  const point = at ?? from + Math.floor((to - from) / 2);
+  if (!Number.isInteger(point) || point <= from || point >= to) throw new SplitError("invalid_split", `"at" must be a hash inside ${shard}'s range, above ${from} and below ${to}.`);
+  const used = shardsOf(directory).map((name) => parseShardName(name)?.shard ?? 0);
+  const target = shardName(directory.workspaceId, Math.max(0, ...used) + 1);
+  const ranges = [...directory.ranges];
+  ranges.splice(index + 1, 0, { from: point, shard: target });
+  return { from, to, at: point, target, next: { workspaceId: directory.workspaceId, epoch: directory.epoch + 1, ranges } };
+}
+
+export function readSplit(sql: SqlExecutor): SplitRecord | null {
+  // Created by the first split only, so a shard that never split has no such table.
+  if (!sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, SPLIT_TABLE)) return null;
+  const row = sql.one<{ data: string }>(`SELECT data FROM "${SPLIT_TABLE}" WHERE id = 1`);
+  return row ? (JSON.parse(row.data) as SplitRecord) : null;
+}
+
+export function writeSplit(sql: SqlExecutor, record: SplitRecord | null): void {
+  sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_TABLE}" (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL)`);
+  if (record === null) sql.exec(`DELETE FROM "${SPLIT_TABLE}"`);
+  else sql.exec(`INSERT OR REPLACE INTO "${SPLIT_TABLE}" (id, data) VALUES (1, ?)`, JSON.stringify(record));
+}
+
+/** Tables in an order where a parent comes before the rows that reference it. */
+function parentFirst(): Array<{ model: string; table: string }> {
+  const remaining = Object.entries(NAMESPACES).map(([model, namespace]) => ({ model, table: namespace.table, refs: Object.values(namespace.attributes).map((a) => a.references?.table).filter((t): t is string => !!t && t !== namespace.table) }));
+  const done = new Set<string>();
+  const order: Array<{ model: string; table: string }> = [];
+  while (remaining.length > 0) {
+    let ready = remaining.filter((entry) => entry.refs.every((ref) => done.has(ref) || !remaining.some((other) => other.table === ref)));
+    if (ready.length === 0) ready = [...remaining];
+    for (const entry of ready) {
+      order.push({ model: entry.model, table: entry.table });
+      done.add(entry.table);
+      remaining.splice(remaining.indexOf(entry), 1);
+    }
+  }
+  return order;
+}
+
+export interface MovingBatch {
+  readonly rows: Array<{ table: string; row: SqlRow }>;
+  /** Where the next batch starts: a table index and the last id read in it, or null when done. */
+  readonly next: { table: number; after: string } | null;
+}
+
+/**
+ * The next batch of rows whose partition key hashes into [at, to), parents
+ * first. Reads up to `SPLIT_BATCH_ROWS` rows per call, moving or not.
+ */
+export function movingRows(sql: SqlExecutor, placements: SplitPlacements, at: number, to: number, cursor: { table: number; after: string }): MovingBatch {
+  const tables = parentFirst();
+  const rows: Array<{ table: string; row: SqlRow }> = [];
+  for (let index = cursor.table; index < tables.length; index += 1) {
+    const { model, table } = tables[index]!;
+    const column = toSnakeCase(placements[model] ?? "id");
+    const after = index === cursor.table ? cursor.after : "";
+    const read = sql.all(`SELECT * FROM "${table}" WHERE id > ? ORDER BY id LIMIT ?`, after, SPLIT_BATCH_ROWS);
+    for (const row of read) {
+      const key = row[column];
+      if (key === null || key === undefined) continue;
+      const hash = hashKey(String(key));
+      if (hash >= at && hash < to) rows.push({ table, row });
+    }
+    if (read.length === SPLIT_BATCH_ROWS) return { rows, next: { table: index, after: String(read[read.length - 1]!.id) } };
+    if (rows.length >= SPLIT_BATCH_ROWS) return { rows, next: { table: index + 1, after: "" } };
+  }
+  return { rows, next: null };
+}
+
+/** A batch of receipts, by id, after `after`. */
+export function receiptBatch(sql: SqlExecutor, after: string): Array<{ id: string; ops_hash: SqlValue; at: SqlValue }> {
+  return sql.all<{ id: string; ops_hash: SqlValue; at: SqlValue }>(`SELECT id, ops_hash, at FROM "_tx_receipts" WHERE id > ? ORDER BY id LIMIT ?`, after, SPLIT_BATCH_ROWS);
+}
+
+/**
+ * On the new shard: stores copied rows and receipts as one logged
+ * transaction. Rows take this transaction's sequence, so the new shard's
+ * subscriptions and history count from its own log; a receipt points at it
+ * too, so a retried write is recognised here and answered with a sequence
+ * this shard has reached. Copying the same batch again replaces it.
+ */
+export function acceptRows(
+  sql: SqlExecutor,
+  config: DeploymentConfig,
+  batch: { rows: ReadonlyArray<{ table: string; row: SqlRow }>; receipts?: ReadonlyArray<{ id: string; ops_hash: SqlValue; at: SqlValue }> }
+): number {
+  const tables = new Set(Object.values(NAMESPACES).map((namespace) => namespace.table));
+  return sql.transactionSync(() => {
+    sql.exec("PRAGMA defer_foreign_keys = ON");
+    const now = Date.now();
+    const seq = appendLogEntry(sql, { clientTxId: null, ops: "[]", opsHash: opsHash([]), at: now }, config);
+    const log = new LogWriter(sql, seq, config.logPartBytes);
+    log.push({ op: "state:begin" });
+    const columnsOf = new Map<string, Set<string>>();
+    for (const { table, row } of batch.rows) {
+      if (!tables.has(table)) throw new SplitError("invalid_split", `"${table}" is not a table of this schema.`);
+      let allowed = columnsOf.get(table);
+      if (!allowed) {
+        allowed = new Set(sql.all<{ name: string }>(`PRAGMA table_info("${table}")`).map((column) => column.name));
+        columnsOf.set(table, allowed);
+      }
+      const stored: SqlRow = { ...row, updated_seq: seq };
+      const columns = Object.keys(stored);
+      for (const column of columns) if (!allowed.has(column)) throw new SplitError("invalid_split", `"${table}" has no column "${column}"; the shards run different schemas.`);
+      log.push({ op: "state:row", table, row: stored, created: true });
+      sql.exec(`INSERT OR REPLACE INTO "${table}" (${columns.map((c) => `"${c}"`).join(",")}) VALUES (${columns.map(() => "?").join(",")})`, ...columns.map((c) => stored[c]!));
+    }
+    for (const receipt of batch.receipts ?? []) {
+      sql.exec(`INSERT OR IGNORE INTO "_tx_receipts" (id, seq, ops_hash, at) VALUES (?, ?, ?, ?)`, receipt.id, seq, receipt.ops_hash, receipt.at);
+    }
+    log.push({ op: "state:end" });
+    log.close();
+    return seq;
+  });
+}
+
+/** On the source, after the directory is published: deletes moved rows as one logged transaction. */
+export function dropRows(sql: SqlExecutor, config: DeploymentConfig, rows: ReadonlyArray<{ table: string; id: string }>): number {
+  if (rows.length === 0) return 0;
+  return sql.transactionSync(() => {
+    sql.exec("PRAGMA defer_foreign_keys = ON");
+    const seq = appendLogEntry(sql, { clientTxId: null, ops: "[]", opsHash: opsHash([]), at: Date.now() }, config);
+    const log = new LogWriter(sql, seq, config.logPartBytes);
+    log.push({ op: "state:begin" });
+    // Children before parents.
+    for (const { table, id } of [...rows].reverse()) {
+      log.push({ op: "state:delete", table, id });
+      sql.exec(`DELETE FROM "${table}" WHERE id = ?`, id);
+    }
+    log.push({ op: "state:end" });
+    log.close();
+    return seq;
+  });
+}

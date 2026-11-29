@@ -259,7 +259,8 @@ export function isWorkspaceManifest(
   if (
     candidate.version !== MANIFEST_VERSION ||
     !isNonEmptyString(candidate.workspaceId) ||
-    !isWorkspaceId(candidate.workspaceId) ||
+    // A shard's manifest names the shard (`<id>.s<n>`), the control shard's the workspace.
+    !isShardName(candidate.workspaceId) ||
     !isNonNegativeInteger(candidate.baseSeq) ||
     !isNonNegativeInteger(candidate.logSeq) ||
     candidate.baseSeq > candidate.logSeq ||

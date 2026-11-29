@@ -28,7 +28,7 @@ import { resolveWriteLimits, type LimitsOptions } from "../engine/rate-limits";
 import { fileRulesConfigured, resolveFileRules } from "../engine/file-access";
 import { deploymentConfig, type DeploymentConfig } from "../engine/config";
 import { configureRetention, type RetentionOptions } from "../engine/durability/retention";
-import { isWorkspaceId } from "../engine/r2-keys";
+import { isWorkspaceId, parseShardName } from "../engine/r2-keys";
 import { WorkspaceRoom, type WorkspaceRoomOptions } from "../engine/workspace-room";
 import { sourceEnvironment, readMove } from "../engine/workspace-move";
 import { ADMIN_PREFIX, handleAdminRequest, resolveHttpApi, type HttpApiOptions } from "./admin";
@@ -41,6 +41,7 @@ import type { TapeDBSchema } from "../schema";
 import type { BundledWorkspaceMigration } from "../engine/migrations-bundle";
 import type { Env } from "../types";
 import { sendToShard, stampRequest, workerRouter } from "../shards/router";
+import { colocationProblems } from "../shards/split";
 import { RouteError, shardForOps, type Placements } from "../shards/route-tx";
 import { SHARDS_HEADER, movedEpoch } from "../shards/moved";
 import { controlShard, shardsOf, type ShardDirectory } from "../shards/directory";
@@ -401,6 +402,44 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
   });
 }
 
+/**
+ * Splits a shard (ADR 0002, step 4b): `{ shard?, at? }`, the control shard
+ * and the middle of its range by default. The shard runs the split itself;
+ * asked again after one stopped part-way, it resumes. The Worker first
+ * refuses a schema whose relations could join rows on different shards.
+ */
+async function splitFetch(env: Env, workspaceId: string, request: Request, graph: ReadGraph): Promise<Response> {
+  let body: { shard?: unknown; at?: unknown };
+  try {
+    const text = await request.text();
+    body = text.trim() === "" ? {} : (JSON.parse(text) as typeof body);
+    if (typeof body !== "object" || body === null || Array.isArray(body)) throw new Error();
+  } catch {
+    return apiError(400, "invalid_body", 'Send {"shard"?: <shard name>, "at"?: <hash>} as JSON.');
+  }
+  const shard = body.shard === undefined ? workspaceId : body.shard;
+  if (typeof shard !== "string" || parseShardName(shard)?.workspaceId !== workspaceId) return apiError(400, "invalid_split", '"shard" must be a shard name of this workspace.');
+  if (body.at !== undefined && !Number.isInteger(body.at)) return apiError(400, "invalid_split", '"at" must be a whole number in the hash space.');
+  const problems = colocationProblems(graph);
+  if (problems.length > 0) return apiError(409, "split_unsupported", `This workspace cannot be split yet: ${problems.join("; ")}.`);
+  const placements = Object.fromEntries(Object.entries(graph).map(([model, info]) => [model, info.partitionColumn]));
+  let result: Awaited<ReturnType<WorkspaceRoom["splitShard"]>>;
+  try {
+    result = await workspaceStub(env, shard).splitShard({ placements, ...(body.at === undefined ? {} : { at: body.at as number }) });
+  } catch (error) {
+    // The split keeps its progress in the shard; asking again resumes it.
+    const response = apiError(503, "shard_splitting", `The split stopped (${error instanceof Error ? error.message : String(error)}); ask again to resume it.`);
+    response.headers.set("retry-after", "2");
+    return response;
+  }
+  if (!result.ok) {
+    const status = result.code === "invalid_split" || result.code === "directory_invalid" ? 400 : result.code === "shard_splitting" ? 503 : 409;
+    return apiError(status, result.code, result.message);
+  }
+  await workerRouter(env).fresh(workspaceId);
+  return json({ ok: true, shard: result.shard, moved: result.moved, epoch: result.directory.epoch, ranges: result.directory.ranges });
+}
+
 function workspaceStub(env: Env, workspaceId: string): DurableObjectStub<WorkspaceRoom> {
   let namespace = env.WORKSPACE;
   if (env.TAPEDB_JURISDICTION) {
@@ -746,6 +785,11 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
 
       // Shards (ADR 0002). Every shard learns the workspace's shard count, and
       // a client that wants one shard (its live query covers several) names it.
+      if (roomPath === "/shards/split") {
+        if (request.method !== "POST") { await discardBody(request); return apiError(405, "method_not_allowed", "Split a shard with POST."); }
+        if (role < WORKSPACE_ROLE_LEVELS.OWNER) { await discardBody(request); return apiError(403, "insufficient_role", "Only an owner can split a shard."); }
+        return splitFetch(env, workspaceId, request, readGraph);
+      }
       if (roomPath === "/shards") {
         await discardBody(request);
         if (request.method !== "GET") return apiError(405, "method_not_allowed", "Read the shard directory with GET.");

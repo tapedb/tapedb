@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- An owner can split a shard: `POST /engine/workspaces/<id>/shards/split` copies the rows whose partition key falls in the upper half of its range, and its write receipts, to a new shard, then stores the next directory and deletes them from the source. Writes to that shard answer 503 `shard_splitting` (retried by clients) while rows are copied, and a split that stops part-way resumes when asked again. A workspace with personal fields, files, vector search, webhooks or extensions, the audit log, auth profiles, or a relation between models not placed together is refused with `split_unsupported` for now. A shard other than the control shard could not read its own R2 manifest back, so it could not recover; it can now.
+
 - A split workspace's shard directory is stored in R2 at `ws/<id>/shards.json`, and every shard fences on its epoch: a request routed by an older directory is answered `moved`, and the Worker reads the stored directory and routes it again. The Worker assumes one shard per workspace until a shard says otherwise, so a workspace never split costs no lookup. `/transact` and `/query` are routed again in the Worker after a `moved` instead of returning it to the client. Shards read the stored directory when they boot, alongside the move marker.
 
 - A workspace's shards are their own Durable Objects: shard 0 is the workspace id as before, and shard *n* is `<workspace id>.s<n>`, which answers as its workspace and keeps its log and snapshots under `ws/<id>/s/<n>/` in R2. The partition key hash now spreads short keys that differ in one character across every shard; no released version placed rows by the old hash.
