@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Erasing a workspace erases every shard. `DELETE /engine/workspaces/<id>` has each other shard wipe its rows and its own log and snapshots before the control shard deletes the rest, and a shard that fails stops the erase so that asking again finishes it. Before, a split workspace's other shards kept their rows after an erase.
+
 - A split carries the audit log and works with webhooks and extensions. A moved row is not reported as a change: no webhook or extension event, nothing in `/log`, and no audit entry for the move; the row's audit history moves with it, and `/history` asks every shard. The new shard's sequence starts above the source's, so a row's `updatedSeq` never goes backwards. With several shards, `/export`, `/import`, `/log`, `/metrics`, `/search` and the `/webhooks` routes need `?shard=<name>` (`shard_required`) rather than answering for the control shard alone, and `/move` is refused (`move_across_shards`). `?shard=` no longer answers `unknown_shard` from a Worker isolate that had not yet heard of a split.
 
 - A split carries personal fields, auth profiles and files. Personal values move as ciphertext, and erasing a subject now reaches every shard, including the keys and plaintext each holds in memory. `$users` is kept whole on every shard: the auth server writes profiles to all of them, rows on any shard include their author, and a query of `$users` goes to the control shard (one that reads it beside another model at the top level is refused with `replicated_across_shards`). Files stay on the control shard; only files whose rules attach them to rows still refuse a split.

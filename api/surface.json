@@ -1247,6 +1247,7 @@
           "webSocketMessage": "(ws: WebSocket, message: string | ArrayBuffer) => Promise<void>",
           "webSocketClose": "(ws: WebSocket, code: number, reason: string) => void",
           "webSocketError": "(ws: WebSocket) => void",
+          "eraseShard": "() => Promise<void>",
           "alarm": "() => Promise<void>",
           "connect": "((socket: Socket) => void | Promise<void>) | undefined",
           "__DURABLE_OBJECT_BRAND": "never",
