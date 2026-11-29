@@ -1,0 +1,245 @@
+# ADR 0002: TapeDB scales past one writer
+
+Status: proposed (2026-11-29).
+
+## Decision
+
+TapeDB stops promising "one writer per workspace" and starts promising
+**serializable transactions over any rows in a database, at any size**. The
+single writer becomes an internal detail: the engine's fast path for a
+transaction that touches one shard.
+
+- A **workspace** stays the boundary for tenancy, access rules, erasure keys
+  and data residency. It stops being the unit of throughput and storage.
+- A **shard** becomes the internal unit: one Durable Object, one SQLite
+  database, one transaction log. A workspace starts as one shard, which is
+  exactly today's engine, and TapeDB splits it as load or size grows.
+- Rows are placed by a **partition key**. Without a declaration the key is the
+  row id, so every model can be split with no work from the app; declaring
+  one (`partitionBy`) keeps related rows together so most transactions stay on
+  one shard.
+- Transactions that touch several shards commit with two-phase commit under
+  strict two-phase locking, coordinated per transaction, with no global
+  coordinator or clock.
+
+## Context
+
+The current design rests on one Durable Object per workspace. Cloudflare's
+numbers set the ceiling: a single object handles roughly 500 to 1,000 simple
+requests a second, stores up to 10 GB, runs in one location, and is
+single-threaded. ADR 0001 measured the other side: spreading data over many
+workspaces by hand, and reading across them with `db.$across`, costs more
+than linearly and pushes the fan-out into the client.
+
+The test case is a ticket on-sale: 100,000 seats, hundreds of thousands of
+buyers in ten minutes, no seat sold twice, holds that expire. Under the
+current design an app has to invent its own sharding scheme, route every
+read and write itself, and hand-write hold, pay, confirm across workspaces.
+The database's central guarantee turns into the app's central problem.
+
+Calling the single writer both a feature and a limitation was a way of not
+deciding. The decision is that the guarantee is serializability, and the
+single writer is how it is delivered cheaply when it can be.
+
+## Design
+
+### Placement
+
+```ts
+section: model({ eventId: t.string(), name: t.string() }).partitionBy("eventId"),
+seat: model({
+  section: t.belongsTo("section"),
+  row: t.string(),
+  number: t.number(),
+  heldBy: t.string().optional(),
+}).partitionBy("section"),
+```
+
+- Rows with the same partition key are always on the same shard. A model
+  partitioned by a relation is placed with its parent, so a section and its
+  seats share a shard and a hold on several seats in one section is a
+  single-shard transaction.
+- Keys map to shards by ranges over a hash of the key, so sequential keys do
+  not pile onto one shard. `partitionBy(key, { order: "range" })` keeps key
+  order instead, for range scans over time or alphabet.
+- A model without `partitionBy` is partitioned by its id.
+- `model(...).reference()` marks small, rarely written tables (venues, price
+  tiers, roles) that are copied to every shard: joins and rules read them
+  locally, and a write to them is a multi-shard transaction.
+
+### The directory
+
+Each workspace has a directory object that maps hash ranges to shards, with an
+epoch that increases on every change. The directory is not on the request
+path: the Worker caches it per isolate, clients cache it, and a shard that is
+asked about a range it no longer owns answers `moved` with the current epoch.
+The caller refreshes and retries. A directory holds about 100,000 ranges in a
+few megabytes; past that it becomes two-level, as Bigtable's root and
+metadata tablets are.
+
+### Transactions
+
+**One shard.** Unchanged. The shard runs the transaction alone, as every
+workspace does today. Placement exists to make this the common case.
+
+**Several shards.** Two-phase commit with strict two-phase locking:
+
+1. The Worker derives a coordinator id from the transaction's `clientTxId`
+   and opens a coordinator object for it. There is one coordinator per
+   transaction, not one for the system.
+2. Each participant shard runs its part (rules, validation, the writes),
+   takes write locks on the rows it writes and read locks on the rows the
+   transaction read, appends a `prepare` record to its log, and votes.
+3. The coordinator records the decision durably, then tells the
+   participants. Each applies or discards its part, releases its locks and
+   emits its row diffs, tagged with the transaction id and the participant
+   count.
+4. Deadlocks are broken by wait-die on (start time, transaction id), backed by
+   lock timeouts.
+5. A participant holding a prepared transaction past a timeout asks the
+   coordinator for the decision. A shard that recovers from R2 finds its
+   unresolved `prepare` records in the log and resolves them the same way.
+6. A retried transaction derives the same coordinator id and finds the same
+   record, so the outbox's "never applied twice" holds across shards.
+
+**What is serializable.** `$transaction` is serializable across shards: its
+reads take locks. A plain read outside a transaction is consistent within
+each shard, and read-committed across shards: it is not one snapshot of the
+whole database. Live queries apply a multi-shard transaction's diffs
+together, by waiting for all its participants' tagged diffs, so a client
+never shows half of a committed transaction.
+
+**What it costs.** A multi-shard commit adds about two round trips between
+Durable Objects and holds its locks across them. Under heavy contention on
+the same rows it aborts and retries more than a single-shard transaction
+would. That is the price of the guarantee, and placement is how an app
+avoids paying it on its hot path.
+
+### Splits
+
+A shard splits when it stays above a load threshold (CPU time per second,
+requests per second, open connections) or passes 4 GB of its 10 GB, and on
+demand with `tapedb shards split`. The split runs online and is built on the
+tape, which can already rebuild a shard from nothing:
+
+1. The shard picks a split point, weighted by a histogram of recent key
+   access, so a hot half moves away from a cold half.
+2. A child shard loads the parent's latest snapshot filtered to its range and
+   replays the log segments after it, filtered the same way. This is the
+   existing recovery path with a range filter.
+3. The parent streams new log entries for the range to the child until the
+   child is within a few entries.
+4. The parent fences the range: requests for it wait, in-flight
+   single-shard transactions finish, and prepared multi-shard transactions
+   move to the child with their locks. The last entries go across, the
+   directory's epoch moves the range to the child, and the parent answers
+   `moved` for it. The fence is meant to stay under 100 ms.
+5. Clients refresh the directory and resubscribe. Writes waiting in an outbox
+   retry with their `clientTxId`; the receipts for the range went to the
+   child in steps 2 and 3, so a write that already landed is recognised.
+6. The parent drops the moved rows in the background. History for the range
+   reads the parent's log up to the split and the child's after it; the
+   directory keeps the split points.
+
+Merging is not planned: an idle Durable Object costs nothing.
+
+### Hot keys
+
+A split cannot help a single key: one key is one shard, so it has that
+shard's rate. Three tools cover the cases that matter:
+
+- **Escrow quantities.** `t.stock()` is a count split into pools across
+  shards. A decrement takes from a local pool and pools rebalance in the
+  background, and the sum can never go below zero. This is general-admission
+  tickets, inventory and rate budgets.
+- **Bucketed keys.** `partitionBy("roomId", { buckets: 16 })` spreads one
+  key's rows over sixteen shards. Writes go to one bucket each; reads merge
+  the buckets in order. This is a busy chat room or an activity feed.
+- **Admission.** Letting buyers in at the rate the shards can take is the
+  job of a waiting room at the edge, such as Cloudflare Waiting Room. TapeDB
+  documents the pattern and does not reimplement it.
+
+### Reads at crowd scale
+
+- **Relays.** When a shard has more than a set number of subscribers, its
+  subscriptions move behind relay objects: the shard sends each diff once
+  per relay and the relays push to their sockets. Two levels reach millions
+  of viewers.
+- **Published views.** `.published({ every: "1s" })` on a query writes its
+  result to the edge cache on that interval. Anonymous viewers, such as
+  everyone looking at a seat map, read or stream it without a claim and
+  without touching the shard.
+- **Queries across shards.** The Worker fans out to the shards the
+  partition key cannot rule out, not the client as `$across` does today
+  (ADR 0001). Ordered and limited queries merge each shard's top results;
+  aggregates merge partial aggregates; a live query keeps one upstream
+  subscription per shard. Worker subrequest limits bound one query's fan-out,
+  which is one more reason to filter on the partition key.
+
+### Indexes and uniqueness across shards
+
+Indexes stay local to each shard. A `unique` field that is not the partition
+key, and an index declared `index({ global: true })`, become index shards
+partitioned by the indexed value. A unique index is kept in the same
+transaction as the row (a multi-shard transaction). A global secondary index
+can instead follow the log with `index({ global: "async" })`: cheaper, with a
+short lag.
+
+### What does not change
+
+The schema, the client API, live queries, the outbox, access rules and the
+claim route stay as they are. Migrations still run per Durable Object on wake,
+now per shard, so a rolling migration must stay compatible with the previous
+schema for its window. Erasure keys live in the workspace's control shard. A
+shard is created in its workspace's jurisdiction.
+
+### What stays a limit
+
+Stated plainly, so the docs never have to hedge:
+
+- One key's write rate is one shard's rate, about 500 to 1,000 simple writes
+  a second, unless the key uses escrow or buckets.
+- A multi-shard transaction is slower than a single-shard one, and aborts
+  more under contention.
+- A read outside `$transaction` is not one snapshot across shards.
+- A shard holds at most 10 GB; TapeDB splits it well before that.
+
+These are limits on a key, not on an app.
+
+## Alternatives rejected
+
+- **A global sequencer (Calvin).** One sequencer is one Durable Object, which
+  is the ceiling this ADR removes. Batching hides it only until the next
+  order of magnitude.
+- **A timestamp oracle with snapshot isolation (Percolator).** The oracle is
+  a central object on every transaction, adds a round trip, and snapshot
+  isolation allows write skew, which breaks rules such as "a seat has one
+  holder". It may come back later for global snapshot reads.
+- **Manual sharding by the app.** The status quo. Every app reinvents it, and
+  none can react to load.
+- **D1, or an outside database, for the big tables.** Each D1 database is
+  itself one Durable Object with the same ceiling, and an outside database
+  breaks the "your Cloudflare account, nothing else" premise.
+
+## Plan
+
+Each phase ships on its own and has its own check.
+
+| Phase | What | Check |
+| --- | --- | --- |
+| 0 | The shard seam: workspace → directory → one shard, the `moved` protocol, client and Worker routing. No change in behaviour. | The full suite and `test:e2e` unchanged; an injected `moved` is retried. |
+| 1 | `partitionBy`, manual splits (`tapedb shards split`), fan-out and live merge in the Worker. | e2e on 16 shards; ADR 0001's benchmark at 1,000 partitions. |
+| 2 | Multi-shard transactions. | A randomized history checker under faults (coordinator and participant crashes, delays): bank transfers keep their total, no seat sells twice, no anomaly in the recorded histories. |
+| 3 | Online splits by load and size. | Splits under write load with no lost or doubled write; fence time p99. |
+| 4 | Escrow, buckets, relays, published views. | The on-sale drill below. |
+| 5 | Global unique and secondary indexes. | Uniqueness held under concurrent inserts across shards. |
+
+The gate for calling TapeDB ready for large production is the on-sale drill
+on real Cloudflare: 100,000 seats in 500 sections, 250,000 simulated buyers
+over ten minutes. It passes when no seat sells twice, every expired hold is
+released, splits happen under load, and the p99 hold latency is published in
+`BENCHMARKS.md`.
+
+The "One writer per workspace" entry in `LIMITATIONS.md` and the website's
+Design & limits page change when phase 3 ships, not before: until then it is
+still true.
