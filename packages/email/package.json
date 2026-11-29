@@ -2,6 +2,16 @@
   "name": "@tapedb/email",
   "version": "0.5.5",
   "description": "Email sending for tapedb: one mailer over Cloudflare Email Service, with a local inbox in development.",
+  "keywords": [
+    "tapedb",
+    "cloudflare",
+    "cloudflare-workers",
+    "durable-objects",
+    "typescript",
+    "email",
+    "cloudflare-email",
+    "mailer"
+  ],
   "type": "module",
   "exports": {
     ".": {
