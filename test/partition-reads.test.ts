@@ -117,11 +117,11 @@ describe("what a read across shards may do", () => {
     expect(() => checkReadAcrossShards(graph, { section: { seats: {} } })).not.toThrow();
   });
 
-  test("an include that may cross shards, and paging with a cursor, are refused with codes", () => {
+  test("an include that may cross shards is refused with a code; paging with a cursor is not", () => {
     const code = (document: Record<string, Record<string, unknown>>) => { try { checkReadAcrossShards(graph, document); return null; } catch (e) { return (e as ReadRouteError).code; } };
     expect(code({ venue: { events: {} } })).toBe("include_across_shards");
     expect(code({ event: { venue: {} } })).toBe("include_across_shards");
-    expect(code({ seat: { $: { order: { number: "asc" }, after: "cursor" } } })).toBe("paging_across_shards");
+    expect(code({ seat: { $: { order: { number: "asc" }, after: "cursor" } } })).toBeNull();
   });
 });
 

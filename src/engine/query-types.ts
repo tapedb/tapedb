@@ -97,6 +97,13 @@ export interface QueryOptions {
    */
   after?: string;
   /**
+   * Top level only, with an `order`: also report each returned row's own
+   * cursor as `pageInfo[namespace].cursors`, and the order's directions as
+   * `orderDirections`. The Worker asks for it when it merges one page out of
+   * several shards' pages, which it orders and resumes by these cursors.
+   */
+  rowCursors?: boolean;
+  /**
    * Top level only: also report how many rows match, ignoring `after` and
    * `limit`, as `pageInfo[namespace].count`. With `limit: 0` no rows are read.
    */
@@ -151,6 +158,10 @@ export interface PageInfo {
    * the query has an explicit `order`. Pass it back as `$: { after }`.
    */
   nextCursor?: string;
+  /** With `rowCursors`: the cursor of each returned row, in order. */
+  cursors?: string[];
+  /** With `rowCursors`: the direction of each ordering column. */
+  orderDirections?: ("asc" | "desc")[];
   /** Total matching rows, when the query asked for `count`. */
   count?: number;
   /** The groups, when the query asked for `aggregate`. */
@@ -172,7 +183,7 @@ export interface QueryErrorResponse {
   };
 }
 
-const OPTION_KEYS = new Set(["where", "order", "limit", "after", "count", "select", "aggregate"]);
+const OPTION_KEYS = new Set(["where", "order", "limit", "after", "count", "select", "aggregate", "rowCursors"]);
 const LOGICAL_KEYS = new Set(["$or", "$and", "$not", "$link"]);
 const RELATION_MODES = new Set(["parent", "some", "every", "none"]);
 const COMPARISON_OPERATORS = new Set([
@@ -260,6 +271,7 @@ export function parseQueryOptions(value: unknown): QueryOptions {
   if ("after" in value) {
     options.after = parseCursor(value.after);
   }
+  if (value.rowCursors === true) options.rowCursors = true;
   if ("select" in value) {
     options.select = parseSelect(value.select);
   }

@@ -714,3 +714,30 @@ Tests: a workspace that grows past a small size threshold becomes four
 shards with no one asking, each holding a fair share, every row where the
 directory says, and stops at the cap; a write-rate threshold splits a busy
 shard with many keys and leaves one with a single key alone.
+
+**Reads that were refused across shards (2026-11-29).**
+
+- **Paging.** A cursor is not a position in one shard's order: it is the
+  values the last row was ordered by (a keyset cursor), and "rows after
+  these values" means the same on every shard. So the Worker sends `after`
+  to every shard unchanged, merges their pages, and answers with the cursor
+  of the last row it kept. To have that cursor, and to merge without
+  depending on which fields a `select` returned, it asks each shard for
+  every row's own cursor (`$.rowCursors`, an option of the query engine) and
+  orders by the values inside them. `loadMore()` on a live query asks every
+  shard client for its next page and shows the first `pages × limit` rows of
+  what they hold together; a live merge orders by the rows' fields, because
+  the client changes its cached rows as diffs arrive and their cursors
+  would go stale. As on one shard, an order with ties needs `id` in it for
+  a page boundary to be exact.
+- **Named SQL.** Arbitrary SQL cannot be merged by reading it, so the schema
+  says how each query runs: `shards: { key }` on the shard owning a
+  parameter's value, or `shards: { merge: { orderBy, limit } }` on every
+  shard with the rows put together. Neither means refused, as before. A
+  whole-workspace aggregate in SQL is the case this does not cover; model
+  aggregates do, since the Worker combines those.
+
+`shards.auto` stays opt-in. What an app can still meet after a split it did
+not ask for: a top-level query of `$users` beside another model, the
+operator routes that need `?shard=`, and optimistic writes not showing in
+live queries that read other shards.

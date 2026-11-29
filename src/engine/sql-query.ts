@@ -32,6 +32,8 @@ export interface ConfiguredQuery {
   bypassReadRules: boolean;
   params: Readonly<Record<string, { kind: Kind; optional: boolean }>>;
   returns: Readonly<Record<string, { kind: Kind; optional: boolean }>>;
+  /** `sqlQuery({ shards })`: how the Worker runs it over several shards; absent, it is refused there. */
+  shards?: { key: string } | { merge: { orderBy?: Readonly<Record<string, "asc" | "desc">>; limit?: number } };
 }
 
 /** What the engine needs from storage: rows as arrays with their column names, and a transaction. */
@@ -237,7 +239,7 @@ export function runQuery(
 
 /** The deployment's queries from the schema, validated when the Worker is defined. */
 export function resolveQueries(
-  queries: Record<string, { sql: string; params: Record<string, unknown>; returns: Record<string, unknown>; role: string; bypassReadRules: boolean }> | undefined,
+  queries: Record<string, { sql: string; params: Record<string, unknown>; returns: Record<string, unknown>; role: string; bypassReadRules: boolean; shards?: ConfiguredQuery["shards"] }> | undefined,
   roleLevel: (name: string) => number,
   prepare: (sql: string, label: string) => { text: string; names: string[] }
 ): Readonly<Record<string, ConfiguredQuery>> {
@@ -259,6 +261,7 @@ export function resolveQueries(
       bypassReadRules: query.bypassReadRules,
       params: Object.freeze(shape(query.params)),
       returns: Object.freeze(shape(query.returns)),
+      ...(query.shards === undefined ? {} : { shards: Object.freeze(query.shards) }),
     });
   }
   return Object.freeze(out);

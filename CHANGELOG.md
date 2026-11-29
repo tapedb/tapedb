@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Paging works across shards. A cursor is the values the last row was ordered by, so `nextCursor` from a merged page resumes every shard, and `loadMore()` on a live query that reads several shards widens each one a page. A merged page is ordered by those values as stored, so a `select` that leaves an ordering field out is still in order. `paging_across_shards` is gone.
+- Named SQL queries can run across shards: `sqlQuery({ shards: { key: "<param>" } })` runs on the shard that owns that parameter's value, and `shards: { merge: { orderBy, limit } }` runs on every shard and puts the rows together. A query that says neither is still refused with `sql_across_shards`; `shards.auto` now only refuses named queries without `shards`.
+
 - Shards can split by themselves: `defineTapeDB({ shards: { auto: true } })`. A shard splits when its SQLite reaches 4 GB or it has committed 400 writes a second for half a minute (both configurable), at the point that halves its rows, up to 64 shards a workspace. Off by default, and refused at definition for a schema with named SQL queries or a relation between models not placed together, since those stop working across shards.
 
 - A split no longer holds writes while it copies. The shard goes on taking reads and writes; triggers note each row written during the copy, and those rows are sent again as they ended up. Writes wait only for the last step (the last noted rows, storing the directory, deleting the moved rows), and the split's answer reports that time as `fenceMs`; the `splitFence` timer in `/metrics` records it. A split that was cut off goes on by itself from the shard's alarm instead of holding writes until someone asks again.

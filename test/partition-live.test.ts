@@ -105,6 +105,45 @@ describe("live queries across shards", () => {
     h.db.$close();
   });
 
+  test("loadMore across shards widens every shard a page and shows the next rows of the workspace", async () => {
+    const h = harness(four);
+    const states: Array<{ data?: unknown }> = [];
+    const query = h.db.seat.findPage({ orderBy: { number: "desc" }, take: 2 });
+    const stop = query.subscribe((state) => states.push(state as never));
+    await tick(10);
+    h.sockets[0]!.push({ type: "session:ready", workspaceId: WS, connections: 1, shards: { count: 4, epoch: 1 } });
+    await tick(30);
+    await ready(h);
+    const shardSockets = h.sockets.filter((s) => h.shardOf(s) !== null);
+    const index = (socket: FakeSocket) => four.ranges.findIndex((r) => r.shard === h.shardOf(socket));
+    const row = (n: number, number: number) => ({ id: `s${n}-${number}`, number, sectionId: "s", createdAt: 0, updatedAt: 0 });
+    // Shard n holds 100+n, 90+n, 80+n, 70+n: its first page is the top two.
+    for (const socket of shardSockets) {
+      const n = index(socket);
+      for (const message of socket.sent.filter((m) => m.type === "query:subscribe")) {
+        socket.push({ type: "query:data", id: message.id, seq: 1, data: { seat: [row(n, 100 + n), row(n, 90 + n)] }, pageInfo: { seat: { limit: 2, returned: 2, hasMore: true, nextCursor: `after-${n}` } } });
+      }
+    }
+    await tick(10);
+    const numbers = () => (JSON.stringify(states.at(-1)!.data).match(/"number":(\d+)/g) ?? []).map((text) => Number(text.slice(9)));
+    expect(numbers()).toEqual([103, 102]);
+
+    const more = query.loadMore();
+    await tick(20);
+    for (const socket of shardSockets) {
+      const n = index(socket);
+      const next = socket.sent.filter((m) => m.type === "query:subscribe" && JSON.stringify(m).includes(`after-${n}`));
+      expect(next).toHaveLength(1);
+      socket.push({ type: "query:data", id: next[0]!.id, seq: 1, data: { seat: [row(n, 80 + n), row(n, 70 + n)] }, pageInfo: { seat: { limit: 2, returned: 2, hasMore: false } } });
+    }
+    expect(await more).toBe(true);
+    await tick(10);
+    // The first four of the workspace, not two from each of two shards' second pages.
+    expect(numbers()).toEqual([103, 102, 101, 100]);
+    stop();
+    h.db.$close();
+  });
+
   test("every shard socket uses the parent's claim: one claim, not one per shard", async () => {
     const h = harness(four);
     const stop = h.db.seat.findMany({}).subscribe(() => {});

@@ -927,6 +927,7 @@
           "returns": "R",
           "role": "RoleName",
           "bypassReadRules": "boolean",
+          "shards": "SqlAcrossShards | undefined",
           "(declaration)": "<P extends QueryParams = QueryParams, R extends QueryColumns = QueryColumns>"
         }
       },
@@ -938,6 +939,7 @@
           "returns": "R",
           "role": "RoleName | undefined",
           "bypassReadRules": "boolean | undefined",
+          "shards": "SqlAcrossShards | undefined",
           "(declaration)": "<P extends QueryParams, R extends QueryColumns>"
         }
       },
@@ -2507,6 +2509,10 @@
         "kind": "type",
         "shape": "Readonly<Record<string, string>>"
       },
+      "SqlAcrossShards (src/model/queries.ts)": {
+        "kind": "type",
+        "shape": "| { key: string } | { merge: { orderBy?: Record<string, \"asc\" | \"desc\">; limit?: number } }"
+      },
       "SqlRow (src/engine/tx-sql.ts)": {
         "kind": "type",
         "shape": "Record<string, SqlValue>"
@@ -2881,7 +2887,6 @@
     "not_a_member",
     "not_found",
     "not_signed_in",
-    "paging_across_shards",
     "partition_key_immutable",
     "partition_key_missing",
     "permission_denied",

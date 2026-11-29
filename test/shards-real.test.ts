@@ -10,7 +10,7 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 
 import { WORKSPACE_ROLE_LEVELS } from "../src/claims";
 import { signRoleClaim } from "../src/mint";
-import { model, role, schema, t } from "../src/schema";
+import { model, role, schema, sqlQuery, t } from "../src/schema";
 import { isShardName, parseShardName, shardName, workspacePrefix } from "../src/engine/r2-keys";
 import { HASH_SPACE, shardForKey, type ShardDirectory } from "../src/shards/directory";
 import { singleShardSource, useDirectorySource, useStoredDirectorySource } from "../src/shards/router";
@@ -130,6 +130,45 @@ describe("four real rooms as shards", () => {
     expect(body.pageInfo.message.count).toBe(40);
   });
 
+  test("paging with a cursor walks every shard's rows once, in order, whatever is selected", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    await storeDirectory(h.data as never, four, null);
+    const messages = Array.from({ length: 53 }, (_, i) => ({ id: `p${String(i).padStart(2, "0")}`, room: `r${i % 11}`, body: `b${i % 5}`, n: (i * 17) % 53 }));
+    for (const m of messages) {
+      const response = await h.call("/transact", { txId: `tx-${m.id}`, ops: [{ op: "insert", namespace: "message", id: m.id, key: m.room, values: { room: m.room, body: m.body, n: m.n } }] });
+      if (response.status !== 200) throw new Error(await response.text());
+    }
+    expect(h.rooms.size).toBe(4);
+    type Page = { ok: boolean; data: { message: Array<{ id: string; n?: number }> }; pageInfo: { message: { hasMore: boolean; nextCursor?: string; cursors?: unknown } } };
+    const walk = async (options: Record<string, unknown>) => {
+      const ids: string[] = [];
+      let after: string | undefined;
+      for (let pages = 0; pages < 40; pages += 1) {
+        const body = (await (await h.call("/query", { query: { message: { $: { ...options, limit: 7, ...(after ? { after } : {}) } } } })).json()) as Page;
+        expect(body.ok).toBe(true);
+        // What the Worker asked the shards for stays between them.
+        expect(body.pageInfo.message.cursors).toBeUndefined();
+        ids.push(...body.data.message.map((m) => m.id));
+        if (!body.pageInfo.message.hasMore) return { ids, pages: pages + 1 };
+        expect(body.data.message).toHaveLength(7);
+        after = body.pageInfo.message.nextCursor;
+        expect(typeof after).toBe("string");
+      }
+      throw new Error("paging did not end");
+    };
+    const byN = [...messages].sort((a, b) => b.n - a.n).map((m) => m.id);
+    const first = await walk({ order: { n: "desc" } });
+    expect(first.ids).toEqual(byN);
+    expect(first.pages).toBe(8);
+    // Two ordering columns, one descending, and neither among the fields returned.
+    const byBody = [...messages].sort((a, b) => (a.body < b.body ? -1 : a.body > b.body ? 1 : 0) || (a.id < b.id ? 1 : -1)).map((m) => m.id);
+    expect((await walk({ order: { body: "asc", id: "desc" }, select: ["room"] })).ids).toEqual(byBody);
+    // A filter narrows every page alike.
+    const some = await walk({ order: { n: "asc" }, where: { body: "b3" } });
+    expect(some.ids).toEqual([...messages].filter((m) => m.body === "b3").sort((a, b) => a.n - b.n).map((m) => m.id));
+  });
+
   test("each shard ships its log to its own folder in R2", async () => {
     useStoredDirectorySource();
     const h = harness();
@@ -231,3 +270,73 @@ describe("storing a directory", () => {
     expect(`ws/${WS}/shards.json`.startsWith(`ws/${WS}/log/`)).toBe(false);
   });
 });
+
+describe("named SQL across shards", () => {
+  afterEach(() => useStoredDirectorySource());
+  const WS2 = "0190a5b2-7c3d-4e8f-9a0b-1c2d3e4f5a66";
+  const four: ShardDirectory = { workspaceId: WS2, epoch: 1, ranges: [0, 1, 2, 3].map((i) => ({ from: (HASH_SPACE / 4) * i, shard: shardName(WS2, i) })) };
+  const models = { message: model({ room: t.string(), body: t.string(), n: t.number() }).partitionBy("room").access({ read: role("member"), create: role("member"), update: role("member"), delete: role("member") }) };
+  const define = () => defineTapeDB({
+    schema: schema(models, {
+      queries: {
+        // One partition key: the shard that owns it has all of its rows.
+        roomTotal: sqlQuery({ params: { room: t.string() }, returns: { total: t.number(), rows: t.number() }, sql: `SELECT coalesce(sum(n), 0) AS total, count(*) AS rows FROM message WHERE room = :room`, shards: { key: "room" } }),
+        // Each shard's top five, put together and cut to five.
+        top: sqlQuery({ params: { min: t.number() }, returns: { id: t.string(), n: t.number() }, sql: `SELECT id, n FROM message WHERE n >= :min ORDER BY n DESC, id LIMIT 5`, shards: { merge: { orderBy: { n: "desc", id: "asc" }, limit: 5 } } }),
+        everything: sqlQuery({ returns: { id: t.string() }, sql: `SELECT id FROM message`, shards: { merge: {} } }),
+        // Says nothing about shards: one shard's count would pass for the workspace's.
+        countAll: sqlQuery({ returns: { rows: t.number() }, sql: `SELECT count(*) AS rows FROM message` }),
+      },
+    }),
+  });
+
+  test("a query runs on its key's shard, or on every shard with the rows merged; one that says neither is refused", async () => {
+    useStoredDirectorySource();
+    const app = define();
+    const data = new FakeR2Bucket();
+    await storeDirectory(data as never, four, null);
+    const rooms = new Map<string, { context: FakeRoomContext; room: InstanceType<typeof app.WorkspaceRoom> }>();
+    const env = {
+      DATA: data, FILES: new FakeR2Bucket(), TAPEDB_CLAIM_SECRET: SECRET, ENVIRONMENT: "development",
+      WORKSPACE: { idFromName: (name: string) => name, get: (name: string) => ({ fetch: async (input: Request | string, init?: RequestInit) => {
+        let entry = rooms.get(name);
+        if (!entry) { const context = new FakeRoomContext(new Database(":memory:"), name); entry = { context, room: new app.WorkspaceRoom(context as never, env as never) }; rooms.set(name, entry); }
+        await entry.context.ready;
+        return entry.room.fetch(typeof input === "string" ? new Request(input, init) : input);
+      } }) },
+    } as never;
+    const call = async (path: string, body: unknown) => {
+      const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS2, role: WORKSPACE_ROLE_LEVELS.MEMBER });
+      return app.worker.fetch(new Request(`https://tapedb.test/engine/workspaces/${WS2}${path}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }), env, {} as ExecutionContext);
+    };
+    const messages = Array.from({ length: 48 }, (_, i) => ({ id: `q${String(i).padStart(2, "0")}`, room: `r${i % 12}`, n: (i * 13) % 48 }));
+    for (const m of messages) {
+      const response = await call("/transact", { txId: `tx-${m.id}`, ops: [{ op: "insert", namespace: "message", id: m.id, key: m.room, values: { room: m.room, body: "b", n: m.n } }] });
+      if (response.status !== 200) throw new Error(await response.text());
+    }
+    expect(rooms.size).toBe(4);
+    const rows = async (name: string, params: Record<string, unknown> = {}) => {
+      const response = await call("/sql", { name, params });
+      const body = (await response.json()) as { ok: boolean; data?: { rows: Array<Record<string, unknown>> }; error?: { code: string } };
+      return response.ok ? body.data!.rows : body.error!.code;
+    };
+    const inRoom = messages.filter((m) => m.room === "r5");
+    expect(await rows("roomTotal", { room: "r5" })).toEqual([{ total: inRoom.reduce((sum, m) => sum + m.n, 0), rows: inRoom.length }]);
+    const top = [...messages].filter((m) => m.n >= 10).sort((a, b) => b.n - a.n || (a.id < b.id ? -1 : 1)).slice(0, 5).map((m) => ({ id: m.id, n: m.n }));
+    expect(await rows("top", { min: 10 })).toEqual(top);
+    expect(((await rows("everything")) as Array<{ id: string }>).map((row) => row.id).sort()).toEqual(messages.map((m) => m.id).sort());
+    expect(await rows("countAll")).toBe("sql_across_shards");
+    expect(await rows("roomTotal", {})).toBe("invalid_query_params");
+    expect(await rows("nope")).toBe("unknown_query");
+  });
+
+  test("the schema refuses a key that is not a required string or number param, and an order by a column not returned", () => {
+    const q = (shards: unknown) => () => schema(models, { queries: { x: sqlQuery({ params: { room: t.string(), flag: t.boolean() }, returns: { id: t.string() }, sql: `SELECT id FROM message WHERE room = :room AND :flag`, shards: shards as never }) } });
+    expect(q({ key: "nope" })).toThrow(/not one of the query's params/);
+    expect(q({ key: "flag" })).toThrow(/required string or number/);
+    expect(q({ merge: { orderBy: { n: "desc" } } })).toThrow(/not a column the query returns/);
+    expect(q({ merge: { limit: 0 } })).toThrow(/at least 1/);
+    expect(q({ key: "room" })).not.toThrow();
+  });
+});
+

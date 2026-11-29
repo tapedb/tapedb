@@ -12,6 +12,7 @@
  * placed together (the related rows may be on another shard).
  */
 
+import { decodeQueryCursor } from "../engine/query-types";
 import { type ShardDirectory, controlShard, shardForKey, shardsOf } from "./directory";
 
 /**
@@ -28,7 +29,7 @@ export interface ReadModel {
 export type ReadGraph = Readonly<Record<string, ReadModel>>;
 
 /** The codes a read across shards is refused with. */
-export type ReadRouteErrorCode = "paging_across_shards" | "include_across_shards" | "sql_across_shards" | "replicated_across_shards";
+export type ReadRouteErrorCode = "include_across_shards" | "sql_across_shards" | "replicated_across_shards";
 
 export class ReadRouteError extends Error {
   constructor(readonly code: ReadRouteErrorCode, message: string) {
@@ -42,6 +43,7 @@ interface Options {
   order?: Record<string, "asc" | "desc">;
   limit?: number;
   after?: string;
+  rowCursors?: boolean;
   count?: boolean;
   aggregate?: Aggregate;
 }
@@ -70,6 +72,8 @@ interface PageInfo {
   returned: number;
   hasMore: boolean;
   nextCursor?: string;
+  cursors?: string[];
+  orderDirections?: ("asc" | "desc")[];
   count?: number;
   aggregate?: Group[];
 }
@@ -106,9 +110,6 @@ export function checkReadAcrossShards(graph: ReadGraph, document: Record<string,
     throw new ReadRouteError("replicated_across_shards", `${replicated.join(", ")} is on every shard, so reading it with ${names.filter((name) => !REPLICATED_MODELS.has(name)).join(", ")} in one query would count it once per shard; read it in a query of its own, or include it from the other model.`);
   }
   const walk = (namespace: string, node: Node, top: boolean) => {
-    if (top && node.$?.after !== undefined) {
-      throw new ReadRouteError("paging_across_shards", `Paging "${namespace}" with a cursor reads one shard's order; until paging across shards ships, filter on ${namespace}'s partition key so the page comes from one shard.`);
-    }
     for (const [label, child] of Object.entries(node)) {
       if (label === "$" || !isRecord(child)) continue;
       const model = graph[namespace];
@@ -134,12 +135,17 @@ export function checkReadAcrossShards(graph: ReadGraph, document: Record<string,
  * group limit applies after the groups are combined, so the shards return
  * all their groups.
  */
-export function shardDocument(document: Record<string, Node>): Record<string, Node> {
+export function shardDocument(document: Record<string, Node>, options: { cursors?: boolean } = {}): Record<string, Node> {
+  const cursors = options.cursors !== false;
   const out: Record<string, Node> = {};
   for (const [namespace, node] of Object.entries(document)) {
     const aggregate = node.$?.aggregate;
     if (!aggregate) {
-      out[namespace] = node;
+      // A page out of several shards is ordered, and resumed, by each row's
+      // cursor: the values it is ordered by, which mean the same on every shard.
+      // A live query's client merges by the rows' fields instead: it changes
+      // its cached rows as diffs arrive, and their cursors would go stale.
+      out[namespace] = cursors && node.$?.order ? { ...node, $: { ...node.$, rowCursors: true } } : node;
       continue;
     }
     const avg = aggregate.avg ?? [];
@@ -167,18 +173,47 @@ export function mergeAnswers(document: Record<string, Node>, answers: ShardAnswe
   for (const [namespace, node] of Object.entries(document)) {
     const options = node.$ ?? {};
     const infos = answers.map((answer) => answer.pageInfo[namespace]).filter((info): info is PageInfo => info !== undefined);
-    let rows = answers.flatMap((answer) => answer.data[namespace] ?? []);
-    if (options.order) rows = sortRows(rows, options.order);
     const limit = typeof options.limit === "number" ? options.limit : null;
-    const cut = limit !== null && limit > 0 && rows.length > limit;
-    if (cut) rows = rows.slice(0, limit!);
+    let rows: Record<string, unknown>[];
+    let lastCursor: string | undefined;
+    const byCursor = options.order !== undefined && answers.every((answer) => {
+      const info = answer.pageInfo[namespace];
+      return info === undefined || (info.cursors !== undefined && info.cursors.length === (answer.data[namespace] ?? []).length);
+    });
+    if (byCursor) {
+      // By the values the shards ordered by, as they stored them, so a
+      // `select` that leaves an ordering field out still merges in order.
+      const directions = infos.find((info) => info.orderDirections)?.orderDirections ?? [];
+      const keyed = answers.flatMap((answer) => (answer.data[namespace] ?? []).map((row, index) => {
+        const cursor = answer.pageInfo[namespace]!.cursors![index]!;
+        return { row, cursor, values: decodeQueryCursor(cursor).vals };
+      }));
+      keyed.sort((a, b) => {
+        for (let index = 0; index < a.values.length; index += 1) {
+          const result = compareValues(a.values[index], b.values[index]);
+          if (result !== 0) return directions[index] === "desc" ? -result : result;
+        }
+        return compareValues(a.row.id, b.row.id);
+      });
+      const kept = limit !== null && limit > 0 ? keyed.slice(0, limit) : keyed;
+      rows = kept.map((entry) => entry.row);
+      lastCursor = kept[kept.length - 1]?.cursor;
+    } else {
+      rows = answers.flatMap((answer) => answer.data[namespace] ?? []);
+      if (options.order) rows = sortRows(rows, options.order);
+      if (limit !== null && limit > 0) rows = rows.slice(0, limit);
+    }
+    const total = answers.reduce((sum, answer) => sum + (answer.data[namespace]?.length ?? 0), 0);
+    const cut = rows.length < total;
     data[namespace] = rows;
+    const hasMore = cut || infos.some((i) => i.hasMore);
     const info: PageInfo = {
       limit,
       returned: rows.length,
-      // A shard with more, or rows cut here: there is more. No cursor: one
-      // shard's cursor does not page the merged order.
-      hasMore: cut || infos.some((i) => i.hasMore),
+      // A shard with more, or rows cut here: there is more. The next page
+      // starts after the last row returned, on every shard.
+      hasMore,
+      ...(hasMore && lastCursor !== undefined ? { nextCursor: lastCursor } : {}),
     };
     if (options.count) info.count = infos.reduce((total, i) => total + (i.count ?? 0), 0);
     if (options.aggregate) info.aggregate = mergeGroups(options.aggregate, infos.flatMap((i) => i.aggregate ?? []));
@@ -236,7 +271,7 @@ export function sortRows(rows: Record<string, unknown>[], order: Record<string, 
   return [...rows].sort((a, b) => compareBy(a, b, order) || compareValues(a.id, b.id));
 }
 
-function compareBy(a: Record<string, unknown>, b: Record<string, unknown>, order: Record<string, "asc" | "desc">): number {
+export function compareBy(a: Record<string, unknown>, b: Record<string, unknown>, order: Record<string, "asc" | "desc">): number {
   for (const [field, direction] of Object.entries(order)) {
     const result = compareValues(a[field], b[field]);
     if (result !== 0) return direction === "desc" ? -result : result;

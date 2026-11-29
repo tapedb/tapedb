@@ -136,10 +136,12 @@ Durable Object holds) or when it has committed `atWritesPerSecond` writes a
 second for half a minute, at the point that halves its rows, until the
 workspace has `max` shards. Rows that share one partition key cannot be
 divided, so a shard whose rows all have one key is left alone. It is off by
-default: once a workspace has several shards, named SQL queries and paging
-with a cursor are refused, and an app should meet that by choice.
-`defineTapeDB` throws if `auto` is on and the schema has named SQL queries
-or a relation between models that are not placed together. Each split is
+default: with several shards, a query that reads `$users` beside another
+model, an include between models not placed together, and a named SQL query
+that does not say how it runs across shards are refused, and an app should
+meet that by choice. `defineTapeDB` throws if `auto` is on and the schema has
+a named SQL query without `shards`, or a relation between models that are
+not placed together. Each split is
 logged as `workspace_shard_split` with its reason.
 
 An owner can also split a shard by hand:
@@ -195,9 +197,27 @@ with several shards to another jurisdiction is refused with
 
 Reads span shards on their own: the Worker asks every shard a query may
 touch, or only the key's shard when `where` pins the partition key, and merges
-the answers (ordered rows cut to the limit, counts, aggregate groups). Until
-later steps a read across shards cannot page with a cursor, include models
-that are not placed together, or run a named SQL query.
+the answers (ordered rows cut to the limit, counts, aggregate groups). Paging
+with a cursor works across shards: a cursor is the values the last row was
+ordered by, which mean the same on every shard, so `nextCursor` resumes all
+of them, and `loadMore()` on a live query widens every shard's subscription
+a page. A read across shards cannot include models that are not placed
+together.
+
+A named SQL query sees one shard's rows, so it says in the schema how it
+runs once there are several:
+
+```ts
+sqlQuery({ sql, params: { eventId: t.string() }, returns, shards: { key: "eventId" } })
+sqlQuery({ sql, returns, shards: { merge: { orderBy: { total: "desc" }, limit: 10 } } })
+```
+
+`key` runs it on the shard that owns that parameter's value: right for a
+statement about one partition key. `merge` runs it on every shard and puts
+the rows together, ordered by returned columns and cut to `limit`: right for
+a filter or a top-N the statement also orders and limits, wrong for an
+aggregate over the whole workspace, which each shard would answer for its
+own rows. A query that says neither is refused with `sql_across_shards`.
 
 Live queries follow the same rules. When `session:ready` says the workspace
 has more than one shard, the client reads `/shards` and subscribes a live
@@ -1571,7 +1591,7 @@ usually handles:
 | `shard_required` | 409 | the route answers for one shard and the workspace has several; add `?shard=<name>` |
 | `move_across_shards` | 409 | a workspace with several shards cannot move to another jurisdiction yet |
 | `replicated_across_shards` | 409 | a query reads `$users`, which every shard keeps whole, beside another model at the top level; read it alone, or include it from the other model |
-| `paging_across_shards`, `include_across_shards`, `sql_across_shards` | 409 | a read the Worker cannot yet answer across shards: a cursor page, an include between models not placed together, or a named SQL query. Filter on the partition key, or place the models together |
+| `include_across_shards`, `sql_across_shards` | 409 | a read the Worker cannot answer across shards: an include between models not placed together (place them together, or read them separately), or a named SQL query whose `sqlQuery()` has no `shards` |
 | `unknown_shard` | 400 | `?shard=` names a shard the workspace's directory does not have; read `/shards` again |
 | `shard_splitting` | 503 | the shard is in a split: writes wait while rows are copied, everything waits for the moments after the new directory is stored. Retry after `retry-after`; asking `/shards/split` again resumes a split that stopped |
 | `split_unsupported`, `invalid_split`, `split_conflict` | 409/400/409 | `/shards/split` refused: the workspace uses something a split cannot carry yet, the shard or `at` is not in the directory, or the directory changed during the split |

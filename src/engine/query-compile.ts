@@ -97,6 +97,8 @@ export interface CompiledNode {
   limit: number | null;
   /** True when the caller asked for `limit`; false for the implicit default. */
   explicitLimit: boolean;
+  /** Top level only: also report each row's cursor (see QueryOptions.rowCursors). */
+  rowCursors?: boolean;
   /** Top level only: also count every matching row. */
   count: boolean;
   /**
@@ -382,6 +384,7 @@ function compileNode(
     limit: options.aggregate !== undefined ? 0 : (options.limit ?? null),
     explicitLimit: options.limit !== undefined,
     count: options.count === true,
+    rowCursors: options.rowCursors === true,
     aggregate:
       options.aggregate === undefined ? null : compileAggregate(namespace, options.aggregate),
     children,

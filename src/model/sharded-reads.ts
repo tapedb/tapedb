@@ -74,7 +74,7 @@ export class ShardedReads {
     }
     const shards = shardsForQuery(directory, this.graph, document as never);
     if (shards.length === 1 && shards[0] === controlShard(directory)) return { kind: "parent" };
-    return { kind: "shards", shards, document: shardDocument(document as never) as QueryDocument };
+    return { kind: "shards", shards, document: shardDocument(document as never, { cursors: false }) as QueryDocument };
   }
 
   /** The read client for one shard, opened on first use. */
@@ -98,8 +98,38 @@ export class ShardedReads {
     return client;
   }
 
+  /**
+   * Rows shown per query once `loadMore()` has run, by query key. Each shard
+   * widens its own subscription a page at a time; the first `window` rows of
+   * the shards' rows together are the first `window` rows of the workspace.
+   */
+  private readonly windows = new Map<string, number>();
+  private readonly loadingMore = new Map<string, Promise<boolean>>();
+
+  /** Shows the next page of a live query that reads several shards. False when there is none. */
+  loadMore(key: string, plan: Extract<ReadPlan, { kind: "shards" }>, original: QueryDocument): Promise<boolean> {
+    const running = this.loadingMore.get(key);
+    if (running) return running;
+    const work = (async () => {
+      const state = this.state(plan, original, key);
+      const infos = Object.values(state.pageInfo ?? {}) as Array<{ hasMore?: boolean }>;
+      if (state.data === null || !infos.some((info) => info.hasMore)) return false;
+      const page = pageSize(original);
+      if (page === null) return false;
+      await Promise.all(plan.shards.map((shard) => this.client(shard).loadMore(plan.document)));
+      this.windows.set(key, (this.windows.get(key) ?? page) + page);
+      this.merges.delete(key);
+      for (const listener of [...this.listeners]) listener();
+      return true;
+    })().finally(() => this.loadingMore.delete(key));
+    this.loadingMore.set(key, work);
+    return work;
+  }
+
   /** The merged live state of `plan` across its shards. */
-  state(plan: Extract<ReadPlan, { kind: "shards" }>, original: QueryDocument): QueryState {
+  state(plan: Extract<ReadPlan, { kind: "shards" }>, original: QueryDocument, key?: string): QueryState {
+    const window = key === undefined ? undefined : this.windows.get(key);
+    if (window !== undefined) original = withLimit(original, window);
     const states = plan.shards.map((shard) => this.client(shard).getQueryState(plan.document));
     const error = states.find((state) => state.error)?.error ?? null;
     const isLoading = states.some((state) => state.isLoading);
@@ -154,6 +184,21 @@ export class ShardedReads {
 
   private changed(): void {
     this.merges.clear();
+    this.windows.clear();
     for (const listener of [...this.listeners]) listener();
   }
+}
+
+type Top = Record<string, { $?: { limit?: number } }>;
+
+/** The page size of a paged query: its top-level limit. */
+function pageSize(document: QueryDocument): number | null {
+  for (const node of Object.values(document as unknown as Top)) {
+    if (typeof node?.$?.limit === "number" && node.$.limit > 0) return node.$.limit;
+  }
+  return null;
+}
+
+function withLimit(document: QueryDocument, limit: number): QueryDocument {
+  return Object.fromEntries(Object.entries(document as unknown as Top).map(([name, node]) => [name, typeof node?.$?.limit === "number" ? { ...node, $: { ...node.$, limit } } : node])) as unknown as QueryDocument;
 }

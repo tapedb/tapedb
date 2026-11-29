@@ -51,7 +51,27 @@ export interface SqlQueryOptions<P extends QueryParams, R extends QueryColumns> 
    * :authSub and :authRole parameters the engine binds for the caller.
    */
   bypassReadRules?: boolean;
+  /**
+   * How to run the statement once the workspace has several shards (ADR
+   * 0002). A statement sees one shard's rows, so without this the query is
+   * refused there (`sql_across_shards`).
+   *
+   * - `{ key: "eventId" }`: run it on the one shard that owns this
+   *   parameter's value. For a statement that reads rows of one partition
+   *   key, which `partitionBy` keeps on one shard.
+   * - `{ merge: { orderBy?, limit? } }`: run it on every shard and put the
+   *   rows together, ordered by returned columns and cut to `limit` if given.
+   *   For a statement whose rows from each shard simply add up: a filter, a
+   *   search, a top-N it also orders and limits itself. Not for one that
+   *   aggregates over the whole workspace: each shard would answer for its
+   *   own rows and the answers would sit side by side.
+   */
+  shards?: SqlAcrossShards;
 }
+
+export type SqlAcrossShards =
+  | { key: string }
+  | { merge: { orderBy?: Record<string, "asc" | "desc">; limit?: number } };
 
 export interface SqlQuery<P extends QueryParams = QueryParams, R extends QueryColumns = QueryColumns> {
   readonly tag: "sqlQuery";
@@ -60,6 +80,7 @@ export interface SqlQuery<P extends QueryParams = QueryParams, R extends QueryCo
   readonly returns: R;
   readonly role: RoleName;
   readonly bypassReadRules: boolean;
+  readonly shards?: SqlAcrossShards;
 }
 
 export type SqlQueries = Record<string, SqlQuery>;
@@ -80,6 +101,7 @@ export function sqlQuery<P extends QueryParams = {}, R extends QueryColumns = Qu
     returns: options.returns,
     role: options.role ?? "member",
     bypassReadRules: options.bypassReadRules === true,
+    ...(options.shards === undefined ? {} : { shards: options.shards }),
   };
 }
 
@@ -187,6 +209,23 @@ export function checkSqlQuery(name: string, query: unknown): SqlQuery {
   for (const used of prepared.names) {
     if (!(used in definition.params) && !(AUTH_PARAMS as readonly string[]).includes(used)) {
       throw new Error(`${label}: :${used} is not in params.`);
+    }
+  }
+  const across = definition.shards as { key?: unknown; merge?: { orderBy?: unknown; limit?: unknown } } | undefined;
+  if (across !== undefined) {
+    if (typeof across !== "object" || across === null || ("key" in across) === ("merge" in across)) throw new Error(`${label}.shards: give either { key } or { merge }.`);
+    if ("key" in across) {
+      const param = definition.params[across.key as string] as { kind?: string; isOptional?: boolean } | undefined;
+      if (typeof across.key !== "string" || !param) throw new Error(`${label}.shards.key: "${String(across.key)}" is not one of the query's params.`);
+      if ((param.kind !== "string" && param.kind !== "number") || param.isOptional) throw new Error(`${label}.shards.key: "${across.key}" must be a required string or number param, like a partition key.`);
+    } else {
+      const merge = across.merge;
+      if (typeof merge !== "object" || merge === null) throw new Error(`${label}.shards.merge: an object, { orderBy?, limit? }.`);
+      for (const [column, direction] of Object.entries((merge.orderBy ?? {}) as Record<string, unknown>)) {
+        if (!(column in definition.returns)) throw new Error(`${label}.shards.merge.orderBy: "${column}" is not a column the query returns.`);
+        if (direction !== "asc" && direction !== "desc") throw new Error(`${label}.shards.merge.orderBy.${column}: "asc" or "desc".`);
+      }
+      if (merge.limit !== undefined && (!Number.isInteger(merge.limit) || (merge.limit as number) < 1)) throw new Error(`${label}.shards.merge.limit: a whole number of at least 1.`);
     }
   }
   return definition;
