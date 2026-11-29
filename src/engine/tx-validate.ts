@@ -37,6 +37,7 @@ const OP_KINDS = new Set<TxOpKind>([
   "deleteMany",
   "update",
   "merge",
+  "adjust",
   "link",
   "unlink",
   "delete",
@@ -86,8 +87,22 @@ export interface ValidatedLinkOp {
   foreignKeyColumn: string;
 }
 
+/** `adjust`: resolved to a patch of the new value when it is applied (tx-apply.ts). */
+export interface ValidatedAdjustOp {
+  kind: "adjust";
+  namespace: string;
+  id: string;
+  /** The attribute's API name, for messages. */
+  field: string;
+  column: string;
+  by: number;
+  min?: number;
+  max?: number;
+}
+
 export type ValidatedOp =
   | ValidatedBulkOp
+  | ValidatedAdjustOp
   | ValidatedValuesOp
   | ValidatedDeleteOp
   | ValidatedLinkOp;
@@ -291,6 +306,23 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
         values: validateValues(namespace, value.values, context),
         createValues: validateValues(namespace, value.create, context),
       };
+    case "adjust": {
+      const field = value.field;
+      const attribute = typeof field === "string" ? namespace.attributes[field] : undefined;
+      if (typeof field !== "string" || attribute === undefined) throw new TxError("unknown_attribute", `Unknown attribute "${String(field)}" on namespace "${namespaceName}".`, { txId: context.txId, opIndex: context.opIndex });
+      if (attribute.type !== "number" || attribute.personal !== undefined || attribute.references !== undefined) throw invalidOp(`"${field}" cannot be adjusted: only a plain number field can.`, context);
+      const number = (name: string, raw: unknown, required: boolean): number | undefined => {
+        if (raw === undefined && !required) return undefined;
+        if (typeof raw !== "number" || !Number.isFinite(raw)) throw invalidOp(`adjust "${name}" must be a number.`, context);
+        return raw;
+      };
+      const by = number("by", value.by, true)!;
+      if (by === 0) throw invalidOp('adjust "by" must not be zero.', context);
+      const min = number("min", value.min, false);
+      const max = number("max", value.max, false);
+      if (min !== undefined && max !== undefined && min > max) throw invalidOp('adjust "min" is above "max".', context);
+      return { kind: "adjust", namespace: namespaceName, id, field, column: toSnakeCase(field), by, ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) };
+    }
     case "delete":
       return { kind: "delete", namespace: namespaceName, id };
     case "link":

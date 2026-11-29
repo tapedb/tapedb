@@ -383,8 +383,18 @@ export type CreateData<F, M extends Models = Models> = { id?: string } & Require
   [K in HasManyKeys<F>]?: HasManyInput<F[K], M>;
 };
 
+/**
+ * Counts on a number field from the value the row holds when the write
+ * runs: `{ decrement: 1, min: 0 }` sells the last seat once, however many
+ * buyers send it at the same moment; the others are refused with
+ * `bound_exceeded`.
+ */
+export type NumberAdjust =
+  | { increment: number; decrement?: never; min?: number; max?: number }
+  | { decrement: number; increment?: never; min?: number; max?: number };
+
 export type UpdateData<F, M extends Models = Models> = {
-  [K in ScalarKeys<F>]?: InputOf<F[K]>;
+  [K in ScalarKeys<F>]?: InputOf<F[K]> | (F[K] extends Field<"number", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never);
 } & {
   [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>;
 } & {

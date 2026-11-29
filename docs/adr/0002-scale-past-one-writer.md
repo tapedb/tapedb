@@ -829,3 +829,26 @@ Tests wipe each shard at the bad moment: the old shard comes back with all
 60 rows, answers 503, and after its alarm holds only its own; a new shard
 lost after two batches is filled again with exactly its rows; a row
 deleted after an abandoned copy does not reappear.
+
+**Phase 4, step 0: counting in the transaction (2026-11-29).** Escrow
+quantities need something the engine did not have at all: a decrement that
+is decided by the value in the row when the transaction runs. Every write
+so far set a value the client had computed, so two buyers who read "1 left"
+could both write "0". The new op `adjust` (`update({ data: { left: {
+decrement: 1, min: 0 } } })`) adds to a number field inside the transaction
+and refuses the transaction with `bound_exceeded` when the result would
+pass `min` or `max`. It is applied as a patch of the value it comes to, so
+row rules, the log, replay, webhooks, audit and live queries treat it as
+the update it is; the log keeps the `adjust` itself, and a replay computes
+from the same state. Across shards it is one more op of a transaction: on
+the row's shard, and all-or-nothing with the other shards' parts.
+
+Tests: 20 seats and 50 concurrent buyers give exactly 20 sales and 30
+refusals; a refused transaction leaves its other ops unapplied; a retry
+counts once; a rule sees the new value; the count survives a rebuild from
+R2; a bundle across two shards is not charged when one of them is sold out.
+The workerd drill sells 30 of 30 to 80 concurrent buyers through the client.
+
+This is one row on one shard, so it has one shard's write rate. `t.stock()`,
+which spreads one quantity over pools on several shards so that a decrement
+needs only the local pool, is built on this op and is the next step.

@@ -32,6 +32,39 @@ interface SplitResult {
   after: TxOp[];
 }
 
+/**
+ * Takes `{ increment }` and `{ decrement }` out of an update's data: each is
+ * an `adjust` op, applied by the engine to the value the row then holds
+ * rather than to the one this client last read. `min` and `max` refuse the
+ * write when the result would pass them.
+ */
+function splitAdjusts(model: ModelInfo, rowId: string, data: Record<string, unknown>): { data: Record<string, unknown>; adjusts: TxOp[] } {
+  const rest: Record<string, unknown> = {};
+  const adjusts: TxOp[] = [];
+  for (const [key, value] of Object.entries(data)) {
+    const counted = model.scalars[key]?.kind === "number" && typeof value === "object" && value !== null && !Array.isArray(value)
+      ? (value as { increment?: unknown; decrement?: unknown; min?: unknown; max?: unknown })
+      : null;
+    if (counted === null || (counted.increment === undefined && counted.decrement === undefined)) {
+      rest[key] = value;
+      continue;
+    }
+    const amount = counted.increment ?? counted.decrement;
+    if (counted.increment !== undefined && counted.decrement !== undefined) throw new Error(`"${model.key}.update": ${key} takes increment or decrement, not both.`);
+    if (typeof amount !== "number" || !Number.isFinite(amount) || amount === 0) throw new Error(`"${model.key}.update": ${key}.${counted.increment !== undefined ? "increment" : "decrement"} must be a number other than 0.`);
+    for (const bound of ["min", "max"] as const) {
+      if (counted[bound] !== undefined && (typeof counted[bound] !== "number" || !Number.isFinite(counted[bound] as number))) throw new Error(`"${model.key}.update": ${key}.${bound} must be a number.`);
+    }
+    adjusts.push({
+      op: "adjust", namespace: model.key, id: rowId, field: key,
+      by: counted.increment !== undefined ? amount : -amount,
+      ...(counted.min === undefined ? {} : { min: counted.min as number }),
+      ...(counted.max === undefined ? {} : { max: counted.max as number }),
+    });
+  }
+  return { data: rest, adjusts };
+}
+
 function splitData(
   graph: Record<string, ModelInfo>,
   model: ModelInfo,
@@ -415,8 +448,11 @@ export function plan(graph: Record<string, ModelInfo>, model: ModelInfo, method:
       const rowId = requireId(model, args.where as { id?: unknown });
       const key = partitionKey(model, args.where as Args, "update");
       refusePartitionChange(model, args.data as Args, key);
-      const { values, before, after } = splitData(graph, model, rowId, (args.data ?? {}) as Args, true);
-      return { kind: "write", ops: placed(graph, model, rowId, key, [...before, { op: "patch", namespace: model.key, id: rowId, values }, ...after]), id: rowId };
+      const { data, adjusts } = splitAdjusts(model, rowId, (args.data ?? {}) as Args);
+      const { values, before, after } = splitData(graph, model, rowId, data, true);
+      // A patch only when something is set: an update that only counts is its adjust ops.
+      const patch: TxOp[] = Object.keys(values).length > 0 || adjusts.length === 0 ? [{ op: "patch", namespace: model.key, id: rowId, values }] : [];
+      return { kind: "write", ops: placed(graph, model, rowId, key, [...before, ...patch, ...adjusts, ...after]), id: rowId };
     }
     case "upsert": {
       const rowId = requireId(model, args.where as { id?: unknown });

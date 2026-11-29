@@ -727,6 +727,13 @@ export default schema({
     await Promise.all(Array.from({ length: 30 }, (_, n) => db.account.create({ data: { id: `after-${n}`, owner: "after" } })));
     assert.equal(await db.account.count(), 370);
 
+    // Counting in the transaction: 30 left, 80 buyers at once, 30 get one.
+    await db.account.create({ data: { id: "stock", owner: "stock", balance: 30 } });
+    const buys = await Promise.allSettled(Array.from({ length: 80 }, () => db.account.update({ where: { id: "stock" }, data: { balance: { decrement: 1, min: 0 } } })));
+    assert.equal(buys.filter((buy) => buy.status === "fulfilled").length, 30);
+    assert.equal((await db.account.findUnique({ where: { id: "stock" } })).balance, 0);
+    await db.account.delete({ where: { id: "stock" } });
+
     // One export of the whole workspace.
     const { token } = await (await fetch(`${url}/_tapedb/claim`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceId: workspace }) })).json();
     const text = await (await fetch(`${url}/engine/workspaces/${workspace}/export`, { headers: { authorization: `Bearer ${token}` } })).text();

@@ -120,7 +120,8 @@ export function applyOptimisticOps(
       op.op === "unlink" ||
       op.op === "delete" ||
       op.op === "patchMany" ||
-      op.op === "deleteMany"
+      op.op === "deleteMany" ||
+      op.op === "adjust"
     ) {
       continue;
     }
@@ -155,6 +156,14 @@ export function applyOptimisticOp(
         else applyValues(data, op.namespace, id, op.values);
       }
       return data;
+    case "adjust": {
+      // On the value the cache holds, if it holds the row; the engine's
+      // answer replaces it, and a refusal (`bound_exceeded`) rolls it back.
+      const held = findEntity(data, op.id);
+      const current = held === undefined ? undefined : (held as Record<string, unknown>)[op.field];
+      if (typeof current === "number") applyValues(data, op.namespace, op.id, { [op.field]: current + op.by });
+      return data;
+    }
     case "insert":
     case "patch":
     case "update":
