@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-11-30
 
 - `index({ global: true })`: a global secondary index for a string or number field. Entries are placed by the value, so a read across shards whose `where` pins the field to one value asks only the shards that hold matching rows (falling back to every shard past 512 rows or while the directory changes). Writes to the field keep the entries, across shards when they live elsewhere. New engine migration `tapedb_0013_global_index`.
 - Unique fields are unique across shards. Each value has a row in an engine index placed by the value; a write that takes or frees a value another shard keeps becomes a transaction across shards, which the Worker builds by itself. Existing rows are indexed when a shard first runs this version; no app migration is needed. New engine migration `tapedb_0012_unique_index`.
