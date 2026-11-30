@@ -246,6 +246,8 @@ export interface FetchResponseLike {
   body?: ReadableStream<Uint8Array> | null;
   ok: boolean;
   status: number;
+  /** Read where present: a view's ETag. */
+  headers?: { get(name: string): string | null };
   json(): Promise<unknown>;
 }
 
@@ -855,6 +857,60 @@ class DataClientImpl {
       const error = readServerError(await response.json().catch(() => null));
       throw new ServerError(error?.code ?? "http_error", error?.message ?? `Erasure failed with HTTP ${response.status}.`, response.status);
     }
+  }
+
+  /**
+   * Reads a published view (GET /views/<name>). No claim is sent: the view
+   * is what anyone may read. With `etag`, a view that has not changed
+   * answers `{ unchanged: true }`.
+   */
+  async viewOnce(name: string, params?: Record<string, unknown>, etag?: string): Promise<{ rows: Array<Record<string, unknown>>; etag: string | null; every: number | null; unchanged: boolean }> {
+    if (!name) throw new Error("A view name is required.");
+    const problem = this.configProblem();
+    if (problem) throw new Error(problem);
+    const search = new URLSearchParams();
+    for (const [key, value] of Object.entries(params ?? {})) {
+      if (value === undefined || value === null) continue;
+      search.set(key, value instanceof Date ? String(value.getTime()) : typeof value === "object" ? JSON.stringify(value) : String(value));
+    }
+    const response = await this.fetchImpl(`${this.config.apiUrl}/engine/workspaces/${this.config.workspaceId}/views/${encodeURIComponent(name)}${search.size ? `?${search}` : ""}`, {
+      method: "GET",
+      headers: etag ? { "if-none-match": etag } : {},
+    });
+    if (response.status === 304) return { rows: [], etag: etag ?? null, every: null, unchanged: true };
+    const body = (await response.json().catch(() => null)) as { ok?: boolean; data?: { rows?: Array<Record<string, unknown>> }; view?: { every?: number } } | null;
+    if (!response.ok || !body?.ok || !Array.isArray(body.data?.rows)) {
+      const error = readServerError(body);
+      throw new ServerError(error?.code ?? "http_error", error?.message ?? `View failed with HTTP ${response.status}.`, response.status);
+    }
+    return { rows: body.data.rows, etag: response.headers?.get("etag") ?? null, every: typeof body.view?.every === "number" ? body.view.every : null, unchanged: false };
+  }
+
+  /** Polls a published view once per its interval and calls `listener` when its rows change. */
+  watchView(name: string, params: Record<string, unknown> | undefined, listener: (rows: Array<Record<string, unknown>>) => void, options: { onError?: (error: unknown) => void } = {}): () => void {
+    let stopped = false;
+    let etag: string | undefined;
+    let every = 1_000;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = async () => {
+      if (stopped) return;
+      try {
+        const answer = await this.viewOnce(name, params, etag);
+        if (answer.every !== null) every = answer.every;
+        if (!answer.unchanged && !stopped) {
+          etag = answer.etag ?? undefined;
+          listener(answer.rows);
+        }
+      } catch (error) {
+        options.onError?.(error);
+      }
+      if (!stopped) timer = setTimeout(() => void poll(), every);
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      if (timer !== null) clearTimeout(timer);
+    };
   }
 
   /** Runs a named SQL query from the schema (POST /sql). */

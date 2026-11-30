@@ -652,13 +652,25 @@ async function shardsDrill() {
   const dir = join(project, "shards");
   mkdirSync(dir, { recursive: true });
   run(process.execPath, [cli, "init", "--dir", dir, "--no-install", "--no-start"], { cwd: project });
-  const source = `import { model, schema, t } from "@tapedb/tapedb/schema";
+  const source = `import { model, role, schema, sqlQuery, t } from "@tapedb/tapedb/schema";
 export default schema({
+  spot: model({ aisle: t.string(), number: t.number() }).access({ read: role("guest") }),
   account: model({ owner: t.string(), balance: t.number().default(0), entries: t.hasMany("entry") }),
   entry: model({ amount: t.number(), account: t.belongsTo("account", { onDelete: "cascade" }) }).partitionBy("account"),
   show: model({ name: t.string(), seats: t.stock() }),
   post: model({ feed: t.string(), body: t.string(), at: t.number() }).partitionBy("feed", { buckets: 8 }),
   ticket: model({ buyer: t.string(), show: t.string() }),
+}, {
+  queries: {
+    spots: sqlQuery({
+      role: "guest",
+      params: { aisle: t.string() },
+      returns: { id: t.string(), number: t.number() },
+      sql: "SELECT id, number FROM spot WHERE aisle = :aisle ORDER BY number",
+      published: { every: 1 },
+      shards: { merge: { orderBy: { number: "asc" } } },
+    }),
+  },
 });
 `;
   writeFileSync(join(dir, "tapedb.schema.ts"), source);
@@ -821,8 +833,28 @@ export default schema({
     // The quantity is carried whole in its row, and the shards' pools are not exported.
     assert.equal(lines.find((line) => line.type === "row" && line.model === "show").data.seats, 0);
     assert.equal(lines.some((line) => line.model === "$stock"), false);
+    // A published view: no claim, one run per interval, the edge cache between.
+    await db.$transaction(Array.from({ length: 20 }, (_, n) => db.spot.create({ data: { aisle: "A", number: n } })));
+    const viewUrl = `${url}/engine/workspaces/${workspace}/views/spots?aisle=A`;
+    let viewed = null;
+    for (let waited = 0; waited < 60_000; waited += 1000) {
+      const response = await fetch(viewUrl);
+      if (response.status === 200) { viewed = response; break; }
+      assert.equal(response.status, 404, await response.text());
+      await sleep(1000);
+    }
+    assert.ok(viewed, "the view never answered");
+    let viewBody = await viewed.json();
+    for (let waited = 0; viewBody.data.rows.length < 20 && waited < 5000; waited += 500) { await sleep(1100); viewBody = await (await fetch(viewUrl)).json(); }
+    assert.deepEqual(viewBody.data.rows.map((row) => row.number), Array.from({ length: 20 }, (_, n) => n));
+    const etag = (await fetch(viewUrl)).headers.get("etag");
+    const crowd = await Promise.all(Array.from({ length: 50 }, () => fetch(viewUrl, { headers: { "if-none-match": etag } })));
+    assert.equal(crowd.every((response) => response.status === 304 || response.status === 200), true);
+    const sources = crowd.map((response) => response.headers.get("x-tapedb-view"));
+    assert.equal(sources.filter((source) => source === "hit").length >= 40, true, JSON.stringify(sources));
+    assert.equal((await fetch(`${url}/engine/workspaces/${randomUUID()}/views/spots?aisle=A`)).status, 404);
     db.$close();
-    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, one export`);
+    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, a published view served from the cache, one export`);
   } catch (error) {
     console.log(log.join("").split("\n").slice(-40).join("\n"));
     throw error;

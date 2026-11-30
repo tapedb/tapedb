@@ -246,6 +246,44 @@ a filter or a top-N the statement also orders and limits, wrong for an
 aggregate over the whole workspace, which each shard would answer for its
 own rows. A query that says neither is refused with `sql_across_shards`.
 
+### Published views
+
+A named SQL query can be published: readable by anyone, without a claim,
+from the edge cache.
+
+```ts
+seatMap: sqlQuery({
+  role: "guest",
+  params: { section: t.string() },
+  returns: { id: t.string(), number: t.number(), held: t.boolean() },
+  sql: "SELECT id, number, held FROM seat WHERE section = :section ORDER BY number",
+  published: { every: "1s" },
+  shards: { merge: { orderBy: { number: "asc" } } },
+}),
+```
+
+`GET /engine/workspaces/<id>/views/seatMap?section=A` answers
+`{ ok, data: { rows }, view: { name, publishedAt, every } }` with no
+`Authorization`. The Worker runs the query as a guest at most once per
+`every` (1 second to 1 hour; seconds, or `"500ms"`-style strings from
+`"1s"`) for each set of parameters and keeps the answer in the edge cache
+(`caches.default`) for that long; viewers who miss the cache together in one
+Worker share one run. So everyone looking at a seat map costs the shard one
+run a second at each Cloudflare location, however many they are. Answers
+carry an `ETag`, and `If-None-Match` gets 304 while the rows have not
+changed. `Access-Control-Allow-Origin: *` lets any page read them.
+
+From the client, `db.$view("seatMap", { section: "A" })` reads it once and
+`db.$watchView("seatMap", { section: "A" }, (rows) => ...)` follows it,
+asking once per interval; neither sends the signed-in user's claim.
+
+What a published view shows is what a guest may read: it must say
+`role: "guest"`, and a model whose read rule asks for more refuses it. A
+view answers only for a workspace whose state is in R2 (after its first
+flush, within half a minute of its first write), so the open route cannot be
+used to create workspaces; until then it answers 404 `unknown_workspace`.
+Parameters come from the URL, typed as declared; an unknown parameter is 400.
+
 Live queries follow the same rules. When `session:ready` says the workspace
 has more than one shard, the client reads `/shards` and subscribes a live
 query on a read-only socket per shard it may touch (one when `where` pins the

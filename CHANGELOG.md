@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Published views: `sqlQuery({ role: "guest", published: { every: "1s" } })` is readable by anyone at `GET /engine/workspaces/<id>/views/<name>?<params>`, with no claim. The Worker runs it at most once per interval for each parameter set and serves the edge cache's copy between, with an ETag for 304s. `db.$view()` reads one and `db.$watchView()` follows one.
 - Relays for live queries: a shard that holds `live.relayAt` sockets (2,000 by default) sends new ones to relays (`live.relays`, 16), Durable Objects of the same class that need no new binding. Viewers on a relay who watch the same query with the same role share one subscription at the shard; presence and topics go over each viewer's own socket to the shard. `live: { relayAt: false }` turns it off. New metric `sockets.relayed`.
 - Fixed: in Node, a live query started after a shard split could wait about ten seconds for its first answer, and a split could leave a client's live queries on a socket the server had closed. Node keeps a socket closing for seconds after the server's close frame and drops what is sent into it; the client now opens a new socket as soon as it finds one closing.
 - `partitionBy(field, { buckets: n })` spreads one key's rows over n shard keys, so one busy key (a chat room, a feed) is written on several shards instead of one. Writes are unchanged; a read of the key asks each bucket's shard and merges them in order, and a split can divide one bucketed key. 2 to 256 buckets, plain fields only.

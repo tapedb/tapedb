@@ -28,7 +28,8 @@ import { resolveWriteLimits, type LimitsOptions } from "../engine/rate-limits";
 import { fileRulesConfigured, resolveFileRules } from "../engine/file-access";
 import { DEFAULT_RELAY_AT, DEFAULT_RELAYS, deploymentConfig, type DeploymentConfig } from "../engine/config";
 import { configureRetention, type RetentionOptions } from "../engine/durability/retention";
-import { isWorkspaceId, parseShardName } from "../engine/r2-keys";
+import { isWorkspaceId, manifestKey, parseShardName } from "../engine/r2-keys";
+import { defaultViewCache, viewCacheKey, viewEtag, viewParams, viewResponse, type ViewAnswer, type ViewCache } from "./views";
 import { WorkspaceRoom, type StockLedger, type WorkspaceRoomOptions } from "../engine/workspace-room";
 import { RELAY_TO_HEADER } from "../engine/live-relay";
 import { sourceEnvironment, readMove } from "../engine/workspace-move";
@@ -452,6 +453,64 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
  * so the caller names the shard.
  */
 const PER_SHARD_ROUTES: ReadonlySet<string> = new Set(["/import", "/log", "/metrics", "/webhooks", "/webhooks/deliveries", "/webhooks/retry"]);
+
+/** Viewers who miss the cache together, by cache key, wait for one run. */
+const viewRuns = new Map<string, Promise<ViewAnswer>>();
+let viewCache: ViewCache | null = null;
+
+/** Tests give views a cache of their own; the edge cache otherwise. */
+export function useViewCache(cache: ViewCache | null): void {
+  viewCache = cache;
+  viewRuns.clear();
+}
+
+/**
+ * A published view (views.ts): the named query run as a guest, at most once
+ * per interval for each parameter set, and the edge cache's copy between.
+ */
+async function publishedViewFetch(env: Env, workspaceId: string, name: string, url: URL, request: Request, queries: DeploymentConfig["queries"]): Promise<Response> {
+  const query = Object.hasOwn(queries, name) ? queries[name] : undefined;
+  if (query === undefined || query.publishedEveryMs === undefined) return apiError(404, "unknown_view", `There is no published view "${name}".`);
+  const parsed = viewParams(query, url.searchParams);
+  if ("error" in parsed) return apiError(400, "invalid_view_params", parsed.error);
+  const maxAge = Math.max(1, Math.floor(query.publishedEveryMs / 1000));
+  const cache = (viewCache ??= defaultViewCache());
+  const key = viewCacheKey(url.host, workspaceId, name, parsed.params);
+  const hit = await cache.match(key);
+  if (hit !== null) return viewResponse(hit, maxAge, request.headers.get("if-none-match"), "hit");
+  let run = viewRuns.get(key);
+  if (run === undefined) {
+    run = (async (): Promise<ViewAnswer> => {
+      // Only a workspace that exists: an open route must not create objects.
+      if ((await env.DATA.head(manifestKey(workspaceId))) === null) {
+        const body = JSON.stringify({ ok: false, error: { code: "unknown_workspace", message: "No such workspace, or it has not saved anything yet." } });
+        const answer = { status: 404, body, etag: "" };
+        await cache.put(key, answer, Math.min(maxAge, 5));
+        return answer;
+      }
+      const now = Math.floor(Date.now() / 1000);
+      const claim = { sub: "__tapedb_public", workspaceId, role: WORKSPACE_ROLE_LEVELS.GUEST, iat: now, exp: now + 60 };
+      const sent = JSON.stringify({ name, params: parsed.params });
+      const inner = new Request(roomUrl("/sql"), { method: "POST", headers: { [TRUSTED_CLAIM_HEADER]: encodeTrustedRoleClaim(claim), "content-type": "application/json" }, body: sent });
+      const response = await routeTwice(env, workspaceId, (directory) => directory.ranges.length > 1
+        ? sqlFetch(env, inner, directory, queries, sent)
+        : postTo(env, controlShard(directory), inner, directory, sent));
+      const text = await response.text();
+      let body = text;
+      if (response.ok) {
+        const answer = JSON.parse(text) as { data?: { rows?: unknown[] } };
+        body = JSON.stringify({ ok: true, data: { rows: answer.data?.rows ?? [] }, view: { name, publishedAt: Date.now(), every: query.publishedEveryMs } });
+      }
+      const answer = { status: response.status, body, etag: response.ok ? await viewEtag(JSON.stringify(JSON.parse(body).data)) : "" };
+      // A refusal is cached briefly, so a bad link cannot keep the shard busy;
+      // a failure is not cached at all.
+      if (response.status < 500) await cache.put(key, answer, response.ok ? maxAge : Math.min(maxAge, 5));
+      return answer;
+    })().finally(() => viewRuns.delete(key));
+    viewRuns.set(key, run);
+  }
+  return viewResponse(await run, maxAge, request.headers.get("if-none-match"), "miss");
+}
 
 /**
  * A socket for a shard. A shard that holds as many sockets as `live.relayAt`
@@ -969,6 +1028,16 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       if (!roomPath.startsWith("/files/") && roomPath.includes("//")) {
         await discardBody(request);
         return apiError(404, "no_route", `No route for ${request.method} ${url.pathname}.`);
+      }
+
+      // A published view is the one engine route without a claim (views.ts).
+      if (roomPath.startsWith("/views/")) {
+        await discardBody(request);
+        if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, HEAD", "access-control-allow-headers": "if-none-match", "access-control-max-age": "86400" } });
+        if (request.method !== "GET" && request.method !== "HEAD") return apiError(405, "method_not_allowed", "Read a view with GET.");
+        let name: string;
+        try { name = decodeURIComponent(roomPath.slice("/views/".length)); } catch { return apiError(404, "unknown_view", "No such view."); }
+        return publishedViewFetch(env, workspaceId, name, url, request, config.queries);
       }
 
       // Every engine route needs a verified claim before a Durable Object is
