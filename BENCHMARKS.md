@@ -253,9 +253,36 @@ it. ADR 0002's gate is the full size on real Cloudflare: 100,000 seats in
 500 sections and 250,000 buyers over ten minutes, with the p99 hold latency
 recorded here.
 
-**Not yet run on Cloudflare.** What is recorded so far is `tapedb dev`
-(workerd) on one 2-CPU machine, where every Durable Object shares one
-process, so latency there is the machine's, not the design's:
+**On Cloudflare (the gate), TapeDB 0.6.3, 2026-11-30: passed.**
+`bash scripts/onsale-cloud.sh` from a laptop on a home connection in the
+Netherlands against a `workers.dev` deployment (Durable Objects in WEUR);
+report in `bench/results/onsale-cloud-2026-11-30.json`.
+
+| | |
+| --- | --- |
+| Load | 100,000 seats in 500 sections; 250,000 buyers over 10 minutes, 2,000 at once; holds of 60 s; 60% pay |
+| Shards | split 8 times before the first buyer, then 6 times under load: 15 at the end |
+| Correctness | every check passed: 99,975 seats sold and none twice; every expired hold released; every order a buyer was told is paid is paid; 0 buyers failed |
+| Holds | 71,396 (74 a second); p50 165 ms, p95 1,783 ms, **p99 4,699 ms**, max 39 s |
+| Pays | 42,244; p50 62 ms, p95 207 ms, p99 508 ms; 598 paid after their hold ended and were refused |
+| Sold-out answers | 581,482 (buyers who found their section empty and tried another) |
+| Splits under load | moved 1,532 to 4,397 rows each; writes held 1.5 s to 5.0 s while each finished |
+
+What it says. Correctness held under load and splits. Latency did not stay
+low: hold p99 was under 1 s for the first four minutes, then rose to 12 s
+as sections sold out and buyers retried across them, and each split under
+load held writes for 1.5 to 5 s, against ADR 0002's aim of 100 ms. Those
+two are the next work. The buyers ran from one laptop, so a share of the
+latency is the client's.
+
+The first run, on 0.6.2 with no split before the sale, failed: one shard
+took 2,000 buyers at once and answered "overloaded" as 500s (143,982
+buyers failed), and sections sold up to 228 of 200 seats. The four bugs it
+found are fixed in 0.6.3 (CHANGELOG).
+
+Before Cloudflare, on `tapedb dev` (workerd) on one 2-CPU machine, where
+every Durable Object shares one process, so latency there is the machine's,
+not the design's:
 
 | Run (2026-11-30, workerd, one machine) | Result |
 | --- | --- |

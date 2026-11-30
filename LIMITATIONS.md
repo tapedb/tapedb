@@ -4,10 +4,13 @@
 
 - **Cloudflare only.** TapeDB is a library for Workers, Durable Objects and R2.
   It has no hosted control plane; you deploy and operate it in your own account.
-- **One writer per workspace.** Each workspace is one Durable Object, so
-  transactions are serializable without locks. A transaction or join stays in
-  one workspace, and there is no active-active setup. Reads span workspaces
-  with `db.$across`.
+- **One writer per shard.** A workspace starts as one Durable Object and splits
+  into shards when it needs more; each shard is the only writer of its rows,
+  so transactions are serializable without locks, and a transaction across
+  shards commits on all of them or none. A split under load holds writes to
+  that shard for seconds, not milliseconds. A transaction or join stays in one
+  workspace, and there is no active-active setup. Reads span workspaces with
+  `db.$across`.
 - **Identity is yours.** TapeDB verifies short-lived claims and works with the
   auth you already have, as an ORM does; it does not manage users, sessions,
   passwords or memberships.

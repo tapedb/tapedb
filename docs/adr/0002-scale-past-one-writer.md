@@ -1164,3 +1164,18 @@ Durable Object's overload now answers 503 with Retry-After, and the drill
 can split before the doors open (`--presplit`). The gate is run again on
 0.6.3.
 
+**The gate on real Cloudflare, second run (2026-11-30, 0.6.3): passed.**
+100,000 seats in 500 sections, 250,000 buyers over ten minutes, 2,000 at
+once, the workspace split 8 times before the first buyer and 6 times under
+load (15 shards). No seat sold twice (99,975 sold), every expired hold was
+released, every paid order is paid, no buyer failed. Hold p99 4,699 ms
+(p50 165 ms), published in `BENCHMARKS.md`. By the gate's terms TapeDB is
+ready for large production.
+
+Not met, and next: a split under load held writes 1.5 to 5 s, not the
+100 ms this ADR aims for; hold latency rose from under 1 s to 12 s p99 in
+the second half, as sections sold out and buyers retried across them. Also
+still open: the 16-shard end-to-end run, a prepared part reaching R2 only
+at the next flush, merging SQL aggregate totals across shards, and 2PC
+steps on the tape for workspaces with personal fields.
+
