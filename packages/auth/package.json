@@ -1,6 +1,6 @@
 {
   "name": "@tapedb/auth",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Better Auth adapter for tapedb: users, sessions and members in a dedicated auth Durable Object.",
   "keywords": [
     "tapedb",
@@ -30,7 +30,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@tapedb/tapedb": "0.6.2"
+    "@tapedb/tapedb": "0.6.3"
   },
   "peerDependencies": {
     "better-auth": "^1.7.25"

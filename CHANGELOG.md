@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.3 - 2026-11-30
 
 Found by the on-sale drill on real Cloudflare, which failed (seats sold past capacity, 144,000 of 250,000 buyers refused), and by the history checker once it split shards while holds were open:
 
