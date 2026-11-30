@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a transaction across shards could leave its deciding shard answering "pending" for good. When the deciding shard gave up waiting for its turn (or found the attempt already aborted, or a borrow of stock threw), it returned without forgetting that it was deciding, so a shard that had prepared its part kept asking, kept hearing "pending", and refused every write until the object restarted. Every way out of a decision now ends it. Found by a new randomized history checker (`test/shards-history.test.ts`): concurrent transfers and seat sales over four shards with calls between objects cut before and after they run, delayed, retried, and shards rebuilt from R2, checked afterwards for money, seats, partial or doubled transactions and answers that were not true.
+
 ## 0.6.0 - 2026-11-30
 
 - `index({ global: true })`: a global secondary index for a string or number field. Entries are placed by the value, so a read across shards whose `where` pins the field to one value asks only the shards that hold matching rows (falling back to every shard past 512 rows or while the directory changes). Writes to the field keep the entries, across shards when they live elsewhere. New engine migration `tapedb_0013_global_index`.

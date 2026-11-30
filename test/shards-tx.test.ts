@@ -199,6 +199,21 @@ describe("a transaction across shards", () => {
     expect(await last.room.txDecide({ ...part(3, idOn(3, "l")), attempt: "attempt-2" })).toMatchObject({ ok: true });
   });
 
+  test("a decision that gave up waiting does not leave the transaction pending for good", async () => {
+    const h = await harness();
+    const claim: RoleClaim = { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER, iat: 0, exp: Math.floor(Date.now() / 1000) + 600 };
+    const part: TxPart = { txId: "gave-up", attempt: "attempt-1", decider: shards[3]!, claim, epoch: 1, envelope: { txId: "t", clientTxId: "gave-up", ops: [h.insert(idOn(3, "gu"))] } };
+    const decider = h.open(shards[3]!); await decider.context.ready;
+    // The deciding shard holds another transaction's part for longer than the decision will wait.
+    const room = decider.room as unknown as { preparedTx: unknown };
+    room.preparedTx = { ...part, txId: "other", attempt: "x", decider: shards[0]!, at: Date.now() };
+    expect(await decider.room.txDecide(part)).toMatchObject({ ok: false, error: { code: "transaction_pending" } });
+    room.preparedTx = null;
+    // Nothing was decided, so a prepared shard that asks learns it was aborted, not "pending" for ever.
+    expect(await decider.room.txOutcome("gave-up", "attempt-1")).toBe("aborted");
+    expect(h.all()).toEqual([]);
+  });
+
   test("many at once, over the same shards, with single-shard writes between them: all commit, none deadlocks", async () => {
     // The real timeout: a shard that waits its turn behind others is not given up on.
     const h = await harness(define(), {}, null);
