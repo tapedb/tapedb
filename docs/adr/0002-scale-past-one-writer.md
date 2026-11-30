@@ -977,6 +977,35 @@ resubscribes. The workerd drill runs 12 clients on one workspace with
 `relayAt: 3`: 10 sockets go to relays over real Durable Object sockets, and
 every client sees every write.
 
+**The on-sale drill, and holds (2026-11-30).** The drill needs holds that
+expire, which a stock field did not have. A hold is an `adjust` of a stock
+field with `hold: { id, seconds }`: the units leave the shard's part as any
+decrement does and wait in a `$stock` row of their own (`hold`, `until`).
+`hold: { id, action: "confirm" | "release" }` with `by: 0` deletes that row,
+and a release puts its units back in the shard's part. The room's alarm
+releases holds whose `until` has passed, as the engine's own writes, and
+sets itself for the next one. `until` is stamped into the envelope from
+`seconds` before the write runs and is logged with it, so a replay ends a
+hold when the first run did; the ops hash leaves it out, so a retry under
+the same `clientTxId` is the same write.
+
+A hold must be found where it was taken, so the Worker sends a change with
+a hold to the shard of the hold's id, not with the rest of its transaction,
+and `$stock` is placed by its `hold` column for splits: a hold moves with
+its id, and pools, whose `hold` is null, stay where they are. (That also
+mends the scrub after a rebuild from R2, which had hashed pool rows by their
+id and could hide them.) A shard that decides a transaction across shards,
+or prepares one, borrows when short as a single-shard write does; a shard
+prepared for another transaction answers a borrow at once with nothing
+rather than wait.
+
+`scripts/onsale.mjs` is the drill; `bench/onsale/` has its schema and how to
+run it on Cloudflare. On workerd on one machine it passed with 2,000 seats
+and 3,000 buyers (hold p99 233 ms) and with 10,000 seats and 25,000 buyers
+(every seat sold, none twice, p99 3 s on one process), with two splits under
+load each time; `test:e2e` runs the smaller one. The full-size run on
+Cloudflare, which is the gate, has not been done.
+
 **Phase 4, step 4: published views (2026-11-30).** The ADR's
 `.published({ every })` is an option of a named SQL query:
 `sqlQuery({ role: "guest", published: { every: "1s" } })`. A named query

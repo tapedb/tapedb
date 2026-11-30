@@ -135,7 +135,7 @@ import { migratePersonal } from "./personal-migrate";
 import { PersonalRuntime, hasPersonalFields, personalKeyPrefix } from "./personal";
 import { installPersonalCapture, runPersonalTransaction } from "./personal-write";
 import { appendLogEntry, runTransaction } from "./tx-pipeline";
-import { validateEnvelope } from "./tx-validate";
+import { stampHolds, validateEnvelope } from "./tx-validate";
 import {
   countWrites,
   releaseWriteBudget,
@@ -2318,6 +2318,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       const sql = durableObjectSqlExecutor(this.ctx.storage);
       let result: TxResult;
       const refills = this.stockRefills(sql, envelope);
+      const holdsEnd = stampHolds(envelope);
       for (let attempt = 0; ; attempt += 1) {
         // A transaction across shards is between its check and its commit
         // here: this write waits for it, so that part applies as it was checked.
@@ -2350,6 +2351,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       }
       await this.afterWrite(sql, envelope, result!);
       if (refills.length > 0 && !result!.deduped) await this.tellStockRefilled(refills);
+      if (holdsEnd !== null && !result!.deduped) await this.ensureAlarmBy(holdsEnd);
 
       return json({ ok: true, result: result! });
     } catch (error) {
@@ -2653,6 +2655,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     let held: PreparedTx;
     for (let attempt = 0; ; attempt += 1) {
     // Held from the moment the wait ends, so nothing slips in while the part is being checked.
+    stampHolds(part.envelope);
     held = { txId: part.txId, attempt: part.attempt, decider: part.decider, envelope: part.envelope, claim: part.claim, at: Date.now(), budget: null };
     // A shard already prepared for this transaction gives up after the
     // prepare timeout, so this one does not wait in line for longer than that.
@@ -2697,10 +2700,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
       const found = ((data as Record<string, unknown[]>)[namespace.apiName] ?? []).length > 0;
       const here = stockHere(raw, namespace, body.id, body.field);
       // A row that is here and may not be read by this caller: say nothing of it.
-      if (here.row !== null && !found) return json({ ok: true, stock: { found: false, left: 0, moving: 0 } });
+      if (here.row !== null && !found) return json({ ok: true, stock: { found: false, left: 0, moving: 0, held: 0 } });
       const pools = findNamespace("$stock")!;
       const moving = raw.one<{ amount: number | null }>(`SELECT SUM(amount) AS amount FROM "${pools.table}" WHERE model = ? AND "row" = ? AND field = ? AND transfer IS NOT NULL`, namespace.apiName, body.id, body.field)?.amount ?? 0;
-      return json({ ok: true, stock: { found, left: (here.row ?? 0) + (here.pool ?? 0), moving } });
+      const held = raw.one<{ amount: number | null }>(`SELECT SUM(amount) AS amount FROM "${pools.table}" WHERE model = ? AND "row" = ? AND field = ? AND hold IS NOT NULL`, namespace.apiName, body.id, body.field)?.amount ?? 0;
+      return json({ ok: true, stock: { found, left: (here.row ?? 0) + (here.pool ?? 0), moving, held } });
     } catch (error) {
       if (error instanceof TxError) return json({ ok: false, error: error.toJSON() }, statusForQueryError(error.code));
       throw error;
@@ -2860,6 +2864,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (!(await this.bootAgain()) || this.recovering || this.erased) return { amount: 0, known: false };
     const namespace = findNamespace(input.namespace);
     if (namespace === undefined || !namespace.attributes[input.field]?.stock) return { amount: 0, known: false };
+    // Held for a transaction across shards: answer now rather than wait for it.
+    if (this.preparedTx !== null) return { amount: 0, known: true };
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     const here = stockHere(sql, namespace, input.id, input.field);
     const known = here.row !== null || here.pool !== null;
@@ -2947,6 +2953,34 @@ export class WorkspaceRoom extends DurableObject<Env> {
     return ids.filter((id) => sql.one(`SELECT 1 AS found FROM "_tx_receipts" WHERE id = ?`, `stock-accept:${id}`) !== undefined);
   }
 
+  /**
+   * Gives back the units of every hold whose time is up, as the engine's own
+   * writes, and sets the alarm for the next one to end.
+   */
+  private async releaseExpiredHolds(): Promise<void> {
+    const pools = findNamespace("$stock");
+    if (pools === undefined || this.recovering || this.erased) return;
+    const sql = durableObjectSqlExecutor(this.ctx.storage);
+    for (let round = 0; round < 20; round += 1) {
+      const due = sql.all<{ model: string; row: string; field: string; hold: string }>(
+        `SELECT model, "row", field, hold FROM "${pools.table}" WHERE hold IS NOT NULL AND until <= ? ORDER BY until LIMIT 100`, Date.now()
+      );
+      if (due.length === 0) break;
+      const release = (hold: (typeof due)[number]) => ({ op: "adjust", namespace: hold.model, id: hold.row, field: hold.field, by: 0, hold: { id: hold.hold, action: "release" } });
+      try {
+        if ((await this.stockWrite({ txId: crypto.randomUUID(), ops: due.map(release) })) === null) break;
+      } catch (error) {
+        // One hold confirmed in the meantime refuses the batch: release them one by one.
+        if (!(error instanceof TxError)) throw error;
+        for (const hold of due) await this.stockWrite({ txId: crypto.randomUUID(), ops: [release(hold)] }).catch(() => undefined);
+      }
+      this.metrics.count("stock.expired", due.length);
+      if (due.length < 100) break;
+    }
+    const next = sql.one<{ until: number | null }>(`SELECT MIN(until) AS until FROM "${pools.table}" WHERE hold IS NOT NULL`)?.until;
+    if (typeof next === "number") await this.ensureAlarmBy(Math.max(next, Date.now() + 50));
+  }
+
   /** Delivers transfers a shard asked for and never confirmed, from the alarm. */
   private async settleStock(): Promise<void> {
     const pools = findNamespace("$stock");
@@ -3003,9 +3037,12 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const aborted = { ok: false, status: 503, error: { code: "transaction_aborted", message: "A shard stopped waiting for this attempt and it was aborted; nothing was written. Send the transaction again." } } as const;
     if (known.some((row) => row.outcome === "aborted")) return aborted;
     this.deciding.add(part.txId);
-    let budget: WriteBudget | null = null;
+    stampHolds(part.envelope);
     let result: TxResult;
+    for (let round = 0; ; round += 1) {
+    let budget: WriteBudget | null = null;
     let entered = false;
+    let short: StockError | null = null;
     try {
       if (!(await this.enterWrite(this.prepareTimeoutMs * 0.6))) return { ok: false, status: 503, error: { code: "transaction_pending", message: "Another transaction is committing on this shard. Retry shortly." } };
       entered = true;
@@ -3018,13 +3055,24 @@ export class WorkspaceRoom extends DurableObject<Env> {
       });
     } catch (error) {
       if (budget !== null) releaseWriteBudget(sql, budget);
-      return this.txRefusal(error);
+      if (!(error instanceof StockError) || round >= STOCK_BORROW_ATTEMPTS) {
+        this.deciding.delete(part.txId);
+        if (entered) { this.leaveWrite(); entered = false; }
+        return this.txRefusal(error);
+      }
+      short = error;
     } finally {
       if (entered) this.leaveWrite();
-      this.deciding.delete(part.txId);
     }
-    await this.afterWrite(sql, part.envelope, result);
-    return { ok: true, result: { txId: result.txId, seq: result.seq, applied: result.applied, ...(result.deduped ? { deduped: true } : {}) } };
+    if (short === null) break;
+    // Short of a t.stock() quantity: borrow, outside the write, and decide again.
+    if (!(await this.borrowStock(short.stock))) { this.deciding.delete(part.txId); return this.txRefusal(short); }
+    }
+    this.deciding.delete(part.txId);
+    const holdsEnd = stampHolds(part.envelope);
+    if (holdsEnd !== null) await this.ensureAlarmBy(holdsEnd);
+    await this.afterWrite(sql, part.envelope, result!);
+    return { ok: true, result: { txId: result!.txId, seq: result!.seq, applied: result!.applied, ...(result!.deduped ? { deduped: true } : {}) } };
   }
 
   /** Trusted RPC only: the transaction committed; applies the part this shard stored. */
@@ -3045,6 +3093,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       return { ok: false, status: 500, error: { code: "commit_failed", message: `A shard could not apply its part of a committed transaction: ${errorMessage(error)}` } };
     }
     if (this.preparedTx?.txId === txId) this.releasePrepared();
+    { const holdsEnd = stampHolds(held.envelope); if (holdsEnd !== null) await this.ensureAlarmBy(holdsEnd); }
     await this.afterWrite(sql, held.envelope, result);
     return { ok: true, result: { txId: result.txId, seq: result.seq, applied: result.applied, ...(result.deduped ? { deduped: true } : {}) } };
   }
@@ -4667,6 +4716,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     }
     await this.trackWork(() => this.runAlarm());
     await this.settleStock().catch((error) => console.error("workspace_stock_settle_failed", { workspaceId: this.workspaceId, shard: this.storageId, error: errorMessage(error) }));
+    await this.releaseExpiredHolds().catch((error) => console.error("workspace_stock_hold_release_failed", { workspaceId: this.workspaceId, shard: this.storageId, error: errorMessage(error) }));
     await this.maybeAutoSplit().catch((error) => console.error("workspace_auto_split_failed", { workspaceId: this.workspaceId, shard: this.storageId, error: errorMessage(error) }));
     // Whatever the alarm scheduled next, a part still prepared is asked about in time.
     if (this.preparedTx !== null) await this.ensureAlarmBy(Math.max(Date.now() + 50, this.preparedTx.at + this.prepareTimeoutMs));
@@ -5334,6 +5384,8 @@ function statusForTxError(code: TxErrorCode): number {
     case "unique_violation":
     case "foreign_key_violation":
     case "bound_exceeded":
+    case "hold_exists":
+    case "hold_not_found":
       return 409;
     case "retry_expired":
       return 410;

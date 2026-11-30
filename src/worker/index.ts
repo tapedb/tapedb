@@ -420,6 +420,8 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
       return apiError(400, "invalid_body", "Request body must be JSON.");
     }
     let parts: Map<string, unknown[]>;
+    // Each part's shard stamps its own holds' ends as it prepares; across
+    // shards that is the same moment, give or take the prepare.
     try {
       parts = partsForOps(directory, placements, envelope.ops as unknown[], typeof envelope.clientTxId === "string" ? envelope.clientTxId : crypto.randomUUID());
     } catch (error) {
@@ -541,14 +543,16 @@ async function stockFetch(env: Env, request: Request, directory: ShardDirectory,
   let found = false;
   let left = 0;
   let moving = 0;
+  let held = 0;
   for (const response of responses) {
-    const answer = (await response.json()) as { stock?: { found?: boolean; left?: number; moving?: number } };
+    const answer = (await response.json()) as { stock?: { found?: boolean; left?: number; moving?: number; held?: number } };
     found ||= answer.stock?.found === true;
     left += answer.stock?.left ?? 0;
     moving += answer.stock?.moving ?? 0;
+    held += answer.stock?.held ?? 0;
   }
   if (!found) return apiError(404, "not_found", "No such row, or it is not yours to read.");
-  return json({ ok: true, stock: { left, moving } });
+  return json({ ok: true, stock: { left, moving, held } });
 }
 
 /**
@@ -614,7 +618,11 @@ function resolveLive(options: DefineTapeDBOptions["live"]): { relayAt: number | 
 
 /** Each model's placement as a split records it: the column, with its buckets when it has them. */
 function splitPlacements(graph: ReadGraph): SplitPlacements {
-  return Object.fromEntries(Object.entries(graph).map(([model, info]) => [model, info.buckets !== undefined ? { column: info.partitionColumn, buckets: info.buckets } : info.partitionColumn]));
+  return Object.fromEntries(Object.entries(graph).map(([model, info]) => [model,
+    // A shard's pools of a t.stock() quantity have no hold and stay where they
+    // are; a hold moves with its id, which is where the Worker sends it.
+    model === "$stock" ? "hold"
+      : info.buckets !== undefined ? { column: info.partitionColumn, buckets: info.buckets } : info.partitionColumn]));
 }
 
 const AUTO_SPLIT_DEFAULTS = { atBytes: 4 * 1024 ** 3, atWritesPerSecond: 400, max: 64 } as const;

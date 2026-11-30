@@ -414,8 +414,19 @@ export type NumberAdjust =
   | { increment: number; decrement?: never; min?: number; max?: number }
   | { decrement: number; increment?: never; min?: number; max?: number };
 
+/**
+ * A change to a `t.stock()` field: `increment`, `decrement`, a decrement
+ * held for a while (`hold: { id, for: "5m" }`), or ending a hold by its id
+ * (`confirm` keeps the units taken, `release` gives them back).
+ */
+export type StockChange =
+  | { increment: number; decrement?: never }
+  | { decrement: number; increment?: never; hold?: { id: string; for: number | string } }
+  | { confirm: string }
+  | { release: string };
+
 export type UpdateData<F, M extends Models = Models> = {
-  [K in ScalarKeys<F>]?: InputOf<F[K]> | (F[K] extends Field<"number", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never);
+  [K in ScalarKeys<F>]?: F[K] extends StockField ? StockChange : InputOf<F[K]> | (F[K] extends Field<"number", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never);
 } & {
   [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>;
 } & {
@@ -616,7 +627,7 @@ type ValidSchema<M extends Models> = [SchemaErrors<M>] extends [never]
  * amounts on their way from one shard to another. Rows are written only by
  * the engine, and stay on the shard that wrote them.
  */
-const stockModel=()=>model({model:t.string(),row:t.string().index(),field:t.string(),amount:t.number(),transfer:t.string().optional(),to:t.string().optional()},{table:"tapedb_stock"}).access({
+const stockModel=()=>model({model:t.string(),row:t.string().index(),field:t.string(),amount:t.number(),transfer:t.string().optional(),to:t.string().optional(),hold:t.string().optional(),until:t.number().optional().index()},{table:"tapedb_stock"}).access({
  read:role("admin"),
  create:check(({auth})=>auth.sub==='__tapedb_stock' && auth.role===WORKSPACE_ROLE_LEVELS.DEVELOPER),
  update:check(({auth})=>auth.sub==='__tapedb_stock' && auth.role===WORKSPACE_ROLE_LEVELS.DEVELOPER),

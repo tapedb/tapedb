@@ -46,7 +46,10 @@ const BULK = new Set(["patchMany", "deleteMany"]);
  * A change to a `t.stock()` field is not tied to its row's shard: every
  * shard holds a pool of the quantity. It goes with the rest of the
  * transaction, so buying a seat stays on the buyer's shard, and alone it
- * goes to the shard `spread` hashes to, which a retry names again.
+ * goes to the shard `spread` hashes to, which a retry names again. A change
+ * with a hold goes to the shard of the hold's id: name the hold after the
+ * row the transaction writes (the order), and taking and confirming it stay
+ * on one shard.
  */
 export function partsForOps(directory: ShardDirectory, placements: Placements, ops: readonly unknown[], spread?: string): Map<string, unknown[]> {
   const parts = new Map<string, unknown[]>();
@@ -60,7 +63,11 @@ export function partsForOps(directory: ShardDirectory, placements: Placements, o
     const op = (raw ?? {}) as WireOp;
     if (typeof op.namespace !== "string" || typeof op.op !== "string") throw new RouteError("invalid_op", "Every op needs an op and a namespace.", opIndex);
     if (op.op === "adjust" && typeof op.field === "string" && placements[op.namespace]?.stock?.includes(op.field)) {
-      floating.push({ raw, opIndex });
+      // A hold lives on the shard its id names, so taking it and ending it
+      // meet there whatever else either transaction writes.
+      const hold = (op as { hold?: { id?: unknown } }).hold;
+      if (hold !== undefined && typeof hold?.id === "string") add(shardForKey(directory, hold.id), raw);
+      else floating.push({ raw, opIndex });
       return;
     }
     const column = placements[op.namespace]?.partitionColumn ?? "id";

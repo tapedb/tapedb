@@ -244,9 +244,11 @@ export interface ModelClient<M extends Models, F extends Fields> {
    * row: this adds up every shard's part. One round trip, not cached and not
    * live. `moving` is what was passing between shards as the answer was
    * taken; `left` may be short by that much, and is exact when it is 0.
-   * `field` may be left out when the model has one stock field.
+   * `held` is what holds keep until they are confirmed, released or expire;
+   * it is not in `left`. `field` may be left out when the model has one
+   * stock field.
    */
-  stock(args: { id: string; field?: string }): Promise<{ left: number; moving: number }>;
+  stock(args: { id: string; field?: string }): Promise<{ left: number; moving: number; held: number }>;
   findFirst<A extends FindArgs<M, F> = FindArgs<M, F>>(args?: A): Query<Result<M, F, A> | null>;
   findUnique<A extends { where: { id: string }; include?: Include<M, F>; select?: Select<M, F> }>(
     args: A

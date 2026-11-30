@@ -293,7 +293,7 @@
         "shape": {
           "findMany": "<A extends FindArgs<M, F> = FindArgs<M, F>>(args?: A) => Query<Result<M, F, A>[]>",
           "search": "<A extends SearchArgs<M, F> = SearchArgs<M, F>>(args: A) => Promise<SearchResult<Array<Result<M, F, A> & { score: number; }>>>",
-          "stock": "(args: { id: string; field?: string; }) => Promise<{ left: number; moving: number; }>",
+          "stock": "(args: { id: string; field?: string; }) => Promise<{ left: number; moving: number; held: number; }>",
           "findFirst": "<A extends FindArgs<M, F> = FindArgs<M, F>>(args?: A) => Query<Result<M, F, A> | null>",
           "findUnique": "<A extends { where: { id: string; }; include?: Include<M, F>; select?: Select<M, F>; }>(args: A) => Query<Result<M, F, A> | null>",
           "findPage": "<A extends PageArgs<M, F> = PageArgs<M, F>>(args?: A) => PageQuery<Result<M, F, A>>",
@@ -595,7 +595,7 @@
       },
       "UpdateData": {
         "kind": "type",
-        "shape": "<F, M extends Models = Models> { [K in ScalarKeys<F>]?: InputOf<F[K]> | (F[K] extends Field<\"number\", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never); } & { [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>; } & { [K in BelongsToKeys<F> as `${K}Id`]?: string | null; } & { [K in HasManyKeys<F>]?: HasManyInput<F[K], M>; }"
+        "shape": "<F, M extends Models = Models> { [K in ScalarKeys<F>]?: F[K] extends StockField ? StockChange : InputOf<F[K]> | (F[K] extends Field<\"number\", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never); } & { [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>; } & { [K in BelongsToKeys<F> as `${K}Id`]?: string | null; } & { [K in HasManyKeys<F>]?: HasManyInput<F[K], M>; }"
       },
       "VECTOR_MAX_DIMENSIONS": {
         "kind": "value",
@@ -959,7 +959,7 @@
       },
       "UpdateData": {
         "kind": "type",
-        "shape": "<F, M extends Models = Models> { [K in ScalarKeys<F>]?: InputOf<F[K]> | (F[K] extends Field<\"number\", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never); } & { [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>; } & { [K in BelongsToKeys<F> as `${K}Id`]?: string | null; } & { [K in HasManyKeys<F>]?: HasManyInput<F[K], M>; }"
+        "shape": "<F, M extends Models = Models> { [K in ScalarKeys<F>]?: F[K] extends StockField ? StockChange : InputOf<F[K]> | (F[K] extends Field<\"number\", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never); } & { [K in BelongsToKeys<F>]?: BelongsToInput<F[K], M>; } & { [K in BelongsToKeys<F> as `${K}Id`]?: string | null; } & { [K in HasManyKeys<F>]?: HasManyInput<F[K], M>; }"
       },
       "VECTOR_MAX_DIMENSIONS": {
         "kind": "value",
@@ -2555,6 +2555,29 @@
         "kind": "type",
         "shape": "string | number | null | ArrayBuffer"
       },
+      "StockChange (src/model/schema.ts)": {
+        "kind": "type",
+        "shape": "| { increment: number; decrement?: never } | { decrement: number; increment?: never; hold?: { id: string; for: number | string } } | { confirm: string } | { release: string }"
+      },
+      "StockField (src/model/fields.ts)": {
+        "kind": "class",
+        "shape": {
+          "isStock": "true",
+          "personal": "() => never",
+          "optional": "() => never",
+          "index": "() => never",
+          "unique": "() => never",
+          "default": "(value: number) => StockField<true>",
+          "tag": "\"field\"",
+          "kind": "\"number\"",
+          "isOptional": "false",
+          "hasDefault": "D",
+          "defaultValue": "unknown",
+          "isIndexed": "boolean",
+          "isUnique": "boolean",
+          "(declaration)": "<D extends boolean = boolean> extends Field<\"number\", false, D>"
+        }
+      },
       "StockGift (src/engine/workspace-room.ts)": {
         "kind": "interface",
         "shape": {
@@ -2610,6 +2633,7 @@
           "by": "number",
           "min": "number | undefined",
           "max": "number | undefined",
+          "hold": "{ id: string; seconds?: number; until?: number; action?: \"confirm\" | \"release\"; } | undefined",
           "namespace": "string",
           "id": "string",
           "key": "string | undefined",
@@ -2908,6 +2932,8 @@
     "file_access_denied",
     "file_index_failed",
     "foreign_key_violation",
+    "hold_exists",
+    "hold_not_found",
     "identity_not_configured",
     "include_across_shards",
     "insufficient_role",

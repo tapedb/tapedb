@@ -33,6 +33,7 @@ export type CounterName =
   | "stock.borrowed"
   | "stock.given"
   | "sockets.relayed"
+  | "stock.expired"
   // Reads.
   | "queries.served"
   | "queries.refused"
@@ -76,6 +77,7 @@ const COUNTER_NAMES: readonly CounterName[] = [
   "stock.borrowed",
   "stock.given",
   "sockets.relayed",
+  "stock.expired",
   "queries.served",
   "queries.refused",
   "sql.served",

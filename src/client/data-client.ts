@@ -1153,7 +1153,7 @@ class DataClientImpl {
    * One round trip, not cached: `moving` is what was between shards as the
    * answer was taken, which `left` may be short by.
    */
-  async stockOnce(request: { model: string; id: string; field: string }): Promise<{ left: number; moving: number }> {
+  async stockOnce(request: { model: string; id: string; field: string }): Promise<{ left: number; moving: number; held: number }> {
     const problem = this.configProblem();
     if (problem) throw new Error(problem);
     const token = await this.requireToken();
@@ -1162,12 +1162,12 @@ class DataClientImpl {
       headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify(request),
     });
-    const payload = (await response.json().catch(() => null)) as { ok?: boolean; stock?: { left?: number; moving?: number } } | null;
+    const payload = (await response.json().catch(() => null)) as { ok?: boolean; stock?: { left?: number; moving?: number; held?: number } } | null;
     if (!response.ok || payload?.ok !== true || payload.stock === undefined) {
       const error = readServerError(payload);
       throw new ServerError(error?.code ?? "http_error", error?.message ?? `Reading stock failed with HTTP ${response.status}.`, response.status);
     }
-    return { left: payload.stock.left ?? 0, moving: payload.stock.moving ?? 0 };
+    return { left: payload.stock.left ?? 0, moving: payload.stock.moving ?? 0, held: payload.stock.held ?? 0 };
   }
 
   /** The workspace's file index. */

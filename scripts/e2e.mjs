@@ -646,6 +646,45 @@ async function transact(body) {
  * Durable Objects: calls between objects, R2's conditional writes, and
  * SQLite transactions inside transactions.
  */
+/**
+ * The on-sale drill (scripts/onsale.mjs) at a size workerd on one machine
+ * runs in a couple of minutes: holds, payments, expiries and splits under
+ * load, with every seat accounted for at the end. The full size runs on
+ * Cloudflare (bench/onsale/README.md).
+ */
+async function onsaleDrill() {
+  await stopDev();
+  const cli = join(project, "node_modules/@tapedb/tapedb/dist/cli.js");
+  const dir = join(project, "onsale");
+  mkdirSync(dir, { recursive: true });
+  run(process.execPath, [cli, "init", "--dir", dir, "--no-install", "--no-start"], { cwd: project });
+  writeFileSync(join(dir, "tapedb.schema.ts"), readFileSync(join(root, "bench/onsale/tapedb.schema.ts"), "utf8"));
+  run(process.execPath, [cli, "migrate", "dev", "--dir", dir, "--name", "onsale", "--accept-data-loss"], { cwd: project });
+  const port = await freePort();
+  const log = [];
+  dev = spawn(process.execPath, [cli, "dev", "--dir", dir, "--port", String(port)], { cwd: project, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  dev.stdout.on("data", (chunk) => log.push(String(chunk)));
+  dev.stderr.on("data", (chunk) => log.push(String(chunk)));
+  for (let waited = 0; !log.join("").includes("Ready on"); waited += 250) {
+    if (waited > 90_000 || dev.exitCode !== null) throw new Error(`tapedb dev (onsale) did not start:\n${log.join("")}`);
+    await sleep(250);
+  }
+  const { runOnsale } = await import(pathToFileURL(join(root, "scripts/onsale.mjs")).href);
+  const lines = [];
+  try {
+    const report = await runOnsale({
+      url: `http://127.0.0.1:${port}`,
+      sections: Number(process.env.ONSALE_SECTIONS ?? 40), seats: Number(process.env.ONSALE_SEATS ?? 50),
+      buyers: Number(process.env.ONSALE_BUYERS ?? 3_000), minutes: Number(process.env.ONSALE_MINUTES ?? 1),
+      concurrency: Number(process.env.ONSALE_CONCURRENCY ?? 200), hold: 8, pay: 0.6, splits: 2,
+      log: (line) => lines.push(line),
+    });
+    console.log(`  drill: on-sale on workerd: ${report.seats} seats, ${report.buyers} buyers in ${report.buyingSeconds} s, ${report.counts.held} holds (hold p50 ${report.hold.p50} ms, p99 ${report.hold.p99} ms), ${report.counts.seatsSold} seats sold, ${report.counts.expiredBeforePay} paid too late, ${report.splits.filter((split) => split.ok).length} splits under load, ${report.shards} shards; every seat accounted for`);
+  } catch (error) {
+    throw new Error(`${error instanceof Error ? error.message : String(error)}\n${lines.join("\n")}\n--- tapedb dev ---\n${log.join("").split("\n").slice(-40).join("\n")}`);
+  }
+}
+
 async function shardsDrill() {
   await stopDev();
   const cli = join(project, "node_modules/@tapedb/tapedb/dist/cli.js");
@@ -770,7 +809,7 @@ export default schema({
     await sleep(600);
     await assert.rejects(buy(1000));
     assert.equal(await db.ticket.count(), 200);
-    assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 0, moving: 0 });
+    assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 0, moving: 0, held: 0 });
     assert.throws(() => db.show.update({ where: { id: "gig" }, data: { seats: 50 } }), /cannot be set/);
     await db.show.update({ where: { id: "gig" }, data: { seats: { increment: 5 } } });
     assert.equal((await db.show.stock({ id: "gig" })).left, 5);
@@ -819,7 +858,7 @@ export default schema({
     for (let n = 2000; n < 2005; n += 1) await buy(n);
     await sleep(600);
     await assert.rejects(buy(2005));
-    assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 0, moving: 0 });
+    assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 0, moving: 0, held: 0 });
     assert.equal(await db.ticket.count(), 205);
 
     // One export of the whole workspace.
@@ -1046,6 +1085,17 @@ try {
     } catch (error) {
       failed += 1;
       console.log(`FAIL shards drill\n     ${error instanceof Error ? error.stack : String(error)}`);
+    }
+    await stopDev();
+    if (runDrills) await startDev();
+  }
+  if (!bench && !deployName && !remote && (runDrills || args.includes("--onsale-drill"))) {
+    try {
+      await onsaleDrill();
+      console.log("ok   on-sale drill");
+    } catch (error) {
+      failed += 1;
+      console.log(`FAIL on-sale drill\n     ${error instanceof Error ? error.stack : String(error)}`);
     }
     await stopDev();
     if (runDrills) await startDev();

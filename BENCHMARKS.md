@@ -241,6 +241,29 @@ returns more data.
 | `$across` findMany, 100 workspaces × 20 rows | 515 ms p50, 1,032 ms p95 |
 | `$across` with one token refused | `AcrossError` naming that workspace, other rows in `partial` |
 
+## The on-sale drill (ADR 0002)
+
+`scripts/onsale.mjs` sells sections of seats (`t.stock()`) to simulated
+buyers who hold seats under their order's id, then pay or walk away, while
+the busiest shards are split; at the end it checks, from the workspace's
+export and stock reads, that in every section the seats sold plus the seats
+left are its capacity, nothing is still held, and exactly the orders the
+buyers were told are paid are paid. `bench/onsale/README.md` says how to run
+it. ADR 0002's gate is the full size on real Cloudflare: 100,000 seats in
+500 sections and 250,000 buyers over ten minutes, with the p99 hold latency
+recorded here.
+
+**Not yet run on Cloudflare.** What is recorded so far is `tapedb dev`
+(workerd) on one 2-CPU machine, where every Durable Object shares one
+process, so latency there is the machine's, not the design's:
+
+| Run (2026-11-30, workerd, one machine) | Result |
+| --- | --- |
+| 2,000 seats in 40 sections, 3,000 buyers over 1 min, holds of 8 s, 2 splits | passed: 1,462 holds, p50 24 ms, p99 233 ms; 1,970 seats sold; 42 paid after their hold ended and were refused; 3 shards |
+| 10,000 seats in 100 sections, 25,000 buyers over 2 min, 600 at once, 2 splits | passed: 7,241 holds, p50 1,660 ms, p99 3,020 ms; all 10,000 seats sold; 209 paid too late; buying took 296 s, held back by the 600-buyer limit on one process; 3 shards |
+
+`test:e2e` runs the first size on every run (`--onsale-drill`).
+
 ## Bottlenecks
 
 Eight. The first four come from the engine suite, the rest from the end-to-end one.
