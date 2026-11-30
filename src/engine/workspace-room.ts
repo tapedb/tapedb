@@ -35,7 +35,7 @@ import {
   MIGRATIONS_TABLE_SQL,
 } from "./migrations";
 import { forgetFileEntry, recordFileEntry } from "./file-index";
-import { compileQuery, type CompiledQuery } from "./query-compile";
+import { compileQuery, SPLIT_HIDDEN_TABLE, type CompiledQuery } from "./query-compile";
 import {
   authorizeQuery,
   executeCompiledQuery,
@@ -147,7 +147,7 @@ import {
   type WriteBudget,
 } from "./rate-limits";
 import { durableObjectSqlExecutor, profiledSqlExecutor, type SqlRow, type SqlValue, type SqlExecutor } from "./tx-sql";
-import { StockError, TxError, type StockNeed, type TxErrorCode, type TxResult } from "./tx-types";
+import { RowMovedError, StockError, TxError, type StockNeed, type TxErrorCode, type TxResult } from "./tx-types";
 import { stockHere, stockPoolId } from "./tx-apply";
 import { acceptVerifiedSocket } from "./ws-handshake";
 import { offeredProtocols, SOCKET_PROTOCOL } from "../socket-protocol";
@@ -2379,6 +2379,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
         // A transaction across shards is between its check and its commit
         // here: this write waits for it, so that part applies as it was checked.
         if (!(await this.enterWrite())) return txBusy();
+        // The wait may have outlasted a split of this shard: this write was
+        // routed by the directory before it, and its rows may live elsewhere now.
+        const routed = parseShardsHeader(request.headers.get(SHARDS_HEADER));
+        if (routed && routed.epoch < (this.shardDirectory?.epoch ?? 0)) {
+          this.leaveWrite();
+          return movedResponse(this.shardDirectory!.epoch);
+        }
         let budget: WriteBudget | null = null;
         // Timed around the write itself, not the request: the webhook drain and
         // the invalidation below are deliberately after the commit, and folding
@@ -2411,6 +2418,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
 
       return json({ ok: true, result: result! });
     } catch (error) {
+      if (error instanceof RowMovedError) return movedResponse(this.shardDirectory?.epoch ?? 0);
       if (error instanceof TxError) {
         this.metrics.count("transactions.refused");
         // A conflict is counted as well as refused: it means two writers met,
@@ -2656,6 +2664,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
   }
 
   private txRefusal(error: unknown): TxVote {
+    if (error instanceof RowMovedError) return { ok: false, moved: this.shardDirectory?.epoch ?? 0 };
     if (error instanceof TxError) {
       this.metrics.count("transactions.refused");
       return { ok: false, status: statusForTxError(error.code), error: error.toJSON() as { code: string; message: string } };
@@ -2716,6 +2725,12 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // A shard already prepared for this transaction gives up after the
     // prepare timeout, so this one does not wait in line for longer than that.
     if (!(await this.waitForPrepared(held, this.prepareTimeoutMs * 0.6))) return { ok: false, status: 503, error: { code: "transaction_pending", message: "Another transaction is committing on this shard. Retry shortly." } };
+    // The wait may have outlasted a split of this shard: a part routed by the
+    // directory before it may now hold rows that live elsewhere.
+    if ((this.shardDirectory?.epoch ?? 0) > part.epoch) {
+      this.releasePrepared();
+      return { ok: false, moved: this.shardDirectory!.epoch };
+    }
     held.at = Date.now();
     try {
       held.budget = this.chargeWriteBudget(sql, part.envelope);
@@ -2758,8 +2773,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
       // A row that is here and may not be read by this caller: say nothing of it.
       if (here.row !== null && !found) return json({ ok: true, stock: { found: false, left: 0, moving: 0, held: 0 } });
       const pools = findNamespace("$stock")!;
-      const moving = raw.one<{ amount: number | null }>(`SELECT SUM(amount) AS amount FROM "${pools.table}" WHERE model = ? AND "row" = ? AND field = ? AND transfer IS NOT NULL`, namespace.apiName, body.id, body.field)?.amount ?? 0;
-      const held = raw.one<{ amount: number | null }>(`SELECT SUM(amount) AS amount FROM "${pools.table}" WHERE model = ? AND "row" = ? AND field = ? AND hold IS NOT NULL`, namespace.apiName, body.id, body.field)?.amount ?? 0;
+      const moving = raw.one<{ amount: number | null }>(`SELECT SUM(amount) AS amount FROM "${pools.table}" WHERE model = ? AND "row" = ? AND field = ? AND transfer IS NOT NULL AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, namespace.apiName, body.id, body.field, pools.table)?.amount ?? 0;
+      const held = raw.one<{ amount: number | null }>(`SELECT SUM(amount) AS amount FROM "${pools.table}" WHERE model = ? AND "row" = ? AND field = ? AND hold IS NOT NULL AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, namespace.apiName, body.id, body.field, pools.table)?.amount ?? 0;
       return json({ ok: true, stock: { found, left: (here.row ?? 0) + (here.pool ?? 0), moving, held } });
     } catch (error) {
       if (error instanceof TxError) return json({ ok: false, error: error.toJSON() }, statusForQueryError(error.code));
@@ -3010,7 +3025,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (!(await this.bootAgain()) || pools === undefined || this.erased) return { pools: [], flying: [] };
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     const rows = sql.all<{ id: string; model: string; row: string; field: string; amount: number; transfer: string | null; to: string | null }>(
-      `SELECT id, model, "row", field, amount, transfer, "to" FROM "${pools.table}" WHERE amount > 0`
+      `SELECT id, model, "row", field, amount, transfer, "to" FROM "${pools.table}" WHERE amount > 0 AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, pools.table
     );
     return {
       pools: rows.filter((row) => row.transfer === null).map(({ model, row, field, amount }) => ({ model, row, field, amount: Number(amount) })),
@@ -3035,7 +3050,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     for (let round = 0; round < 20; round += 1) {
       const due = sql.all<{ model: string; row: string; field: string; hold: string }>(
-        `SELECT model, "row", field, hold FROM "${pools.table}" WHERE hold IS NOT NULL AND until <= ? ORDER BY until LIMIT 100`, Date.now()
+        // Not a hold a split has handed to another shard: that shard ends it.
+        `SELECT model, "row", field, hold FROM "${pools.table}" WHERE hold IS NOT NULL AND until <= ? AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?) ORDER BY until LIMIT 100`, Date.now(), pools.table
       );
       if (due.length === 0) break;
       const release = (hold: (typeof due)[number]) => ({ op: "adjust", namespace: hold.model, id: hold.row, field: hold.field, by: 0, hold: { id: hold.hold, action: "release" } });
@@ -3049,7 +3065,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       this.metrics.count("stock.expired", due.length);
       if (due.length < 100) break;
     }
-    const next = sql.one<{ until: number | null }>(`SELECT MIN(until) AS until FROM "${pools.table}" WHERE hold IS NOT NULL`)?.until;
+    const next = sql.one<{ until: number | null }>(`SELECT MIN(until) AS until FROM "${pools.table}" WHERE hold IS NOT NULL AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, pools.table)?.until;
     if (typeof next === "number") await this.ensureAlarmBy(Math.max(next, Date.now() + 50));
   }
 
@@ -3059,7 +3075,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (pools === undefined || this.recovering || this.erased) return;
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     const waiting = sql.all<{ id: string; model: string; row: string; field: string; amount: number; to: string; created_at: number }>(
-      `SELECT id, model, "row", field, amount, "to", created_at FROM "${pools.table}" WHERE transfer IS NOT NULL ORDER BY id LIMIT 200`
+      `SELECT id, model, "row", field, amount, "to", created_at FROM "${pools.table}" WHERE transfer IS NOT NULL AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?) ORDER BY id LIMIT 200`, pools.table
     );
     let left = false;
     for (const transfer of waiting) {
@@ -3130,6 +3146,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
     try {
       if (!(await this.enterWrite(this.prepareTimeoutMs * 0.6))) return { ok: false, status: 503, error: { code: "transaction_pending", message: "Another transaction is committing on this shard. Retry shortly." } };
       entered = true;
+      // As in txPrepare: a split while this waited moves the part elsewhere.
+      if ((this.shardDirectory?.epoch ?? 0) > part.epoch) return { ok: false, moved: this.shardDirectory!.epoch };
       // A prepared shard may have asked for the outcome while this one waited.
       if (sql.one(`SELECT 1 AS found FROM "_tapedb_tx_outcomes" WHERE tx_id = ? AND attempt = ?`, part.txId, part.attempt)) return aborted;
       budget = this.chargeWriteBudget(sql, part.envelope);
@@ -5460,8 +5478,8 @@ function txBusy(): Response {
 /** An envelope carrying what only the engine writes between shards (tx-unique.ts). */
 export function isEngineOnlyEnvelope(envelope: unknown): boolean {
   if (typeof envelope !== "object" || envelope === null) return false;
-  const { index, ops } = envelope as { index?: unknown; ops?: unknown };
-  return index !== undefined || (Array.isArray(ops) && ops.some((op) => (op as { op?: unknown } | null)?.op === "unique"));
+  const { index, ops, wholeOpsHash } = envelope as { index?: unknown; ops?: unknown; wholeOpsHash?: unknown };
+  return index !== undefined || wholeOpsHash !== undefined || (Array.isArray(ops) && ops.some((op) => (op as { op?: unknown } | null)?.op === "unique"));
 }
 
 function statusForTxError(code: TxErrorCode): number {

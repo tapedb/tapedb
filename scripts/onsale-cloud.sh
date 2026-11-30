@@ -16,7 +16,7 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${ONSALE_DIR:-$HOME/tapedb-onsale}"
 NAME="${ONSALE_NAME:-tapedb-onsale}"
-ARGS="${ONSALE_ARGS:---sections 500 --seats 200 --buyers 250000 --minutes 10 --concurrency 2000 --splits 6}"
+ARGS="${ONSALE_ARGS:---sections 500 --seats 200 --buyers 250000 --minutes 10 --concurrency 2000 --presplit 8 --splits 6}"
 # Signing in to Cloudflare needs the terminal, so it comes before the log.
 if ! npx -y wrangler whoami 2>/dev/null | grep -q "associated with"; then npx -y wrangler login; fi
 

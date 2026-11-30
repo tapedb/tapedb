@@ -58,7 +58,10 @@ export function runTransaction(
   // The hash is of what the client sent, so a retry of the same request is
   // recognised. What gets logged may differ: a bulk write logs the rows it
   // resolved.
-  const hash = opsHash(tx.rawOps);
+  // A part of a transaction across shards is recorded under the hash of the
+  // whole transaction; one that ran on one shard has the same hash anyway.
+  const partHash = opsHash(tx.rawOps);
+  const hash = tx.wholeOpsHash ?? partHash;
   const unique: UniqueRun | undefined = config.unique === undefined ? undefined : { scope: config.unique, declared: declaredIndex((envelope as { index?: unknown }).index), produced: [] };
 
   return sql.transactionSync(() => {
@@ -70,7 +73,8 @@ export function runTransaction(
       );
 
       if (prior !== undefined) {
-        if (prior.ops_hash === null || prior.ops_hash === hash) {
+        // The part's own hash: a receipt an earlier engine wrote for a part.
+        if (prior.ops_hash === null || prior.ops_hash === hash || prior.ops_hash === partHash) {
           return { txId: tx.txId, seq: prior.seq, applied: 0, deduped: true };
         }
         throw new TxError(

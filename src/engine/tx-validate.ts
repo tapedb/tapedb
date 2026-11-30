@@ -134,6 +134,12 @@ export interface ValidatedTx {
   /** Original ops array, used for the stable log hash. */
   rawOps: unknown[];
   /**
+   * Set only by the Worker on one shard's part of a transaction across
+   * shards: the hash of every op the client sent. The part's receipt records
+   * it, so a retry is recognised however a split has since divided its ops.
+   */
+  wholeOpsHash?: string;
+  /**
    * The ops as the log stores them: index-aligned with `ops`, with every vector
    * value in its `f32le:v1:<base64>` form rather than the `number[]` a client
    * sent. The tape carries the stored value verbatim, which is what keeps an
@@ -188,6 +194,10 @@ export function validateEnvelope(value: unknown): ValidatedTx {
   }
 
   const ops = rawOps.map((op, opIndex) => validateOp(op, { txId, opIndex }));
+  const wholeOpsHash = value.wholeOpsHash;
+  if (wholeOpsHash !== undefined && (typeof wholeOpsHash !== "string" || !/^[0-9a-f]{8,64}$/.test(wholeOpsHash))) {
+    throw new TxError("invalid_envelope", "wholeOpsHash is the engine's own.", { txId });
+  }
 
   return {
     txId,
@@ -195,6 +205,7 @@ export function validateEnvelope(value: unknown): ValidatedTx {
     ...(issuedAt === undefined ? {} : { issuedAt }),
     ops,
     rawOps,
+    ...(wholeOpsHash === undefined ? {} : { wholeOpsHash }),
     logOps: rawOps.map((op, index) => loggableOp(op, ops[index]!)),
   };
 }

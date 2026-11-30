@@ -281,6 +281,17 @@ export interface StockNeed {
  * row nor a pool (`not_found`). With one shard that is the answer. With
  * several, the room asks the other shards first (workspace-room.ts).
  */
+/**
+ * A write reached a row a split has handed to another shard and this one
+ * keeps hidden until it deletes it. Applying it here would change a copy
+ * about to go; the room answers `moved`, and the Worker routes it again.
+ */
+export class RowMovedError extends Error {
+  constructor(readonly namespace: string, readonly id: string) {
+    super(`"${namespace}" row "${id}" moved to another shard.`);
+  }
+}
+
 export class StockError extends TxError {
   constructor(code: "bound_exceeded" | "not_found", message: string, readonly stock: StockNeed, options: TxErrorOptions = {}) {
     super(code, message, options);

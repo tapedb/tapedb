@@ -1140,3 +1140,27 @@ stock transfer accept twice, fails the checker within six seeds. After the
 fix: 350 seeds, 150 of them at 2.5 times the fault rate, pass. One early run
 showed a sum 44 above the total once, before the fix; it has not come back
 and its cause was not found, which the checker stays in the suite to catch.
+
+**The on-sale drill on real Cloudflare, first run (2026-11-30): failed.**
+250,000 buyers over ten minutes against one new workspace: 143,982 buyers
+got a 500 (`Durable Object is overloaded. Requests queued for too long.`:
+2,000 buyers at once on the one shard a workspace starts as), the first
+split took five minutes under that load and held writes 2.9 s, hold p99 was
+11.8 s, and sections sold up to 228 of 200 seats. The checker had not split
+shards while holds were open, and the drill was the first test that did.
+Three bugs, each with a test that fails without its fix:
+
+- Hidden copies of moved holds were released by the old shard's alarm, so
+  seats came back twice (`stock.test.ts`).
+- A write that reached a row a split had handed away changed the hidden
+  copy, which was then deleted; a write or prepare that waited through a
+  split ran against the old directory (`shards-history.test.ts`).
+- A retried transaction whose rows a split had divided differently met a
+  receipt hashed over another set of ops and was refused with `conflict`
+  (`shards-history.test.ts`).
+
+With splits and rebuilds in every seed, 200 + 122 + 200 seeds pass. A
+Durable Object's overload now answers 503 with Retry-After, and the drill
+can split before the doors open (`--presplit`). The gate is run again on
+0.6.3.
+

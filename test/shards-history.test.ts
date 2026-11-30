@@ -23,7 +23,7 @@ import { WORKSPACE_ROLE_LEVELS } from "../src/claims";
 import { signRoleClaim } from "../src/mint";
 import { model, role, schema, t } from "../src/schema";
 import { shardName } from "../src/engine/r2-keys";
-import { HASH_SPACE, shardForKey, type ShardDirectory } from "../src/shards/directory";
+import { HASH_SPACE, hashKey, shardForKey, type ShardDirectory } from "../src/shards/directory";
 import { useStoredDirectorySource } from "../src/shards/router";
 import { storeDirectory } from "../src/shards/stored";
 import { FakeR2Bucket } from "./fixtures/test-support";
@@ -48,6 +48,7 @@ const define = () => defineTapeDB({
     transfer: model({ from: t.string(), to: t.string(), amount: t.number() }).access(anyone),
     section: model({ name: t.string(), seats: t.stock() }).access(anyone),
     ticket: model({ section: t.string(), n: t.number() }).access(anyone),
+    order: model({ section: t.string(), n: t.number(), status: t.string() }).access(anyone),
   }),
 });
 type App = ReturnType<typeof define>;
@@ -80,7 +81,7 @@ async function harness() {
   await storeDirectory(data as never, four, null);
   const rooms = new Map<string, { context: FakeRoomContext; room: InstanceType<App["WorkspaceRoom"]>; db: Database }>();
   /** Faults: decided per call between two objects. */
-  const faults = { on: false, random: Math.random, cutBefore: 0, cutAfter: 0, delay: 0, log: [] as string[], trace: [] as string[], answers: [] as string[] };
+  const faults = { on: false, random: Math.random, cutBefore: 0, cutAfter: 0, delay: 0, log: [] as string[], trace: [] as string[], answers: [] as string[], splits: [] as string[] };
   const open = (name: string) => {
     let entry = rooms.get(name);
     if (entry === undefined) {
@@ -115,8 +116,8 @@ async function harness() {
       }),
     },
   } as never;
-  const call = async (path: string, body: unknown) => {
-    const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER });
+  const call = async (path: string, body: unknown, role: number = WORKSPACE_ROLE_LEVELS.MEMBER) => {
+    const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role });
     return app.worker.fetch(new Request(`https://tapedb.test/engine/workspaces/${WS}${path}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -134,16 +135,30 @@ async function harness() {
       return { status: 0, code: `threw: ${error instanceof Error ? error.message : String(error)}` };
     }
   };
+  /** Splits a shard while the load runs, as an operator or `shards.auto` would. */
+  const split = async (shard: string, at?: number) => {
+    try {
+      const response = await call("/shards/split", at === undefined ? { shard } : { shard, at }, WORKSPACE_ROLE_LEVELS.OWNER);
+      const body = (await response.json()) as { ok: boolean; error?: { code: string } };
+      faults.splits.push(`${shard.slice(-3)} -> ${response.status} ${body.error?.code ?? "ok"}`);
+      return response.status === 200;
+    } catch (error) {
+      faults.splits.push(`${shard.slice(-3)} -> threw ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  };
+  /** Every shard there is now, splits included. */
+  const live = () => [...rooms.keys()].filter((name) => !name.includes("#"));
   const query = <T>(shard: string, sql: string, ...args: string[]): T[] => {
     try { return (rooms.get(shard)?.db.query(sql).all(...args) ?? []) as T[]; } catch { return []; }
   };
-  const everywhere = <T>(sql: string, ...args: string[]) => shards.flatMap((shard) => query<T>(shard, sql, ...args));
-  const prepared = () => shards.reduce((n, shard) => n + (query<{ n: number }>(shard, "SELECT COUNT(*) AS n FROM _tapedb_tx_prepared")[0]?.n ?? 0), 0);
+  const everywhere = <T>(sql: string, ...args: string[]) => live().flatMap((shard) => query<T>(shard, sql, ...args));
+  const prepared = () => live().reduce((n, shard) => n + (query<{ n: number }>(shard, "SELECT COUNT(*) AS n FROM _tapedb_tx_prepared")[0]?.n ?? 0), 0);
   /** Every shard's alarm, until nothing is left prepared or in flight. */
   const settle = async () => {
     for (let round = 0; round < 40; round += 1) {
       await new Promise((resolve) => setTimeout(resolve, PREPARE_TIMEOUT + 10));
-      for (const shard of shards) await open(shard).room.alarm();
+      for (const shard of live()) await open(shard).room.alarm();
       const flying = everywhere<{ n: number }>(`SELECT COUNT(*) AS n FROM tapedb_stock WHERE transfer IS NOT NULL`).reduce((n, row) => n + row.n, 0);
       if (prepared() === 0 && flying === 0) return;
     }
@@ -154,18 +169,18 @@ async function harness() {
     rooms.delete(shard);
     await open(shard).context.ready;
   };
-  return { transact, faults, settle, rebuild, everywhere, prepared, open };
+  return { transact, faults, settle, rebuild, everywhere, prepared, open, split, live };
 }
 
 afterEach(() => useStoredDirectorySource());
 
-type Op = { kind: "transfer" | "sale"; clientTxId: string; ops: unknown[]; from?: string; to?: string; amount?: number; section?: string };
+type Op = { kind: "transfer" | "sale" | "hold" | "confirm"; clientTxId: string; ops: unknown[]; from?: string; to?: string; amount?: number; section?: string; order?: string };
 type Outcome = "applied" | "refused" | "unknown";
 
 /** Answers that mean "try again" to a client. */
 const retryable = (status: number) => status === 0 || status >= 500;
 
-async function runHistory(seed: number, size: { rounds: number; perRound: number }) {
+async function runHistory(seed: number, size: { rounds: number; perRound: number }, splits: boolean, rebuilds: boolean) {
   const random = rng(seed);
   const h = await harness();
   const accounts = [0, 1, 2, 3].flatMap((shard) => [0, 1, 2].map((k) => idOn(shard, `acct${k}`)));
@@ -180,6 +195,7 @@ async function runHistory(seed: number, size: { rounds: number; perRound: number
   const outcomes = new Map<string, Outcome>();
   const all: Op[] = [];
   let ticketNo = 0;
+  const paying = new Set<string>();
 
   const make = (round: number, i: number): Op => {
     const clientTxId = `s${seed}-r${round}-${i}`;
@@ -199,6 +215,17 @@ async function runHistory(seed: number, size: { rounds: number; perRound: number
     }
     const section = pick(sections);
     const n = 1 + Math.floor(random() * 3);
+    if (random() < 0.5) {
+      // An order that holds its seats for a second, under its own id, as a
+      // buyer who has not paid yet; a later round may pay for it.
+      return {
+        kind: "hold", clientTxId, section, amount: n, order: clientTxId,
+        ops: [
+          { op: "insert", namespace: "order", id: clientTxId, values: { section, n, status: "held" } },
+          { op: "adjust", namespace: "section", id: section, field: "seats", by: -n, hold: { id: clientTxId, seconds: 1 } },
+        ],
+      };
+    }
     const tickets = Array.from({ length: n }, () => ({ op: "insert", namespace: "ticket", id: `${clientTxId}-t${ticketNo++}`, values: { section, n: 1 } }));
     return { kind: "sale", clientTxId, section, amount: n, ops: [...tickets, { op: "adjust", namespace: "section", id: section, field: "seats", by: -n }] };
   };
@@ -216,7 +243,7 @@ async function runHistory(seed: number, size: { rounds: number; perRound: number
   h.faults.random = random;
   const watchdog = setTimeout(() => {
     console.log(`HISTORY WATCHDOG seed ${seed}`, "prepared:", h.prepared(), "faults:", h.faults.log.length);
-    for (const shard of shards) {
+    for (const shard of h.live()) {
       const room = h.open(shard).room as unknown as { preparedTx: unknown; activeWrites: number; deciding: Set<string>; splitRecord: unknown };
       console.log("   room", shard.slice(-3), JSON.stringify({ preparedTx: room.preparedTx, activeWrites: room.activeWrites, deciding: [...(room.deciding ?? [])], split: room.splitRecord }).slice(0, 400));
     }
@@ -226,19 +253,35 @@ async function runHistory(seed: number, size: { rounds: number; perRound: number
   }, 60_000);
   for (let round = 0; round < size.rounds; round += 1) {
     const batch = Array.from({ length: size.perRound }, (_, i) => make(round, i));
+    // Buyers from earlier rounds pay, some of them after their hold ran out.
+    for (const held of all.filter((op) => op.kind === "hold" && outcomes.get(op.clientTxId) === "applied" && !paying.has(op.clientTxId))) {
+      if (random() < 0.5) continue;
+      paying.add(held.clientTxId);
+      batch.push({
+        kind: "confirm", clientTxId: `${held.clientTxId}-pay`, section: held.section, amount: held.amount, order: held.order,
+        ops: [
+          { op: "patch", namespace: "order", id: held.order, values: { status: "paid" } },
+          { op: "adjust", namespace: "section", id: held.section, field: "seats", by: 0, hold: { id: held.order, action: "confirm" } },
+        ],
+      });
+    }
     all.push(...batch);
     const rate = Number(process.env.HISTORY_FAULT_RATE ?? 0.08);
     Object.assign(h.faults, { on: true, cutBefore: rate, cutAfter: rate, delay: 0.3 });
-    await Promise.all(batch.map((op) => send(op, 1 + Math.floor(random() * 3))));
+    // A split of some shard sometimes runs while the round does.
+    const splitting = splits && random() < 0.5 ? h.split(pick(h.live())) : Promise.resolve(false);
+    await Promise.all([...batch.map((op) => send(op, 1 + Math.floor(random() * 3))), splitting]);
     h.faults.on = false;
     // Between rounds a shard sometimes loses its storage and comes back from R2.
-    if (random() < 0.4) await h.rebuild(pick(shards));
+    if (rebuilds && random() < 0.4) await h.rebuild(pick(h.live()));
   }
 
   // The faults are gone. Settle every shard, then send again whatever the
   // client never got an answer for, as a client that comes back would.
   await h.settle();
   for (const op of all) if (outcomes.get(op.clientTxId) === "unknown") await send(op, 5);
+  // Every hold has run out by now; the alarms give their seats back.
+  await new Promise((resolve) => setTimeout(resolve, 1_100));
   await h.settle();
 
   clearTimeout(watchdog);
@@ -250,7 +293,7 @@ async function runHistory(seed: number, size: { rounds: number; perRound: number
   const unknown = all.filter((op) => outcomes.get(op.clientTxId) === "unknown");
   if (unknown.length > 0) {
     console.log(`HISTORY DIAG seed ${seed} unanswered`, unknown.length, "prepared:", h.prepared());
-    for (const shard of shards) {
+    for (const shard of h.live()) {
       const room = h.open(shard).room as unknown as { preparedTx: unknown; activeWrites: number; deciding: Set<string> };
       console.log("   room", shard.slice(-3), JSON.stringify({ preparedTx: room.preparedTx === null ? null : (room.preparedTx as { txId?: string; attempt?: string; at?: number }), activeWrites: room.activeWrites, deciding: [...(room.deciding ?? [])] }).slice(0, 300));
     }
@@ -288,13 +331,39 @@ async function runHistory(seed: number, size: { rounds: number; perRound: number
   expect(Object.fromEntries(balances), `${context}: a transfer applied on one side only`).toEqual(Object.fromEntries(expected));
 
   // Seats: per section, tickets sold plus seats left is the capacity, and every sale is whole.
-  const tickets = h.everywhere<{ id: string; section: string }>("SELECT id, section FROM ticket");
+  const visible = (table: string) => `id NOT IN (SELECT id FROM _tapedb_split_hidden WHERE table_name = '${table}')`;
+  const tickets = h.everywhere<{ id: string; section: string }>(`SELECT id, section FROM ticket WHERE ${visible("ticket")}`);
+  const orders = h.everywhere<{ id: string; section: string; n: number; status: string }>(`SELECT id, section, n, status FROM "order" WHERE ${visible("order")}`);
+  expect(new Set(orders.map((row) => row.id)).size, `${context}: an order on two shards`).toBe(orders.length);
+  expect(h.everywhere<{ n: number }>(`SELECT COUNT(*) AS n FROM tapedb_stock WHERE hold IS NOT NULL AND ${visible("tapedb_stock")}`).reduce((n, row) => n + row.n, 0), `${context}: a hold left after its time`).toBe(0);
   for (const section of sections) {
-    const column = h.everywhere<{ v: number }>("SELECT seats AS v FROM section WHERE id = ?", section).reduce((n, row) => n + row.v, 0);
-    const pools = h.everywhere<{ v: number }>("SELECT amount AS v FROM tapedb_stock WHERE id = ?", `section:${section}:seats`).reduce((n, row) => n + row.v, 0);
-    const sold = tickets.filter((row) => row.section === section).length;
-    expect({ section, total: column + pools + sold }, context).toEqual({ section, total: CAPACITY });
+    const column = h.everywhere<{ v: number }>(`SELECT seats AS v FROM section WHERE id = ? AND ${visible("section")}`, section).reduce((n, row) => n + row.v, 0);
+    const pools = h.everywhere<{ v: number }>(`SELECT amount AS v FROM tapedb_stock WHERE id = ? AND ${visible("tapedb_stock")}`, `section:${section}:seats`).reduce((n, row) => n + row.v, 0);
+    const sold = tickets.filter((row) => row.section === section).length + orders.filter((row) => row.section === section && row.status === "paid").reduce((n, row) => n + row.n, 0);
+    if (column + pools + sold !== CAPACITY) {
+      console.log(`HISTORY DIAG seats ${section} seed ${seed}`, JSON.stringify({ column, pools, sold, splits: h.faults.splits }));
+      for (const shard of h.live()) {
+        const db = h.open(shard).db;
+        const q = (sql: string, ...a: string[]) => { try { return db.query(sql).all(...a); } catch (e) { return String(e); } };
+        console.log("   shard", shard.slice(-3), JSON.stringify({
+          section: q("SELECT id, seats FROM section WHERE id = ?", section),
+          stock: q("SELECT id, amount, hold, transfer, \"to\" FROM tapedb_stock WHERE \"row\" = ?", section),
+          hidden: q("SELECT table_name, id FROM _tapedb_split_hidden"),
+          orders: q("SELECT id, n, status FROM \"order\" WHERE section = ?", section),
+          split: (h.open(shard).room as unknown as { splitRecord: unknown }).splitRecord,
+        }).slice(0, 1500));
+      }
+      for (const op of all.filter((o) => o.section === section)) console.log("   op", op.clientTxId, op.kind, op.amount, outcomes.get(op.clientTxId), "applied:", tickets.some((t) => t.id.startsWith(op.clientTxId + "-t")) || orders.some((o) => o.id === op.order && (op.kind === "hold" || o.status === "paid")));
+    }
+    expect({ section, total: column + pools + sold }, `${context}; splits ${h.faults.splits.join(", ")}`).toEqual({ section, total: CAPACITY });
     expect(column, context).toBeGreaterThanOrEqual(0);
+  }
+  // An order is paid exactly when its buyer was told it was.
+  for (const op of all.filter((o) => o.kind === "confirm")) {
+    const order = orders.find((row) => row.id === op.order);
+    const outcome = outcomes.get(op.clientTxId);
+    if (outcome === "applied") expect(order?.status, `${context}: ${op.order} paid but not marked`).toBe("paid");
+    if (outcome === "refused") expect(order?.status, `${context}: ${op.order} refused but marked paid`).not.toBe("paid");
   }
   const salesWithTickets = new Set(tickets.map((row) => row.id.replace(/-t\d+$/, "")));
   for (const op of all.filter((o) => o.kind === "sale")) {
@@ -303,14 +372,75 @@ async function runHistory(seed: number, size: { rounds: number; perRound: number
   }
 
   // What the client was told matches what happened.
-  const applied = new Set([...recorded.map((row) => row.id), ...salesWithTickets]);
-  for (const op of all) {
+  const applied = new Set([...recorded.map((row) => row.id), ...salesWithTickets, ...orders.map((row) => row.id)]);
+  for (const op of all.filter((o) => o.kind !== "confirm")) {
     const outcome = outcomes.get(op.clientTxId);
     if (outcome === "applied") expect(applied.has(op.clientTxId), `${context}: ${op.clientTxId} answered 200 but not applied`).toBe(true);
+    if (outcome === "refused" && applied.has(op.clientTxId)) {
+      console.log(`HISTORY DIAG ${op.clientTxId} ${op.kind}`, JSON.stringify(op.ops).slice(0, 300));
+      for (const shard of h.live()) console.log("   receipt", shard.slice(-3), JSON.stringify(h.everywhere.length && (h.open(shard).db.query(`SELECT seq, ops_hash FROM _tx_receipts WHERE id = ?`).all(op.clientTxId))), JSON.stringify(h.open(shard).db.query(`SELECT tx_id, attempt, outcome FROM _tapedb_tx_outcomes WHERE tx_id = ?`).all(op.clientTxId)));
+      console.log("   trace", JSON.stringify(h.faults.trace.filter((l) => l.includes(op.clientTxId))));
+      console.log("   splits", JSON.stringify(h.faults.splits));
+      for (const line of [...h.faults.answers, ...h.faults.log, ...h.faults.trace, ...h.faults.splits].filter((l) => l.includes(op.clientTxId) || l.includes("->") && !l.includes("s"+seed))) console.log("     ", line);
+    }
     if (outcome === "refused") expect(applied.has(op.clientTxId), `${context}: ${op.clientTxId} refused but applied`).toBe(false);
   }
-  return { faults: h.faults.log.length, applied: applied.size, total: all.length };
+  return { faults: h.faults.log.length, applied: applied.size, total: all.length, splits: h.faults.splits.filter((line) => line.endsWith("ok")).length };
 }
+
+describe("a retry after a split", () => {
+  test("a transaction that committed is recognised, though a split has since divided its ops differently", async () => {
+    const h = await harness();
+    const quarter = HASH_SPACE / 4;
+    const within = (label: string, from: number, to: number) => {
+      for (let n = 0; ; n += 1) if (hashKey(`${label}-${n}`) >= from && hashKey(`${label}-${n}`) < to) return `${label}-${n}`;
+    };
+    // On shard 0: the payer low in its range, the transfer's record high; the payee on shard 1.
+    const from = within("acct", 0, quarter / 2);
+    const record = within("xfer", quarter / 2, quarter);
+    const to = within("acct", quarter, quarter * 2);
+    for (const id of [from, to]) expect((await h.transact(`seed-${id}`, [{ op: "insert", namespace: "account", id, values: { balance: 100 } }])).status).toBe(200);
+    const ops = [
+      { op: "adjust", namespace: "account", id: from, field: "balance", by: -30, min: 0 },
+      { op: "adjust", namespace: "account", id: to, field: "balance", by: 30 },
+      { op: "insert", namespace: "transfer", id: record, values: { from, to, amount: 30 } },
+    ];
+    expect((await h.transact(record, ops)).status).toBe(200);
+    // Shard 0 splits between the payer and the record: the retry's ops now go to three shards.
+    expect(await h.split(shards[0]!, quarter / 2)).toBe(true);
+    const retry = await h.transact(record, ops);
+    expect(retry).toEqual({ status: 200, code: null });
+    const balances = Object.fromEntries(h.everywhere<{ id: string; balance: number }>("SELECT id, balance FROM account WHERE id NOT IN (SELECT id FROM _tapedb_split_hidden)").map((row) => [row.id, row.balance]));
+    expect(balances).toEqual({ [from]: 70, [to]: 130 });
+  });
+});
+
+describe("a write that reaches a row a split handed away", () => {
+  test("is answered moved, and the hidden copy is not changed", async () => {
+    const h = await harness();
+    const quarter = HASH_SPACE / 4;
+    const within = (label: string, from: number, to: number) => {
+      for (let n = 0; ; n += 1) if (hashKey(`${label}-${n}`) >= from && hashKey(`${label}-${n}`) < to) return `${label}-${n}`;
+    };
+    const moving = within("acct", quarter / 2, quarter);
+    expect((await h.transact(`seed-${moving}`, [{ op: "insert", namespace: "account", id: moving, values: { balance: 100 } }])).status).toBe(200);
+    const row = h.open(shards[0]!).db.query("SELECT * FROM account WHERE id = ?").get(moving) as Record<string, unknown>;
+    expect(await h.split(shards[0]!, quarter / 2)).toBe(true);
+    // The old shard as it is while it still deletes what it gave away.
+    const old = h.open(shards[0]!);
+    const columns = Object.keys(row);
+    old.db.query(`INSERT OR REPLACE INTO account (${columns.map((c) => `"${c}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`).run(...(Object.values(row) as never[]));
+    old.db.query("INSERT OR REPLACE INTO _tapedb_split_hidden (table_name, id) VALUES ('account', ?)").run(moving);
+    const epoch = (old.room as unknown as { shardDirectory: { epoch: number } }).shardDirectory.epoch;
+    const claim = { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER, iat: 0, exp: Math.floor(Date.now() / 1000) + 600 };
+    const vote = await (old.room as unknown as { txPrepare(part: unknown): Promise<unknown> }).txPrepare({
+      txId: "late", attempt: "a1", decider: shards[1]!, claim, epoch,
+      envelope: { txId: "t", clientTxId: "late", ops: [{ op: "adjust", namespace: "account", id: moving, field: "balance", by: -40, min: 0 }] },
+    });
+    expect(vote).toEqual({ ok: false, moved: epoch });
+    expect(old.db.query("SELECT balance FROM account WHERE id = ?").get(moving)).toEqual({ balance: 100 });
+  });
+});
 
 describe("history under faults, across four shards", () => {
   const seeds = Number(process.env.HISTORY_SEEDS ?? 4);
@@ -318,7 +448,7 @@ describe("history under faults, across four shards", () => {
   const from = Number(process.env.HISTORY_FROM ?? 1);
   for (let seed = only ?? from; seed <= (only ?? from + seeds - 1); seed += 1) {
     test(`seed ${seed}: money and seats add up, and every answer was true`, async () => {
-      const result = await runHistory(seed, { rounds: 6, perRound: 12 });
+      const result = await runHistory(seed, { rounds: 6, perRound: 12 }, true, true);
       expect(result.faults).toBeGreaterThan(0);
       expect(result.applied).toBeGreaterThan(0);
     }, 120_000);

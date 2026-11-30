@@ -71,6 +71,8 @@ export async function runOnsale(options) {
   const holdSeconds = options.hold ?? 60;
   const payShare = options.pay ?? 0.6;
   const splits = options.splits ?? 6;
+  // Splits before the first buyer, as an operator does for an on-sale they know is coming.
+  const presplit = options.presplit ?? 0;
   const log = options.log ?? ((line) => console.log(line));
   const engine = `${url}/engine/workspaces/${workspace}`;
 
@@ -116,6 +118,21 @@ export async function runOnsale(options) {
     const ops = sectionIds.slice(start, start + 100).map((id) => ({ op: "insert", namespace: "section", id, values: { name: id, capacity: seats, seats } }));
     const created = await post("/transact", { txId: randomUUID(), ops }, ownerToken);
     if (created.status !== 200) throw new Error(`Creating sections failed: ${created.status} ${created.text}`);
+  }
+
+  // ---- Shards ready before the doors open ---------------------------------------
+  for (let n = 0; n < presplit; n += 1) {
+    const directory = await (await fetch(`${engine}/shards`, { headers: { authorization: `Bearer ${ownerToken}` } })).json().catch(() => null);
+    const ranges = directory?.ranges ?? [{ from: 0, shard: workspace }];
+    // The shard with the widest range of keys.
+    let widest = ranges[0];
+    let width = -1;
+    ranges.forEach((range, index) => {
+      const span = (ranges[index + 1]?.from ?? 2 ** 32) - range.from;
+      if (span > width) { width = span; widest = range; }
+    });
+    const split = await post("/shards/split", { shard: widest.shard }, ownerToken);
+    log(`onsale: before the sale, split ${widest.shard}: ${split.body?.ok ? `moved ${split.body.moved} rows` : split.text.slice(0, 200)}`);
   }
 
   // ---- Buyers ----------------------------------------------------------------
@@ -219,7 +236,14 @@ export async function runOnsale(options) {
   // Every hold has ended by now plus the time the alarms take.
   log("onsale: waiting for holds to end");
   const deadline = Date.now() + holdSeconds * 1000 + 120_000;
-  const stockOf = async (id) => (await post("/stock", { model: "section", id, field: "seats" })).body?.stock;
+  const stockOf = async (id) => {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const answer = await post("/stock", { model: "section", id, field: "seats" }).catch(() => null);
+      if (answer?.body?.stock !== undefined) return answer.body.stock;
+      await sleep(500 * (attempt + 1));
+    }
+    return undefined;
+  };
   let stock = [];
   while (true) {
     stock = [];
@@ -278,6 +302,7 @@ export async function runOnsale(options) {
     hold: stats(holdLatency),
     pay: stats(payLatency),
     holdsPerSecond: Math.round(counts.held / (buyingMs / 1000)),
+    presplit,
     splits: splitResults,
     shards: (await (await fetch(`${engine}/shards`, { headers: { authorization: `Bearer ${ownerToken}` } })).json().catch(() => null))?.ranges?.length ?? null,
     passed: problems.length === 0,
@@ -297,14 +322,14 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const number = (name, fallback) => (flag(name) === undefined ? fallback : Number(flag(name)));
   const url = flag("url");
   if (!url) {
-    console.error("usage: node scripts/onsale.mjs --url <tapedb url> [--secret <claim secret>] [--sections 500] [--seats 200] [--buyers 250000] [--minutes 10] [--concurrency 2000] [--hold 60] [--pay 0.6] [--splits 6]");
+    console.error("usage: node scripts/onsale.mjs --url <tapedb url> [--secret <claim secret>] [--sections 500] [--seats 200] [--buyers 250000] [--minutes 10] [--concurrency 2000] [--hold 60] [--pay 0.6] [--splits 6] [--presplit 0]");
     process.exit(2);
   }
   const options = {
     url, secret: flag("secret", process.env.TAPEDB_CLAIM_SECRET), workspace: flag("workspace"),
     sections: number("sections", 500), seats: number("seats", 200), buyers: number("buyers", 250_000),
     minutes: number("minutes", 10), concurrency: number("concurrency", 2_000), hold: number("hold", 60),
-    pay: number("pay", 0.6), splits: number("splits", 6),
+    pay: number("pay", 0.6), splits: number("splits", 6), presplit: number("presplit", 0),
   };
   const out = flag("out", join(dirname(fileURLToPath(import.meta.url)), "..", "bench", "results", `onsale-${new Date().toISOString().replace(/[:.]/g, "-")}.json`));
   let report;

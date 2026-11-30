@@ -44,7 +44,7 @@ export interface TxPart {
    */
   readonly attempt: string;
   /** This shard's ops, as a transaction envelope. */
-  readonly envelope: { txId: string; clientTxId: string; issuedAt?: number; ops: unknown[] };
+  readonly envelope: { txId: string; clientTxId: string; issuedAt?: number; wholeOpsHash?: string; ops: unknown[] };
   readonly claim: RoleClaim;
   /** The shard whose commit decides the transaction. */
   readonly decider: string;
@@ -81,6 +81,8 @@ export type TxRun =
  */
 export async function runAcrossShards(input: {
   envelope: { txId: string; clientTxId?: string; issuedAt?: number; index?: unknown[] };
+  /** The hash of every op the client sent (tx-hash.ts), recorded with each part's receipt. */
+  wholeOpsHash?: string;
   parts: ReadonlyMap<string, unknown[]>;
   claim: RoleClaim;
   epoch: number;
@@ -97,7 +99,7 @@ export async function runAcrossShards(input: {
     decider,
     claim,
     epoch,
-    envelope: { txId: envelope.txId, clientTxId: txId, ...(envelope.issuedAt === undefined ? {} : { issuedAt: envelope.issuedAt }), ...(envelope.index === undefined ? {} : { index: envelope.index }), ops: input.parts.get(shard)! },
+    envelope: { txId: envelope.txId, clientTxId: txId, ...(envelope.issuedAt === undefined ? {} : { issuedAt: envelope.issuedAt }), ...(envelope.index === undefined ? {} : { index: envelope.index }), ...(input.wholeOpsHash === undefined ? {} : { wholeOpsHash: input.wholeOpsHash }), ops: input.parts.get(shard)! },
   });
 
   const prepared: string[] = [];

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Found by the on-sale drill on real Cloudflare, which failed (seats sold past capacity, 144,000 of 250,000 buyers refused), and by the history checker once it split shards while holds were open:
+
+- Fixed: a `t.stock()` hold could give its seats back twice after a split. The old shard keeps a split's rows hidden until it has deleted them, and its alarm released expired holds without leaving those copies out, so the seats came back there while the hold also ended (paid or expired) on the shard it moved to. Seats were sold past capacity. Every read of holds, pools and transfers now leaves hidden rows out.
+- Fixed: a write that reached a row a split had handed away changed the old shard's hidden copy, which was then deleted, so the write was lost (a balance credited without its debit, a ticket row gone). A write that meets such a row is now answered `moved` and routed again; a write or a part of a transaction that waited while the shard split is checked against the new directory before it runs.
+- Fixed: a transaction across shards retried after a split had divided its rows differently was refused with `conflict` ("already used with different ops"), though it had committed, so a buyer who had paid was told it failed. Each shard's receipt now records the hash of the whole transaction.
+- A Durable Object that is overloaded ("Requests queued for too long") or briefly unreachable now answers 503 `shard_overloaded` or `shard_unavailable` with `Retry-After`, which clients retry, instead of 500.
+- The history checker (`test/shards-history.test.ts`) now also splits shards under load and sells seats on holds that are paid or run out.
+- `scripts/onsale.mjs --presplit n` splits the workspace n times before the first buyer, as an operator does for an on-sale they know is coming; `scripts/onsale-cloud.sh` uses 8.
+
 ## 0.6.2 - 2026-11-30
 
 - Invites for built-in auth. An owner invites with a role and, optionally, an email address (`POST /_tapedb/auth/invites`); the invite's link is in the response and, with the app's email sender, in an email to that address. The invitee opens it, signs in, and accepts (`POST /_tapedb/auth/invites/accept`), joining with the invite's role or keeping a higher one. A token is 32 random bytes, shown once, and stored only as its SHA-256; an invite works once and expires after 7 days by default (up to 30). An invite bound to an email needs that address, verified. Owners revoke pending invites; admins and owners list them. At most 100 pending invites per workspace, and 50 new ones an hour. The members list (`GET /_tapedb/auth/members`, admins and owners) now carries each member's email address, so people with the same name can be told apart.

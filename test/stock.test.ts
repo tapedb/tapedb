@@ -491,6 +491,42 @@ describe("holds on t.stock()", () => {
     expect((await h.transact([end(event, order, "release")])).status).toBe(200);
     expect(await h.left(event)).toEqual({ left: 10, moving: 0, held: 0 });
   });
+
+  test("a hold a split moved ends once: the old shard's copy, hidden until it is deleted, is not released there too", async () => {
+    const two: ShardDirectory = { workspaceId: WS, epoch: 1, ranges: [{ from: 0, shard: shardName(WS, 0) }, { from: HASH_SPACE / 2, shard: shardName(WS, 1) }] };
+    const h = await harness(two);
+    const within = (label: string, from: number, to: number) => {
+      for (let n = 0; ; n += 1) if (hashKey(`${label}-${n}`) >= from && hashKey(`${label}-${n}`) < to) return `${label}-${n}`;
+    };
+    const quarter = HASH_SPACE / 4;
+    const event = within("show", 0, quarter);
+    const paid = within("paid", quarter, quarter * 2);
+    const left = within("left", quarter, quarter * 2);
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 10 } }]);
+    for (const order of [paid, left]) {
+      expect((await h.transact([{ op: "insert", namespace: "order", id: order, values: { buyer: "u", eventId: event } }, hold(event, order, 3, 1)])).status).toBe(200);
+    }
+    const source = shardName(WS, 0);
+    const moved = shardName(WS, 2);
+    const before = h.rooms.get(source)!.db.query("SELECT * FROM tapedb_stock WHERE hold IS NOT NULL").all() as Array<Record<string, unknown>>;
+    expect(before.length).toBe(2);
+    expect((await h.split({ at: quarter })).ok).toBe(true);
+    // The old shard as it is while the split is still deleting what it gave
+    // away (under load, minutes): its copies of the holds, hidden.
+    const old = h.rooms.get(source)!.db;
+    for (const row of before) {
+      const columns = Object.keys(row);
+      old.query(`INSERT OR REPLACE INTO tapedb_stock (${columns.map((c) => `"${c}"`).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`).run(...(Object.values(row) as never[]));
+      old.query("INSERT OR REPLACE INTO _tapedb_split_hidden (table_name, id) VALUES ('tapedb_stock', ?)").run(row.id as string);
+    }
+    // One is paid on the shard it moved to; the other runs out.
+    expect((await h.transact([end(event, paid, "confirm")])).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await h.rooms.get(source)!.room.alarm();
+    await h.rooms.get(moved)!.room.alarm();
+    // Three sold, three back, once: not six back, and not nine left.
+    expect(await h.left(event)).toEqual({ left: 7, moving: 0, held: 0 });
+  });
 });
 
 describe("t.stock() from the client", () => {
