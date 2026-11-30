@@ -26,10 +26,11 @@ import { resolveWebhooks, type WebhookOptions } from "../engine/webhooks";
 import { resolveVectorize, type VectorizeOptions } from "../engine/vector-index";
 import { resolveWriteLimits, type LimitsOptions } from "../engine/rate-limits";
 import { fileRulesConfigured, resolveFileRules } from "../engine/file-access";
-import { deploymentConfig, type DeploymentConfig } from "../engine/config";
+import { DEFAULT_RELAY_AT, DEFAULT_RELAYS, deploymentConfig, type DeploymentConfig } from "../engine/config";
 import { configureRetention, type RetentionOptions } from "../engine/durability/retention";
 import { isWorkspaceId, parseShardName } from "../engine/r2-keys";
 import { WorkspaceRoom, type StockLedger, type WorkspaceRoomOptions } from "../engine/workspace-room";
+import { RELAY_TO_HEADER } from "../engine/live-relay";
 import { sourceEnvironment, readMove } from "../engine/workspace-move";
 import { ADMIN_PREFIX, handleAdminRequest, resolveHttpApi, type HttpApiOptions } from "./admin";
 import { apiError, discardBody, json } from "../http";
@@ -144,6 +145,13 @@ export interface DefineTapeDBOptions {
    * @experimental May change in a minor release.
    */
   shards?: { auto?: boolean | { atBytes?: number; atWritesPerSecond?: number; max?: number } };
+  /**
+   * Live queries at crowd scale. A shard that holds `relayAt` sockets
+   * (2,000 by default) sends new ones to one of `relays` relays (16), which
+   * share one subscription at the shard among every viewer of the same query
+   * with the same role. `relayAt: false` keeps every socket on its shard.
+   */
+  live?: { relayAt?: number | false; relays?: number };
   /**
    * How long deleted or overwritten values may remain in the workspace's
    * history (R2 log segments, older snapshots, the local replay log).
@@ -446,6 +454,19 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
 const PER_SHARD_ROUTES: ReadonlySet<string> = new Set(["/import", "/log", "/metrics", "/webhooks", "/webhooks/deliveries", "/webhooks/retry"]);
 
 /**
+ * A socket for a shard. A shard that holds as many sockets as `live.relayAt`
+ * answers with the relay to use instead (live-relay.ts), and the upgrade is
+ * sent there: it carries no body, so it can be sent twice.
+ */
+async function socketFetch(env: Env, shard: string, request: Request, directory: ShardDirectory): Promise<Response> {
+  const first = await workspaceStub(env, shard).fetch(stampRequest(request, directory));
+  const relay = first.status === 101 ? null : first.headers.get(RELAY_TO_HEADER);
+  if (relay === null) return first;
+  await first.body?.cancel();
+  return workspaceStub(env, relay).fetch(stampRequest(request, directory));
+}
+
+/**
  * How much of a `t.stock()` quantity is left: every shard's part, added up.
  * Answered only when the shard that holds the row says the caller may read
  * it. While sales are moving amounts between shards the sum can be short by
@@ -522,6 +543,14 @@ async function historyFetch(env: Env, request: Request, directory: ShardDirector
   const entries: Array<{ seq: number; at: number }> = [];
   for (const response of responses) entries.push(...((await response.json()) as { data: Array<{ seq: number; at: number }> }).data);
   return json({ ok: true, data: entries.sort((a, b) => a.seq - b.seq || a.at - b.at) });
+}
+
+function resolveLive(options: DefineTapeDBOptions["live"]): { relayAt: number | null; relays: number } {
+  const relayAt = options?.relayAt === false ? null : options?.relayAt ?? DEFAULT_RELAY_AT;
+  const relays = options?.relays ?? DEFAULT_RELAYS;
+  if (relayAt !== null && (!Number.isInteger(relayAt) || relayAt < 0)) throw new Error("live.relayAt is a whole number of sockets (0 sends every socket to a relay), or false.");
+  if (!Number.isInteger(relays) || relays < 1 || relays > 1_024) throw new Error("live.relays is a whole number from 1 to 1,024.");
+  return { relayAt, relays };
 }
 
 /** Each model's placement as a split records it: the column, with its buckets when it has them. */
@@ -794,6 +823,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
     ]),
     extensionHandlers: extensions.handlers,
     shards: resolveShards(options.shards, readGraph, (schema as { queries?: Record<string, unknown> }).queries),
+    live: resolveLive(options.live),
     vectorize: resolveVectorize(options.vectorize),
     queries: resolveQueries(
       (schema as { queries?: Parameters<typeof resolveQueries>[0] }).queries,
@@ -1037,6 +1067,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       let sqlBody: string | undefined;
       let stockBody: string | undefined;
       const dispatch = async (routed: ShardDirectory): Promise<Response> => {
+        if (roomPath === "/websocket") return socketFetch(env, pinned ?? controlShard(routed), forwarded, routed);
         if (pinned !== null) return workspaceStub(env, pinned).fetch(stampRequest(forwarded, routed));
         if (roomPath === "/transact" && request.method === "POST") return transactFetch(env, workspaceId, forwarded, placements);
         if (roomPath === "/query" && request.method === "POST") return queryFetch(env, workspaceId, forwarded, readGraph);

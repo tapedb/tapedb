@@ -295,6 +295,15 @@ describe("splitting a shard", () => {
     const stateOf = () => {
       try { return (JSON.parse((h.rooms.get(WS)!.db.query("SELECT data FROM _tapedb_split").get() as { data: string } | null)?.data ?? "{}") as { state?: string }).state ?? null; } catch { return null; }
     };
+    // Each batch of the delete waits a moment before it starts, as a busy
+    // shard's would, so the reader below meets the shard while it deletes
+    // however loaded the machine running the test is.
+    const room = h.rooms.get(WS)!.room as never as { enterWrite: (...args: unknown[]) => Promise<boolean> };
+    const enterWrite = room.enterWrite.bind(room);
+    room.enterWrite = async (...args: unknown[]) => {
+      if (stateOf() === "dropping") await new Promise((resolve) => setTimeout(resolve, 15));
+      return enterWrite(...args);
+    };
     let done = false;
     let whileDropping = 0;
     let written = 0;

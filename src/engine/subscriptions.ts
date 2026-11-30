@@ -286,3 +286,16 @@ function indexEntities(value: unknown): Map<string, unknown> | null {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+/** Every namespace a compiled query reads: its levels and their relation filters. */
+export function queriedNamespaces(compiled: CompiledQuery): string[] {
+  const namespaces = new Set<string>();
+  const visit = (node: CompiledQuery["nodes"][number]): void => {
+    namespaces.add(node.namespace);
+    for (const reference of node.references) namespaces.add(reference);
+    for (const child of node.children) visit(child.node);
+  };
+  for (const node of compiled.nodes) visit(node);
+  return [...namespaces];
+}
+

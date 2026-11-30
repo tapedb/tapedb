@@ -943,6 +943,44 @@ split closed sent its subscriptions nowhere until the close event arrived.
 The client now treats a closing socket as gone when it next sends, and
 opens a new one, which resubscribes.
 
+**Phase 4, step 3: relays (2026-11-30).** A shard that holds
+`live.relayAt` sockets (default 2,000) answers a new socket's upgrade with
+307 and `x-tapedb-relay-to: <shard>#relay<n>`, n random below
+`live.relays` (default 16); the Worker sends the upgrade there, which it can
+because an upgrade has no body. A relay is a `WorkspaceRoom` under that
+name, which boots as a relay (like the claim limiter) and keeps no storage.
+It accepts viewers for hibernation, with their claim and subscriptions in
+the attachment, and opens one socket to the shard per role (and per subject
+when a queried model's read rule depends on it, the shard's own grouping),
+with `x-tapedb-relay` so the shard never relays it again. On that socket it
+holds one subscription per distinct query, keeps the current answer
+(applying diffs as the client does), and sends each frame on to every
+viewer of the query with the viewer's own id and sequence. A late viewer
+gets the kept answer at once. A viewer's other messages (presence, topics,
+parts) go over a socket of its own to the shard, opened on first use, with
+its claim and `x-tapedb-relay-client` so the shard gives it the client id
+the relay gave the viewer.
+
+When the shard closes the relay's socket the relay closes every viewer on
+it with the same code (4421 after a split), so clients reconnect through
+the Worker and are routed again. A relay woken from hibernation joins its
+viewers' subscriptions again on the first message.
+
+Tests, on a real shard and real relays: 32 viewers on two relays mean two
+subscriptions at the shard, every viewer gets the first answer, the same
+diff with its own id and sequence, and a late viewer the current answer;
+the last viewer leaving removes the shard's subscription; viewers whose
+rule depends on who they are get their own answers; topics go over the
+viewer's own socket under its client id; an expired claim is closed by the
+relay; a split's 4421 reaches every viewer; a relay woken from hibernation
+resubscribes. The workerd drill runs 12 clients on one workspace with
+`relayAt: 3`: 10 sockets go to relays over real Durable Object sockets, and
+every client sees every write.
+
+Not done: relays of relays (one level reaches relays × the sockets a relay
+can hold); moving viewers onto relays when a shard is already past the
+mark (only new sockets go); a relay per region near the viewers.
+
 Not done: changing `buckets` on a model with rows (the rows would
 be found under the old placement only); a named SQL query routed by key does
 not know about buckets.

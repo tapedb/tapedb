@@ -58,7 +58,20 @@ export interface ShardsConfig {
   readonly auto: AutoSplitConfig | null;
 }
 
+/** Where live queries are served from at crowd scale (live-relay.ts). */
+export interface LiveConfig {
+  /** Sockets a shard holds before it sends new ones to relays; null for never. */
+  readonly relayAt: number | null;
+  /** How many relays one shard spreads them over. */
+  readonly relays: number;
+}
+
+export const DEFAULT_RELAY_AT = 2_000;
+export const DEFAULT_RELAYS = 16;
+
 export interface DeploymentConfig {
+  /** `defineTapeDB({ live })`: relays for a shard with many sockets. */
+  readonly live: LiveConfig;
   /** Placement, and whether shards split by themselves (ADR 0002). */
   readonly shards: ShardsConfig;
   /** `defineTapeDB({ audit })`: record who wrote each row. */
@@ -124,5 +137,9 @@ export function deploymentConfig(overrides: Partial<DeploymentConfig>): Deployme
       auto: overrides.shards?.auto ? Object.freeze({ ...overrides.shards.auto }) : null,
     }),
     extensionHandlers: overrides.extensionHandlers ?? new Map(),
+    live: Object.freeze({
+      relayAt: overrides.live === undefined ? DEFAULT_RELAY_AT : overrides.live.relayAt,
+      relays: overrides.live?.relays ?? DEFAULT_RELAYS,
+    }),
   });
 }

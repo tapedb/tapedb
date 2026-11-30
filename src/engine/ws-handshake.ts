@@ -26,6 +26,8 @@ export interface AcceptSocketOptions<Attachment> {
    * Return a rejection to refuse the socket.
    */
   authorize?: (claim: RoleClaim) => { code: string; message: string } | null;
+  /** The client id to give the socket; a new one when left out. */
+  clientId?: string;
 }
 
 export type AcceptSocketResult<Attachment> =
@@ -105,7 +107,7 @@ export function acceptVerifiedSocket<Attachment>(
     };
   }
 
-  const attachment = options.buildAttachment(claim, crypto.randomUUID());
+  const attachment = options.buildAttachment(claim, options.clientId ?? crypto.randomUUID());
   server.serializeAttachment(attachment);
 
   return { accepted: true, client, server, claim, attachment };
