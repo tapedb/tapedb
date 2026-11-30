@@ -13,6 +13,7 @@ import { applyOps } from "./tx-apply";
 import { bulkChunk, isBulk, releaseStaged, stageBulkOps, stagedIds } from "./tx-bulk";
 import { LogWriter, writeLogOps } from "./tx-log";
 import { opsHash, stableStringify } from "./tx-hash";
+import { declaredIndex, finishUnique, forgetUniqueNotes, type UniqueRun } from "./tx-unique";
 import { assertRowPermissions, authorizeOps } from "./tx-permissions";
 import type { SqlExecutor } from "./tx-sql";
 import { TxError, type TxResult } from "./tx-types";
@@ -58,8 +59,10 @@ export function runTransaction(
   // recognised. What gets logged may differ: a bulk write logs the rows it
   // resolved.
   const hash = opsHash(tx.rawOps);
+  const unique: UniqueRun | undefined = config.unique === undefined ? undefined : { scope: config.unique, declared: declaredIndex((envelope as { index?: unknown }).index), produced: [] };
 
   return sql.transactionSync(() => {
+    if (unique !== undefined) forgetUniqueNotes(sql);
     if (tx.clientTxId !== undefined) {
       const prior = sql.one<TxLogRow>(
         `SELECT seq, ops_hash FROM "_tx_receipts" WHERE id = ?`,
@@ -98,7 +101,8 @@ export function runTransaction(
       // holds the stored form of each value: an embedding is one string there,
       // not the `number[]` the client sent.
       writeLogOps(sql, seq, tx.logOps, config.logPartBytes);
-      const applied = applyOps({ sql, seq, now, txId: tx.txId, beforeOp: op => assertRowPermissions(sql, claim, [op]) }, tx.ops);
+      const applied = applyOps({ sql, seq, now, txId: tx.txId, beforeOp: op => assertRowPermissions(sql, claim, [op]), unique }, tx.ops);
+      finishUnique(unique);
       return { txId: tx.txId, seq, applied };
     }
 
@@ -132,7 +136,7 @@ export function runTransaction(
       const now = Date.now();
       const seq = appendLogEntry(sql, { clientTxId: tx.clientTxId ?? null, ops: "[]", opsHash: hash, at: now, userId: claim.sub, role: claim.role }, config);
       const log = new LogWriter(sql, seq, config.logPartBytes);
-      const context = { sql, seq, now, txId: tx.txId, beforeOp: (op: typeof tx.ops[number]) => assertRowPermissions(sql, claim, [op]) };
+      const context = { sql, seq, now, txId: tx.txId, beforeOp: (op: typeof tx.ops[number]) => assertRowPermissions(sql, claim, [op]), unique };
       let applied = 0;
       for (const [index, op] of tx.ops.entries()) {
         if (!isBulk(op)) {
@@ -146,6 +150,7 @@ export function runTransaction(
         }
       }
       log.close();
+      finishUnique(unique);
       return { txId: tx.txId, seq, applied, ...matched };
     } finally {
       releaseStaged(sql, staged);

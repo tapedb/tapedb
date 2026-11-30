@@ -150,6 +150,29 @@ export const ENGINE_MIGRATIONS: readonly BundledWorkspaceMigration[] = [
       PRIMARY KEY (table_name, id)
     ) WITHOUT ROWID;`,
   },
+  {
+    // Uniqueness across shards (src/engine/tx-unique.ts). One row per value a
+    // unique field holds, placed by the value, so two shards cannot both hold
+    // it; the second table is what a write's rows claimed and let go of,
+    // filled by triggers and emptied by the same write.
+    id: "tapedb_0012_unique_index",
+    sql: `CREATE TABLE "_tapedb_unique" (
+      id TEXT PRIMARY KEY NOT NULL,
+      row_id TEXT NOT NULL,
+      model TEXT NOT NULL,
+      field TEXT NOT NULL,
+      value,
+      updated_seq INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    CREATE TABLE "_tapedb_unique_pending" (
+      n INTEGER PRIMARY KEY AUTOINCREMENT,
+      model TEXT NOT NULL,
+      field TEXT NOT NULL,
+      value,
+      row_id TEXT NOT NULL,
+      claim INTEGER NOT NULL
+    );`,
+  },
 ];
 
 /** Configured migrations, applied in order on Durable Object boot. */

@@ -9,6 +9,7 @@ import {
 } from "../r2-keys";
 import { deleteR2Keys, listAllR2 } from "../r2-list";
 import { ENGINE_TABLES, namespaceTables } from "../registry";
+import { UNIQUE_TABLE } from "../tx-unique";
 import { readFlushState } from "./flusher";
 import { historyAgeLimit, historyRetentionMs, SUPERSEDED_GRACE_MS } from "./retention";
 import {
@@ -449,6 +450,8 @@ export async function snapshotWorkspace(
     ENGINE_TABLES.files,
     ENGINE_TABLES.txReceipts,
     ...(config.audit ? [ENGINE_TABLES.txAudit] : []),
+    // The index of unique values (tx-unique.ts): which values this shard keeps.
+    ...(sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, UNIQUE_TABLE).toArray().length > 0 ? [UNIQUE_TABLE] : []),
   ];
   const staged: string[] = [];
   try {

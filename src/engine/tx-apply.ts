@@ -14,6 +14,7 @@ import {
 } from "./registry";
 import type { SqlExecutor, SqlValue } from "./tx-sql";
 import { StockError, TxError } from "./tx-types";
+import { applyUnique, settleUnique, type UniqueRun } from "./tx-unique";
 import { SPLIT_HIDDEN_TABLE } from "./query-compile";
 import {
   isLinkOp,
@@ -37,6 +38,8 @@ export interface ApplyContext {
   replay?: boolean;
   /** Authorize against the row immediately before each mutation. */
   beforeOp?: (op: ValidatedOp) => void;
+  /** This write's unique values that other shards keep (tx-unique.ts); absent, every value is this shard's. */
+  unique?: UniqueRun;
 }
 
 interface ErrorContext {
@@ -49,6 +52,11 @@ export function applyOps(context: ApplyContext, ops: ValidatedOp[]): number {
 
   for (const [opIndex, op] of ops.entries()) {
     try {
+      if (op.kind === "unique") {
+        applyUnique(context.sql, context.seq, op, context.replay === true);
+        applied += 1;
+        continue;
+      }
       // An adjust becomes a patch of the value it comes to, read here, inside
       // the transaction: the row rules then see that value like any update's.
       if (op.kind === "adjust" && findNamespace(op.namespace)?.attributes[op.field]?.stock) {
@@ -63,6 +71,8 @@ export function applyOps(context: ApplyContext, ops: ValidatedOp[]): number {
       throw toTxError(error, { txId: context.txId, opIndex });
     }
   }
+  // What the rows' triggers noted: claimed or freed here, or left to the shards that own it.
+  settleUnique(context.sql, context.seq, context.unique, context.replay === true);
 
   return applied;
 }
@@ -201,6 +211,10 @@ function applyStock(context: ApplyContext, op: ValidatedAdjustOp): number {
 function applyOp(context: ApplyContext, op: ValidatedOp): number {
   if (isLinkOp(op)) {
     return applyLink(context, op);
+  }
+  if (op.kind === "unique") {
+    applyUnique(context.sql, context.seq, op, context.replay === true);
+    return 1;
   }
 
   const namespace = findNamespace(op.namespace);

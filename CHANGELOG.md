@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Unique fields are unique across shards. Each value has a row in an engine index placed by the value; a write that takes or frees a value another shard keeps becomes a transaction across shards, which the Worker builds by itself. Existing rows are indexed when a shard first runs this version; no app migration is needed. New engine migration `tapedb_0012_unique_index`.
 - Holds on `t.stock()`: `{ seats: { decrement: 2, hold: { id: orderId, for: "5m" } } }` takes units until the hold is confirmed (`{ confirm: orderId }`), released (`{ release: orderId }`) or ends, when the engine gives them back. New errors `hold_exists` and `hold_not_found`; `stock()` also answers `held`; new metric `stock.expired`. With several shards a hold lives on the shard of its id and moves with it in a split.
 - `scripts/onsale.mjs`: the on-sale drill of ADR 0002, against `tapedb dev` or a deployment (`bench/onsale/`). `test:e2e` runs a small one.
 - Published views: `sqlQuery({ role: "guest", published: { every: "1s" } })` is readable by anyone at `GET /engine/workspaces/<id>/views/<name>?<params>`, with no claim. The Worker runs it at most once per interval for each parameter set and serves the edge cache's copy between, with an ETag for 304s. `db.$view()` reads one and `db.$watchView()` follows one.

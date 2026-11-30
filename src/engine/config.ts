@@ -70,6 +70,11 @@ export const DEFAULT_RELAY_AT = 2_000;
 export const DEFAULT_RELAYS = 16;
 
 export interface DeploymentConfig {
+  /**
+   * Set by a room on the copy it runs writes with: which unique values this
+   * shard keeps (tx-unique.ts). Absent, every value is the shard's own.
+   */
+  readonly unique?: import("./tx-unique").UniqueScope;
   /** `defineTapeDB({ live })`: relays for a shard with many sockets. */
   readonly live: LiveConfig;
   /** Placement, and whether shards split by themselves (ADR 0002). */

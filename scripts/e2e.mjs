@@ -699,6 +699,7 @@ export default schema({
   show: model({ name: t.string(), seats: t.stock() }),
   post: model({ feed: t.string(), body: t.string(), at: t.number() }).partitionBy("feed", { buckets: 8 }),
   ticket: model({ buyer: t.string(), show: t.string() }),
+  member: model({ email: t.string().unique(), name: t.string() }),
 }, {
   queries: {
     spots: sqlQuery({
@@ -872,6 +873,16 @@ export default schema({
     // The quantity is carried whole in its row, and the shards' pools are not exported.
     assert.equal(lines.find((line) => line.type === "row" && line.model === "show").data.seats, 0);
     assert.equal(lines.some((line) => line.model === "$stock"), false);
+    // A unique value across shards: forty writers on every shard, five emails, five rows.
+    const emails = Array.from({ length: 5 }, (_, n) => `drill${n}@unique.test`);
+    const signups = await Promise.allSettled(Array.from({ length: 40 }, (_, n) => db.member.create({ data: { email: emails[n % 5], name: `m${n}` } })));
+    const joined = signups.filter((result) => result.status === "fulfilled").length;
+    assert.equal(joined, 5, JSON.stringify(signups.filter((result) => result.status === "rejected").map((result) => String(result.reason?.code ?? result.reason)).slice(0, 5)));
+    assert.equal(signups.filter((result) => result.status === "rejected").every((result) => /unique/.test(String(result.reason?.code ?? result.reason?.message ?? result.reason))), true);
+    const members = await db.member.findMany({ where: { email: { in: emails } } });
+    assert.equal(members.length, 5);
+    assert.equal(new Set(members.map((row) => row.email)).size, 5);
+
     // A published view: no claim, one run per interval, the edge cache between.
     await db.$transaction(Array.from({ length: 20 }, (_, n) => db.spot.create({ data: { aisle: "A", number: n } })));
     const viewUrl = `${url}/engine/workspaces/${workspace}/views/spots?aisle=A`;
@@ -893,7 +904,7 @@ export default schema({
     assert.equal(sources.filter((source) => source === "hit").length >= 40, true, JSON.stringify(sources));
     assert.equal((await fetch(`${url}/engine/workspaces/${randomUUID()}/views/spots?aisle=A`)).status, 404);
     db.$close();
-    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, a published view served from the cache, one export`);
+    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, a published view served from the cache, five of forty sign-ups with five emails kept unique across shards, one export`);
   } catch (error) {
     console.log(log.join("").split("\n").slice(-40).join("\n"));
     throw error;

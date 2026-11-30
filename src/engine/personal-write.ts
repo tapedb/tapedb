@@ -10,6 +10,7 @@ import { stageBulkOps, isBulk, bulkChunk, stagedIds, releaseStaged } from "./tx-
 import { LogWriter } from "./tx-log";
 import { TxError, type TxResult } from "./tx-types";
 import type { PersonalRuntime } from "./personal";
+import { declaredIndex, finishUnique, forgetUniqueNotes, type UniqueRun } from "./tx-unique";
 
 /** Capture SQL side effects too: cascades and foreign-key nulling. */
 export function installPersonalCapture(sql: SqlExecutor): void {
@@ -25,6 +26,8 @@ export function installPersonalCapture(sql: SqlExecutor): void {
 export async function runPersonalTransaction(sql: SqlExecutor, personal: PersonalRuntime, workspace: string, claim: RoleClaim, envelope: unknown, config: DeploymentConfig): Promise<TxResult> {
   if (claim.workspaceId !== workspace) throw new TxError("permission_denied", "The claim belongs to another workspace.");
   const tx = validateEnvelope(envelope); authorizeOps(claim, tx.ops);
+  const unique: UniqueRun | undefined = config.unique === undefined ? undefined : { scope: config.unique, declared: declaredIndex((envelope as { index?: unknown }).index), produced: [] };
+  if (unique !== undefined) forgetUniqueNotes(sql);
   // Keyed: the raw ops carry plaintext personal values.
   const hash = await personal.receiptHash(tx.rawOps);
   if (tx.clientTxId !== undefined) {
@@ -73,13 +76,13 @@ export async function runPersonalTransaction(sql: SqlExecutor, personal: Persona
           const current = sql.one<SqlRow>(`SELECT * FROM "${model.table}" WHERE id = ?`, item.childId);
           if (current && (item.kind === "link" || current[item.foreignKeyColumn] === item.parentId)) {
             const values = await personal.prepare(sql, model, item.childId, { [item.foreignKeyColumn]: item.kind === "link" ? item.parentId : null }, false);
-            applied += applyOps({ sql, seq, now, txId: tx.txId }, [item]);
+            applied += applyOps({ sql, seq, now, txId: tx.txId, unique }, [item]);
             const fields = Object.keys(values).filter(column => column !== item.foreignKeyColumn);
             if (fields.length) sql.exec(`UPDATE "${model.table}" SET ${fields.map(column => `"${column}" = ?`).join(", ")} WHERE id = ?`, ...fields.map(column => values[column]), item.childId);
             continue;
           }
         }
-        applied += applyOps({ sql, seq, now, txId: tx.txId }, [item]);
+        applied += applyOps({ sql, seq, now, txId: tx.txId, unique }, [item]);
       }
     }
     const log = new LogWriter(sql, seq, config.logPartBytes); log.push({ op: "state:begin" });
@@ -97,6 +100,7 @@ export async function runPersonalTransaction(sql: SqlExecutor, personal: Persona
     }
     log.push({ op: "state:end" }); log.close();
     sql.exec(`DELETE FROM "_personal_changes"`);
+    finishUnique(unique);
     return { txId: tx.txId, seq, applied, ...(tx.ops.some(isBulk) ? { matched: staged.matched } : {}) };
   } finally { releaseStaged(sql, staged); }
 }

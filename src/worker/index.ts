@@ -30,8 +30,9 @@ import { DEFAULT_RELAY_AT, DEFAULT_RELAYS, deploymentConfig, type DeploymentConf
 import { configureRetention, type RetentionOptions } from "../engine/durability/retention";
 import { isWorkspaceId, manifestKey, parseShardName } from "../engine/r2-keys";
 import { defaultViewCache, viewCacheKey, viewEtag, viewParams, viewResponse, type ViewAnswer, type ViewCache } from "./views";
-import { WorkspaceRoom, type StockLedger, type WorkspaceRoomOptions } from "../engine/workspace-room";
+import { isEngineOnlyEnvelope, WorkspaceRoom, type StockLedger, type WorkspaceRoomOptions } from "../engine/workspace-room";
 import { RELAY_TO_HEADER } from "../engine/live-relay";
+import { uniqueOp, type UniqueEntry } from "../engine/tx-unique";
 import { sourceEnvironment, readMove } from "../engine/workspace-move";
 import { ADMIN_PREFIX, handleAdminRequest, resolveHttpApi, type HttpApiOptions } from "./admin";
 import { apiError, discardBody, json } from "../http";
@@ -412,39 +413,65 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
   const body = await request.text();
   return routeTwice(env, workspaceId, async (directory) => {
     if (directory.ranges.length === 1) return postTo(env, controlShard(directory), request, directory, body);
-    let envelope: { txId?: unknown; clientTxId?: unknown; issuedAt?: unknown; ops?: unknown };
+    let envelope: { txId?: unknown; clientTxId?: unknown; issuedAt?: unknown; ops?: unknown; index?: unknown };
     try {
       envelope = JSON.parse(body) as typeof envelope;
       if (typeof envelope !== "object" || envelope === null || !Array.isArray(envelope.ops)) return apiError(400, "invalid_body", "A transaction needs an ops array.");
     } catch {
       return apiError(400, "invalid_body", "Request body must be JSON.");
     }
-    let parts: Map<string, unknown[]>;
-    // Each part's shard stamps its own holds' ends as it prepares; across
-    // shards that is the same moment, give or take the prepare.
-    try {
-      parts = partsForOps(directory, placements, envelope.ops as unknown[], typeof envelope.clientTxId === "string" ? envelope.clientTxId : crypto.randomUUID());
-    } catch (error) {
-      if (!(error instanceof RouteError)) throw error;
-      return apiError(400, error.code, error.message);
-    }
-    if (parts.size === 1) return postTo(env, [...parts.keys()][0]!, request, directory, body);
+    if (isEngineOnlyEnvelope(envelope)) return apiError(400, "invalid_op", "A unique op or an index list is the engine's own; a client cannot send one.");
+    const spread = typeof envelope.clientTxId === "string" ? envelope.clientTxId : crypto.randomUUID();
 
-    // Rows on several shards: all of them commit, or none (two-phase.ts).
-    if (typeof envelope.txId !== "string" || envelope.txId.length === 0) return apiError(400, "invalid_envelope", "Transaction id must be a non-empty string.");
-    if (envelope.clientTxId !== undefined && typeof envelope.clientTxId !== "string") return apiError(400, "invalid_envelope", "clientTxId must be a string.");
-    const run = await runAcrossShards({
-      envelope: { txId: envelope.txId, ...(envelope.clientTxId === undefined ? {} : { clientTxId: envelope.clientTxId as string }), ...(typeof envelope.issuedAt === "number" ? { issuedAt: envelope.issuedAt } : {}) },
-      parts,
-      claim: readTrustedRoleClaim(request, workspaceId),
-      epoch: directory.epoch,
-      stub: (shard) => workspaceStub(env, shard) as unknown as TxParticipant,
-    });
-    if (run.ok) return json({ ok: true, result: run.result });
-    if ("moved" in run) return movedResponse(run.moved);
-    const response = json({ ok: false, error: run.error }, run.status);
-    if (run.status === 503) response.headers.set("retry-after", "1");
-    return response;
+    // Unique values another shard keeps (tx-unique.ts): a shard that meets
+    // one refuses with the list, and the write is sent again across shards
+    // with an op for each value on the shard that keeps it. A row that
+    // changed in between asks for another list; a few rounds settle it.
+    let declared: UniqueEntry[] = [];
+    for (let round = 0; ; round += 1) {
+      let parts: Map<string, unknown[]>;
+      try {
+        parts = partsForOps(directory, placements, [...(envelope.ops as unknown[]), ...declared.map(uniqueOp)], spread);
+      } catch (error) {
+        if (!(error instanceof RouteError)) throw error;
+        return apiError(400, error.code, error.message);
+      }
+      let refusal: { status: number; error: { code: string; message: string; index?: unknown } };
+      if (parts.size === 1 && declared.length === 0) {
+        const answer = await postTo(env, [...parts.keys()][0]!, request, directory, body);
+        if (answer.status !== 409) return answer;
+        const text = await answer.text();
+        const parsed = (() => { try { return JSON.parse(text) as { error?: { code?: string; message?: string; index?: unknown } }; } catch { return null; } })();
+        if (parsed?.error?.code !== "index_elsewhere") return new Response(text, { status: answer.status, headers: answer.headers });
+        refusal = { status: 409, error: parsed.error as { code: string; message: string; index?: unknown } };
+      } else {
+        // Rows on several shards: all of them commit, or none (two-phase.ts).
+        if (typeof envelope.txId !== "string" || envelope.txId.length === 0) return apiError(400, "invalid_envelope", "Transaction id must be a non-empty string.");
+        if (envelope.clientTxId !== undefined && typeof envelope.clientTxId !== "string") return apiError(400, "invalid_envelope", "clientTxId must be a string.");
+        const run = await runAcrossShards({
+          envelope: { txId: envelope.txId, ...(envelope.clientTxId === undefined ? {} : { clientTxId: envelope.clientTxId as string }), ...(typeof envelope.issuedAt === "number" ? { issuedAt: envelope.issuedAt } : {}), ...(declared.length > 0 ? { index: declared } : {}) },
+          parts,
+          claim: readTrustedRoleClaim(request, workspaceId),
+          epoch: directory.epoch,
+          stub: (shard) => workspaceStub(env, shard) as unknown as TxParticipant,
+        });
+        if (run.ok) return json({ ok: true, result: run.result });
+        if ("moved" in run) return movedResponse(run.moved);
+        if (run.error.code !== "index_elsewhere") {
+          const response = json({ ok: false, error: run.error }, run.status);
+          if (run.status === 503) response.headers.set("retry-after", "1");
+          return response;
+        }
+        refusal = { status: run.status, error: run.error as { code: string; message: string; index?: unknown } };
+      }
+      const asked = Array.isArray(refusal.error.index) ? (refusal.error.index as UniqueEntry[]) : [];
+      if (round >= 4 || asked.length === 0) {
+        return json({ ok: false, error: { code: "conflict", message: "The rows this write changes kept changing while it was checked for unique values; send it again." } }, 409);
+      }
+      // What each shard said it needs replaces what it said before.
+      const from = new Set(asked.map((entry) => entry.from));
+      declared = [...declared.filter((entry) => !from.has(entry.from)), ...asked];
+    }
   });
 }
 

@@ -2936,6 +2936,7 @@
     "hold_not_found",
     "identity_not_configured",
     "include_across_shards",
+    "index_elsewhere",
     "insufficient_role",
     "invalid_action",
     "invalid_as",

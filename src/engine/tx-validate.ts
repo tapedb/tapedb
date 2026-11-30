@@ -38,6 +38,7 @@ const OP_KINDS = new Set<TxOpKind>([
   "update",
   "merge",
   "adjust",
+  "unique",
   "link",
   "unlink",
   "delete",
@@ -102,8 +103,21 @@ export interface ValidatedAdjustOp {
   hold?: { id: string; until?: number; action?: "confirm" | "release" };
 }
 
+/** Claims or frees one unique value on the shard that owns it (tx-unique.ts). */
+export interface ValidatedUniqueOp {
+  kind: "unique";
+  namespace: "$unique";
+  id: string;
+  claim: boolean;
+  row: string;
+  model: string;
+  field: string;
+  value: string | number;
+}
+
 export type ValidatedOp =
   | ValidatedBulkOp
+  | ValidatedUniqueOp
   | ValidatedAdjustOp
   | ValidatedValuesOp
   | ValidatedDeleteOp
@@ -243,6 +257,15 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
     throw invalidOp("Op kind is not recognised.", context);
   }
   const opKind = kind as TxOpKind;
+
+  if (opKind === "unique") {
+    const { id, claim, row, model, field } = value as Record<string, unknown>;
+    const stored = (value as { value?: unknown }).value;
+    if (typeof id !== "string" || !ID_PATTERN.test(id) || typeof claim !== "boolean" || typeof row !== "string" || typeof model !== "string" || typeof field !== "string" || (typeof stored !== "string" && typeof stored !== "number")) {
+      throw invalidOp("A unique op is { id, claim, row, model, field, value }.", context);
+    }
+    return { kind: "unique", namespace: "$unique", id, claim, row, model, field, value: stored };
+  }
 
   const namespaceName = value.namespace;
   if (typeof namespaceName !== "string" || namespaceName.length === 0) {
