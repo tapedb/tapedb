@@ -352,3 +352,97 @@ test("generated auth verifies email, resets passwords, and consumes magic links 
     (await mf.dispatchFetch("https://auth.test/_tapedb/dev/emails")).status,
   ).toBe(404);
 });
+
+test("invites: an owner invites by email, the invitee accepts once, and nothing else gets in", async () => {
+  await mf.dispose();
+  mf = runtime(true);
+  const origin = "http://localhost:8787";
+  const post = async (path: string, body: unknown, cookie = "", from = origin) =>
+    mf.dispatchFetch(origin + path, {
+      method: "POST",
+      headers: { origin: from, "content-type": "application/json", cookie },
+      body: JSON.stringify(body),
+    });
+  const get = (path: string, cookie: string) => mf.dispatchFetch(origin + path, { headers: { cookie } });
+  const inbox = async () =>
+    ((await (await mf.dispatchFetch(origin + "/_tapedb/dev/emails")).json()) as { emails: Array<{ to: string; text: string; subject: string }> }).emails;
+  /** Signs in by magic link, which verifies the address. */
+  const signIn = async (email: string) => {
+    expect((await post("/api/auth/sign-in/magic-link", { email, callbackURL: origin + "/" })).status).toBe(200);
+    const link = (await inbox()).filter((m) => m.to === email).at(-1)!.text;
+    const response = await mf.dispatchFetch(link, { redirect: "manual" });
+    const cookie = response.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+    const session = (await (await get("/api/auth/get-session", cookie)).json()) as { user: { id: string } };
+    return { cookie, id: session.user.id };
+  };
+
+  const owner = await signIn("owner-invites@local.test");
+  const ws = ((await (await post("/_tapedb/workspaces", {}, owner.cookie)).json()) as { id: string }).id;
+  const invites = "/_tapedb/auth/invites?workspaceId=" + ws;
+
+  // Bad input and other origins are refused.
+  expect((await post(invites, { role: 3, returnTo: "//evil.test/x" }, owner.cookie)).status).toBe(400);
+  expect((await post(invites, { role: 3, returnTo: "https://evil.test/" }, owner.cookie)).status).toBe(400);
+  expect((await post(invites, { role: 7 }, owner.cookie)).status).toBe(400);
+  expect((await post(invites, { role: 3, email: "not an email" }, owner.cookie)).status).toBe(400);
+  expect((await post(invites, { role: 3, expiresInDays: 31 }, owner.cookie)).status).toBe(400);
+  expect((await post(invites, { role: 3 }, owner.cookie, "https://evil.test")).status).toBe(403);
+  expect((await post(invites, { role: 3 })).status).toBe(401);
+
+  // An invite bound to an email: created, emailed, listed without its token.
+  const made = await post(invites, { role: 3, email: "Ana@Local.test", returnTo: "/studio?tab=people" }, owner.cookie);
+  expect(made.status, await made.clone().text()).toBe(201);
+  const created = (await made.json()) as { invite: { id: string; email: string; role: number; expiresAt: number }; url: string; emailed: boolean };
+  expect(created.invite).toMatchObject({ email: "ana@local.test", role: 3 });
+  expect(created.emailed).toBe(true);
+  const link = new URL(created.url);
+  expect(link.origin + link.pathname).toBe(origin + "/studio");
+  expect(link.searchParams.get("tab")).toBe("people");
+  const token = link.searchParams.get("invite")!;
+  expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  const mail = (await inbox()).filter((m) => m.to === "ana@local.test").at(-1)!;
+  expect(mail.subject).toContain("invited");
+  expect(mail.text).toContain(created.url);
+  const listed = (await (await get(invites, owner.cookie)).json()) as { invites: Array<Record<string, unknown>> };
+  expect(listed.invites).toHaveLength(1);
+  expect(JSON.stringify(listed)).not.toContain(token);
+
+  // Someone else, signed in with another address, cannot use it; it stays usable.
+  const bo = await signIn("bo-invites@local.test");
+  expect((await get(invites, bo.cookie)).status).toBe(403);
+  expect((await post(invites, { role: 3 }, bo.cookie)).status).toBe(403);
+  const wrong = await post("/_tapedb/auth/invites/accept", { token }, bo.cookie);
+  expect(wrong.status).toBe(403);
+  expect(((await wrong.json()) as { error: { code: string } }).error.code).toBe("invite_email_mismatch");
+  expect((await post("/_tapedb/auth/invites/accept", { token })).status).toBe(401);
+
+  // Ana accepts: she is an editor of the workspace, and can claim it.
+  const ana = await signIn("ana@local.test");
+  const accepted = await post("/_tapedb/auth/invites/accept", { token }, ana.cookie);
+  expect(accepted.status, await accepted.clone().text()).toBe(200);
+  expect(await accepted.json()).toEqual({ workspace: ws, role: 3 });
+  const mine = (await (await get("/_tapedb/workspaces", ana.cookie)).json()) as { workspaces: Array<{ id: string; role: number }> };
+  expect(mine.workspaces).toEqual([{ id: ws, role: 3 }]);
+  const claim = await post("/_tapedb/claim", { workspaceId: ws }, ana.cookie);
+  expect(claim.status, await claim.clone().text()).toBe(200);
+  // Owners see members' addresses; members do not reach the list.
+  const people = (await (await get("/_tapedb/auth/members?workspaceId=" + ws, owner.cookie)).json()) as { members: Array<{ id: string; email: string | null; role: number }> };
+  expect(people.members.find((m) => m.id === ana.id)).toMatchObject({ email: "ana@local.test", role: 3 });
+  expect((await get("/_tapedb/auth/members?workspaceId=" + ws, ana.cookie)).status).toBe(403);
+
+  // Once only, and gone from the pending list.
+  const again = await post("/_tapedb/auth/invites/accept", { token }, ana.cookie);
+  expect(again.status).toBe(410);
+  expect(((await (await get(invites, owner.cookie)).json()) as { invites: unknown[] }).invites).toHaveLength(0);
+
+  // A revoked invite answers like a used one.
+  const open = (await (await post(invites, { role: 2 }, owner.cookie)).json()) as { invite: { id: string }; url: string; emailed: boolean };
+  expect(open.emailed).toBe(false);
+  expect((await post("/_tapedb/auth/invites/revoke?workspaceId=" + ws, { id: open.invite.id }, bo.cookie)).status).toBe(403);
+  expect((await post("/_tapedb/auth/invites/revoke?workspaceId=" + ws, { id: open.invite.id }, owner.cookie)).status).toBe(200);
+  const revoked = await post("/_tapedb/auth/invites/accept", { token: new URL(open.url).searchParams.get("invite") }, bo.cookie);
+  expect(revoked.status).toBe(410);
+  expect((await post("/_tapedb/auth/invites/accept", { token: "x".repeat(43) }, bo.cookie)).status).toBe(410);
+  expect((await post("/_tapedb/auth/invites/accept", { token: "short" }, bo.cookie)).status).toBe(400);
+  expect(((await (await get("/_tapedb/workspaces", bo.cookie)).json()) as { workspaces: unknown[] }).workspaces).toEqual([]);
+});

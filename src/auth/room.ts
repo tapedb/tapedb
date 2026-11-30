@@ -46,15 +46,22 @@ export class AuthRoom extends DurableObject<unknown> {
   async workspaces(user: string) {
     return this.members.workspaces(user);
   }
-  async listMembers(actor: string, workspace: string) {
+  /**
+   * A workspace's members for its admins and owners, with each one's profile
+   * and email address (to tell people apart). A member being erased has
+   * neither.
+   */
+  async listMembers(actor: string, workspace: string): Promise<WorkspaceMember[]> {
     const members = this.members.list(actor, workspace);
     return Promise.all(
-      members.map(async (member) => ({
-        ...((await this.members.isErasing(String(member.id)))
-          ? Promise.resolve(null)
-          : this.database.profile(String(member.id))),
-        ...member,
-      })),
+      members.map(async (row) => {
+        const id = String(row.id);
+        const role = Number(row.role);
+        if (this.members.isErasing(id)) return { id, role, email: null };
+        const profile = await this.database.profile(id);
+        const account = await this.database.accountEmail(id);
+        return { ...profile, id, role, email: account?.email ?? null };
+      }),
     );
   }
   async setMember(
@@ -88,6 +95,23 @@ export class AuthRoom extends DurableObject<unknown> {
     return this.database.profile(user);
   }
 
+  /** Creates an invite and returns its token, which is not stored and not shown again. */
+  async createInvite(actor: string, workspace: string, input: { role: WorkspaceRole; email: string | null; ttlMs: number }) {
+    const token = inviteToken();
+    const invite = this.members.invite(actor, workspace, { ...input, tokenHash: await hashToken(token), now: Date.now() });
+    return { invite, token, inviter: await this.database.profile(actor) };
+  }
+  async listInvites(actor: string, workspace: string) {
+    return this.members.invites(actor, workspace, Date.now());
+  }
+  async revokeInvite(actor: string, workspace: string, id: string) {
+    this.members.revokeInvite(actor, workspace, id);
+  }
+  async acceptInvite(user: string, token: string) {
+    if (!(await this.database.profile(user))) throw Error("user_not_found");
+    return this.members.acceptInvite(user, { tokenHash: await hashToken(token), now: Date.now(), account: await this.database.accountEmail(user) });
+  }
+
   async configure(tables: AuthTables): Promise<void> {
     await this.database.configure(tables);
   }
@@ -95,4 +119,24 @@ export class AuthRoom extends DurableObject<unknown> {
   async execute(command: AuthCommand): Promise<unknown> {
     return this.database.execute(command);
   }
+}
+
+/** 32 random bytes, base64url: the part of an invite link that lets someone in. */
+function inviteToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** A row of `GET /_tapedb/auth/members`. */
+export interface WorkspaceMember {
+  id: string;
+  role: number;
+  name?: string;
+  image?: string | null;
+  email: string | null;
+}
+
+export async function hashToken(token: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
+  return [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }

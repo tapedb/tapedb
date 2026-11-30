@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2 - 2026-11-30
+
+- Invites for built-in auth. An owner invites with a role and, optionally, an email address (`POST /_tapedb/auth/invites`); the invite's link is in the response and, with the app's email sender, in an email to that address. The invitee opens it, signs in, and accepts (`POST /_tapedb/auth/invites/accept`), joining with the invite's role or keeping a higher one. A token is 32 random bytes, shown once, and stored only as its SHA-256; an invite works once and expires after 7 days by default (up to 30). An invite bound to an email needs that address, verified. Owners revoke pending invites; admins and owners list them. At most 100 pending invites per workspace, and 50 new ones an hour. The members list (`GET /_tapedb/auth/members`, admins and owners) now carries each member's email address, so people with the same name can be told apart.
+
 ## 0.6.1 - 2026-11-30
 
 - Fixed: a transaction across shards could leave its deciding shard answering "pending" for good. When the deciding shard gave up waiting for its turn (or found the attempt already aborted, or a borrow of stock threw), it returned without forgetting that it was deciding, so a shard that had prepared its part kept asking, kept hearing "pending", and refused every write until the object restarted. Every way out of a decision now ends it. Found by a new randomized history checker (`test/shards-history.test.ts`): concurrent transfers and seat sales over four shards with calls between objects cut before and after they run, delayed, retried, and shards rebuilt from R2, checked afterwards for money, seats, partial or doubled transactions and answers that were not true.

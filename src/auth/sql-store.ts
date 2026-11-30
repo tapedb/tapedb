@@ -172,6 +172,27 @@ export class AuthSqlStore implements AuthDatabase {
           : null,
     };
   }
+  /**
+   * The user's email and whether it is verified, for checking an invite bound
+   * to an address. Kept apart from profile(), which is copied into workspaces
+   * where every member reads it.
+   */
+  async accountEmail(id: string): Promise<{ email: string; verified: boolean } | null> {
+    const entry = Object.entries(this.tables).find(([, table]) => table.model === "user");
+    if (!entry) return null;
+    const [model, table] = entry;
+    const row = (await this.execute({
+      action: "findOne",
+      model,
+      where: [{ field: "id", operator: "eq", value: id }],
+    })) as Record<string, unknown> | null;
+    if (!row) return null;
+    const field = (source: string) => Object.entries(table.fields).find(([, f]) => f.source === source)?.[0] ?? source;
+    const email = row[field("email")];
+    const verified = row[field("emailVerified")];
+    if (typeof email !== "string" || !email) return null;
+    return { email: email.toLowerCase(), verified: verified === true || verified === 1 || verified === "1" || verified === "true" };
+  }
   private field(model: string, name: string) {
     if (
       !Object.hasOwn(this.tables, model) ||

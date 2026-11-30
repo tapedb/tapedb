@@ -1007,7 +1007,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       if(auth && (url.pathname==='/api/auth' || url.pathname.startsWith('/api/auth/')))return auth.handler(request);
       if(auth && options.authPage){const page=serveAuthPage(request,options.authPage);if(page)return page;}
       if(auth && url.pathname==='/auth' && options.studio)return options.studio.serve(new Request(new URL('/_tapedb/studio/users'+url.search,url),request));
-      if(auth && (url.pathname==='/_tapedb/workspaces' || url.pathname==='/_tapedb/auth/members'))return authManagement(request,env,auth);
+      if(auth && (url.pathname==='/_tapedb/workspaces' || url.pathname==='/_tapedb/auth/members' || url.pathname==='/_tapedb/auth/invites' || url.pathname.startsWith('/_tapedb/auth/invites/')))return authManagement(request,env,auth);
 
       if(url.pathname==='/_tapedb/dev/emails'){
         if(request.method!=='GET'||env.ENVIRONMENT==='production'||env.TAPEDB_DEV_CLAIMS!=='true'||!['localhost','127.0.0.1','[::1]'].includes(url.hostname))return apiError(404,"no_route","No route.");
