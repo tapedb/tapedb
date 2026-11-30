@@ -48,7 +48,7 @@ import { NAMESPACES, toSnakeCase } from "../engine/registry";
 import type { DeploymentConfig } from "../engine/config";
 import type { SqlExecutor, SqlRow, SqlValue } from "../engine/tx-sql";
 import { parseShardName, shardName } from "../engine/r2-keys";
-import { HASH_SPACE, type ShardDirectory, hashKey, shardForHash, shardsOf } from "./directory";
+import { HASH_SPACE, type ShardDirectory, hashKey, routingKey, shardForHash, shardsOf } from "./directory";
 import { LOCAL_MODELS, REPLICATED_MODELS, type ReadGraph } from "./read-fanout";
 import { SPLIT_HIDDEN_TABLE } from "../engine/query-compile";
 
@@ -67,7 +67,24 @@ export const SPLIT_BATCH_ROWS = 500;
 export const SPLIT_TABLE = "_tapedb_split";
 
 /** Each model's partition column, by model name: what the Worker routes by. */
-export type SplitPlacements = Readonly<Record<string, string>>;
+/**
+ * Each model's partition column, by model; with `{ column, buckets }` for a
+ * model whose key is spread over buckets. A record written before buckets
+ * holds only columns.
+ */
+export type SplitPlacements = Readonly<Record<string, string | { readonly column: string; readonly buckets: number }>>;
+
+/** Where a row of `model` is placed: its column, and buckets if it has them. */
+export function placementOf(placements: SplitPlacements, model: string): { column: string; buckets?: number } {
+  const placement = placements[model];
+  if (placement === undefined) return { column: "id" };
+  return typeof placement === "string" ? { column: placement } : { column: placement.column, buckets: placement.buckets };
+}
+
+/** The hash a row is placed by, from its key and id. */
+export function rowHash(placements: SplitPlacements, model: string, key: string, id: string): number {
+  return hashKey(routingKey(key, id, placementOf(placements, model).buckets));
+}
 
 export interface SplitRecord {
   /**
@@ -156,10 +173,10 @@ export function balancedSplitPoint(sql: SqlExecutor, placements: SplitPlacements
   const hashes: number[] = [];
   for (const { model, table } of parentFirst()) {
     if (REPLICATED_MODELS.has(model)) continue;
-    const column = toSnakeCase(placements[model] ?? "id");
-    for (const row of sql.all<{ key: SqlValue }>(`SELECT "${column}" AS key FROM "${table}" LIMIT ?`, perTable)) {
+    const column = toSnakeCase(placementOf(placements, model).column);
+    for (const row of sql.all<{ id: SqlValue; key: SqlValue }>(`SELECT id, "${column}" AS key FROM "${table}" LIMIT ?`, perTable)) {
       if (row.key === null || row.key === undefined) continue;
-      const hash = hashKey(String(row.key));
+      const hash = rowHash(placements, model, String(row.key), String(row.id));
       if (hash >= from && hash < to) hashes.push(hash);
     }
   }
@@ -263,7 +280,7 @@ export function installDirtyCapture(sql: SqlExecutor, placements: SplitPlacement
   for (const [model, namespace] of Object.entries(NAMESPACES)) {
     if (LOCAL_MODELS.has(model)) continue;
     const table = namespace.table;
-    const column = toSnakeCase(placements[model] ?? "id");
+    const column = toSnakeCase(placementOf(placements, model).column);
     const note = (row: "NEW" | "OLD", deleted: 0 | 1) =>
       `INSERT OR REPLACE INTO "${SPLIT_DIRTY_TABLE}" (table_name, id, key, deleted) VALUES ('${table.replace(/'/g, "''")}', ${row}.id, CAST(${row}."${column}" AS TEXT), ${deleted});`;
     sql.exec(`CREATE TRIGGER IF NOT EXISTS "_tapedb_split_ai_${table}" AFTER INSERT ON "${table}" BEGIN ${note("NEW", 0)} END`);
@@ -313,8 +330,9 @@ export function dirtyCount(sql: SqlExecutor): number {
  * were copied, as they are now, and the ids of those deleted. The notes are
  * removed in the same step, so a row written again afterwards is noted again.
  */
-export function takeDirty(sql: SqlExecutor, at: number, to: number, limit = SPLIT_BATCH_ROWS): { rows: Array<{ table: string; row: SqlRow }>; deletes: Array<{ table: string; id: string }>; taken: number } {
+export function takeDirty(sql: SqlExecutor, at: number, to: number, limit = SPLIT_BATCH_ROWS, placements: SplitPlacements = {}): { rows: Array<{ table: string; row: SqlRow }>; deletes: Array<{ table: string; id: string }>; taken: number } {
   const replicated = new Set(Object.entries(NAMESPACES).filter(([model]) => REPLICATED_MODELS.has(model)).map(([, namespace]) => namespace.table));
+  const modelOf = new Map(Object.entries(NAMESPACES).map(([model, namespace]) => [namespace.table, model]));
   return sql.transactionSync(() => {
     const notes = sql.all<{ table_name: string; id: string; key: string | null; deleted: number }>(`SELECT table_name, id, key, deleted FROM "${SPLIT_DIRTY_TABLE}" LIMIT ?`, limit);
     const rows: Array<{ table: string; row: SqlRow }> = [];
@@ -323,7 +341,7 @@ export function takeDirty(sql: SqlExecutor, at: number, to: number, limit = SPLI
       sql.exec(`DELETE FROM "${SPLIT_DIRTY_TABLE}" WHERE table_name = ? AND id = ?`, note.table_name, note.id);
       if (!replicated.has(note.table_name)) {
         if (note.key === null) continue;
-        const hash = hashKey(note.key);
+        const hash = rowHash(placements, modelOf.get(note.table_name) ?? "", note.key, note.id);
         if (hash < at || hash >= to) continue;
       }
       const row = note.deleted ? undefined : sql.one(`SELECT * FROM "${note.table_name}" WHERE id = ?`, note.id);
@@ -360,14 +378,14 @@ export function movingRows(sql: SqlExecutor, placements: SplitPlacements, at: nu
     const { model, table } = tables[index]!;
     const replicated = REPLICATED_MODELS.has(model);
     if (replicated && mode === "drop") continue;
-    const column = toSnakeCase(placements[model] ?? "id");
+    const column = toSnakeCase(placementOf(placements, model).column);
     const after = index === cursor.table ? cursor.after : "";
     const read = sql.all(`SELECT * FROM "${table}" WHERE id > ? ORDER BY id LIMIT ?`, after, SPLIT_BATCH_ROWS);
     for (const row of read) {
       if (replicated) { rows.push({ table, row }); continue; }
       const key = row[column];
       if (key === null || key === undefined) continue;
-      const hash = hashKey(String(key));
+      const hash = rowHash(placements, model, String(key), String(row.id));
       if (hash >= at && hash < to) rows.push({ table, row });
     }
     if (read.length === SPLIT_BATCH_ROWS) return { rows, next: { table: index, after: String(read[read.length - 1]!.id) } };
@@ -435,11 +453,11 @@ export function hideForeignRows(sql: SqlExecutor, placements: SplitPlacements, d
   for (let index = cursor.table; index < tables.length; index += 1) {
     const { model, table } = tables[index]!;
     if (REPLICATED_MODELS.has(model)) continue;
-    const column = toSnakeCase(placements[model] ?? "id");
+    const column = toSnakeCase(placementOf(placements, model).column);
     const read = sql.all(`SELECT id, "${column}" AS key FROM "${table}" WHERE id > ? ORDER BY id LIMIT ?`, index === cursor.table ? cursor.after : "", SPLIT_BATCH_ROWS);
     for (const row of read) {
       if (row.key === null || row.key === undefined) continue;
-      if (shardForHash(directory, hashKey(String(row.key))) !== shard) sql.exec(`INSERT OR IGNORE INTO "${SPLIT_HIDDEN_TABLE}" (table_name, id) VALUES (?, ?)`, table, String(row.id));
+      if (shardForHash(directory, rowHash(placements, model, String(row.key), String(row.id))) !== shard) sql.exec(`INSERT OR IGNORE INTO "${SPLIT_HIDDEN_TABLE}" (table_name, id) VALUES (?, ?)`, table, String(row.id));
     }
     if (read.length === SPLIT_BATCH_ROWS) return { table: index, after: String(read[read.length - 1]!.id) };
     if (index + 1 < tables.length) return { table: index + 1, after: "" };

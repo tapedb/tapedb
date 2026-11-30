@@ -108,6 +108,30 @@ await db.message.delete({ where: { id, room: "lobby" } });
 key as its `where`; `updateMany` and `deleteMany` stay on one shard when their
 `where` pins the key to one value.
 
+One key's rows share one shard, so one key has one shard's write rate. For a
+key busier than that, such as a large chat room or an activity feed,
+`partitionBy(field, { buckets: 16 })` spreads each key's rows over 16 shard
+keys, picked by the row's id:
+
+```ts
+message: model({ roomId: t.string(), body: t.string(), at: t.number() }).partitionBy("roomId", { buckets: 16 }),
+
+await db.message.create({ data: { roomId: "lobby", body, at: Date.now() } });
+const latest = db.message.findMany({ where: { roomId: "lobby" }, orderBy: { at: "desc" }, take: 50 });
+```
+
+A write still names the key, and goes to one shard. A read, count or live
+query that names the key asks every shard its buckets are on and merges
+them in order, as a read across shards does; `updateMany` and `deleteMany`
+over the key reach each of those shards in one transaction. A split can
+divide one bucketed key between shards, which it cannot for any other key.
+Buckets take 2 to 256 and only a plain string or number field: a row that
+belongs to a parent stays on its parent's shard. A named SQL query routed by
+`shards: { key }` reads one shard, so for a bucketed model use
+`shards: { merge }`. Changing the number of buckets of a model that already
+has rows in a workspace with several shards would strand them; it is not
+supported yet.
+
 A transaction whose rows land on more than one shard commits on all of them
 or on none. The Worker splits its ops by shard; each shard but the last
 checks its part and holds its other writes; the last one's commit decides;

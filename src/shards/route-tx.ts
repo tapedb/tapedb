@@ -8,10 +8,10 @@
  * (two-phase.ts).
  */
 
-import { type ShardDirectory, shardForKey, shardsOf } from "./directory";
+import { type ShardDirectory, bucketKeys, routingKey, shardForKey, shardsOf } from "./directory";
 
 /** The part of the schema graph routing needs: each model's partition column. */
-export type Placements = Readonly<Record<string, { readonly partitionColumn: string; readonly stock?: readonly string[] }>>;
+export type Placements = Readonly<Record<string, { readonly partitionColumn: string; readonly buckets?: number; readonly stock?: readonly string[] }>>;
 
 /** The codes the Worker answers a transaction it cannot route with. */
 export type RouteErrorCode = "partition_key_missing" | "partition_key_immutable" | "invalid_op";
@@ -64,6 +64,7 @@ export function partsForOps(directory: ShardDirectory, placements: Placements, o
       return;
     }
     const column = placements[op.namespace]?.partitionColumn ?? "id";
+    const buckets = placements[op.namespace]?.buckets;
     const key = typeof op.key === "string" && op.key.length > 0 ? op.key : undefined;
 
     if (BULK.has(op.op)) {
@@ -71,7 +72,7 @@ export function partsForOps(directory: ShardDirectory, placements: Placements, o
         throw new RouteError("partition_key_immutable", `"${op.namespace}" is partitioned by ${column}, which cannot change.`, opIndex);
       }
       if (key === undefined) for (const shard of shardsOf(directory)) add(shard, raw);
-      else add(shardForKey(directory, key), raw);
+      else for (const shard of new Set(bucketKeys(key, buckets).map((bucket) => shardForKey(directory, bucket)))) add(shard, raw);
       return;
     }
 
@@ -91,7 +92,8 @@ export function partsForOps(directory: ShardDirectory, placements: Placements, o
         throw new RouteError("partition_key_immutable", `"${op.namespace}" is partitioned by ${column}: the op is routed by ${key} but writes ${column} = ${String(values[column])}. The key cannot change after a row is created.`, opIndex);
       }
     }
-    add(shardForKey(directory, key), raw);
+    if (buckets !== undefined && typeof op.id !== "string") throw new RouteError("invalid_op", "A single-row op needs an id.", opIndex);
+    add(shardForKey(directory, routingKey(key, String(op.id), buckets)), raw);
   });
   if (floating.length > 0) {
     const shard = parts.size > 0

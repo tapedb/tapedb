@@ -62,6 +62,23 @@ export function hashKey(key: string): number {
   return hash >>> 0;
 }
 
+/** How many buckets a partition key may spread over. */
+export const MAX_BUCKETS = 256;
+
+/**
+ * The key a row is placed by. A model with `partitionBy(field, { buckets })`
+ * spreads one key's rows over that many keys, picked by the row's id, so one
+ * busy key is written on several shards; any other model's key is its own.
+ */
+export function routingKey(key: string, id: string, buckets?: number): string {
+  return buckets !== undefined && buckets > 1 ? `${key}\u001f${hashKey(id) % buckets}` : key;
+}
+
+/** Every key one partition key's rows can be placed by. */
+export function bucketKeys(key: string, buckets?: number): string[] {
+  return buckets !== undefined && buckets > 1 ? Array.from({ length: buckets }, (_, bucket) => `${key}\u001f${bucket}`) : [key];
+}
+
 /** The shard that owns `key`. */
 export function shardForKey(directory: ShardDirectory, key: string): string {
   return shardForHash(directory, hashKey(key));

@@ -10,6 +10,7 @@
 import { checkSqlQuery, type SqlQueries, type SqlQuery } from "./queries";
 import type { FileRules } from "../engine/file-access";
 import { WORKSPACE_ROLE_LEVELS, type WorkspaceRole } from "../claims";
+import { MAX_BUCKETS } from "../shards/directory";
 import type { AttributeDefinition, DeleteRule, LinkDefinition } from "../engine/registry";
 import type { PermissionDecision, PermissionOverrides } from "../engine/tx-permissions";
 import type { QueryWhere } from "../engine/query-types";
@@ -216,6 +217,19 @@ export interface ModelOptions {
 export interface Placement {
   /** A required string or number field, or a required belongsTo relation. */
   readonly by: string;
+  /** Spread one key's rows over this many shard keys (a plain field only). */
+  readonly buckets?: number;
+}
+
+export interface PartitionOptions {
+  /**
+   * Spread each key's rows over this many shard keys, 2 to 256, picked by
+   * the row's id: one busy key (a chat room, a feed) is then written on as
+   * many shards as there are, instead of one. A read that names the key asks
+   * every bucket and merges them in order. Only for a plain field: a row
+   * that belongs to a parent stays with it.
+   */
+  buckets?: number;
 }
 
 /** The fields a model can be partitioned by. */
@@ -239,9 +253,15 @@ export class Model<F extends Fields = Fields> {
    * shard. Partition by a relation to keep rows with their parent: a seat
    * partitioned by its section lives where the section does. The key cannot
    * change after a row is created.
+   *
+   * `{ buckets: 16 }` spreads each key's rows over sixteen shard keys, for a
+   * key too busy for one shard; see `PartitionOptions`.
    */
-  partitionBy(key: PartitionKey<F>): Model<F> {
-    return new Model(this.fields, this.options, this.rules, { by: key });
+  partitionBy(key: PartitionKey<F>, options: PartitionOptions = {}): Model<F> {
+    if (options.buckets !== undefined && (!Number.isInteger(options.buckets) || options.buckets < 2 || options.buckets > MAX_BUCKETS)) {
+      throw new Error(`partitionBy("${String(key)}", { buckets }): buckets is a whole number from 2 to ${MAX_BUCKETS}.`);
+    }
+    return new Model(this.fields, this.options, this.rules, { by: key, ...(options.buckets === undefined ? {} : { buckets: options.buckets }) });
   }
 }
 
@@ -537,6 +557,8 @@ export interface ModelInfo {
    * declares `partitionBy`, then the field, or the relation's foreign key.
    */
   partitionColumn: string;
+  /** `partitionBy(field, { buckets })`: how many shard keys one key's rows spread over. */
+  buckets?: number;
 }
 
 export interface Schema<M extends Models = Models, Q extends SqlQueries = {}> extends TapeDBSchema {
@@ -776,7 +798,12 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
       if (member.isOptional) throw new Error(`${where}: the field is optional; a row without it would have no shard.`);
       if ("personalSubject" in member) throw new Error(`${where}: a personal field cannot place rows, because erasing it would leave the row without a shard.`);
       graph[key].partitionColumn = by;
+      const buckets = (definition as Model).placement?.buckets;
+      if (buckets !== undefined) graph[key].buckets = buckets;
     } else if (member instanceof BelongsTo) {
+      if ((definition as Model).placement?.buckets !== undefined) {
+        throw new Error(`${where}: buckets spread a key's rows over several shards, and a ${key} must stay on its ${member.target}'s shard. Partition by a plain field to use buckets.`);
+      }
       if (member.isOptional) throw new Error(`${where}: the relation is optional; a row without a parent would have no shard.`);
       const parent = (allModels[member.target] as Model).placement?.by;
       if (parent !== undefined) {
