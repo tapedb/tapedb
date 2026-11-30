@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.4 - 2026-11-30
 
 From the on-sale drill on Cloudflare, which passed on 0.6.3 with a split holding writes 1.5 to 5 s and hold p99 rising to 12 s as sections sold out:
 
