@@ -1112,3 +1112,31 @@ mark (only new sockets go); a relay per region near the viewers.
 Not done: changing `buckets` on a model with rows (the rows would
 be found under the old placement only); a named SQL query routed by key does
 not know about buckets.
+
+**Phase 2's check: a randomized history checker (2026-11-30).**
+`test/shards-history.test.ts` runs concurrent transfers (two balance
+adjustments with a floor, and a record of the transfer, in one transaction)
+and seat sales (tickets and a `t.stock()` decrement) over four shards. Every
+call between objects (prepare, decide, commit, abort, outcome, and the stock
+give, accept and settle) may be delayed, cut off before it runs, or have its
+answer lost after it ran; clients retry with the same id; between rounds a
+shard ships its log, loses its storage and is rebuilt from R2. With the
+faults gone and every shard settled, it checks that the money is all there,
+no balance is below zero and each one is what the recorded transfers make
+it; that tickets sold plus seats left is the capacity in every section and
+no sale applied in part; that every transaction answered 200 is recorded
+and none refused for good is; and that no prepared part or stock transfer is
+left. Seeds are reproducible in their choices (`HISTORY_SEED`,
+`HISTORY_SEEDS`, `HISTORY_FROM`, `HISTORY_FAULT_RATE`); the order calls land
+in is the runtime's.
+
+It found one bug in its first sixty seeds: a deciding shard that returned
+without deciding (its wait for a turn ran out, the attempt was already
+aborted, or borrowing stock threw) stayed in its in-memory `deciding` set,
+so a prepared shard asking for the outcome heard "pending" for good and the
+shard it held refused every write. Every way out of a decision now ends it,
+counted per attempt. Breaking the outcome a decider reports, or making a
+stock transfer accept twice, fails the checker within six seeds. After the
+fix: 350 seeds, 150 of them at 2.5 times the fault rate, pass. One early run
+showed a sum 44 above the total once, before the fix; it has not come back
+and its cause was not found, which the checker stays in the suite to catch.
