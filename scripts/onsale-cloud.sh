@@ -9,7 +9,8 @@
 # $ONSALE_NAME (default tapedb-onsale); running again reuses both. Its claim
 # secret is kept in $ONSALE_DIR/.onsale-secret (mode 600): anyone with it can act
 # as any member or owner of that deployment, so use the deployment for the
-# drill only. Drill size: ONSALE_ARGS (default: the full gate). Everything is
+# drill only. Each run installs @tapedb/tapedb@latest (or ONSALE_VERSION) into it.
+# Drill size: ONSALE_ARGS (default: the full gate). Everything is
 # logged to bench/results/onsale-cloud.log.
 set -euo pipefail
 
@@ -35,6 +36,8 @@ if [ ! -f "$WORK/wrangler.jsonc" ]; then
   npx -y -p @tapedb/tapedb@latest tapedb init --dir "$WORK" --name "$NAME" --local --yes --no-start
 fi
 cd "$WORK"
+# The version under test: the newest on npm unless ONSALE_VERSION says otherwise.
+npm install --no-audit --no-fund "@tapedb/tapedb@${ONSALE_VERSION:-latest}" >/dev/null
 echo "== tapedb $(node -p "require('./node_modules/@tapedb/tapedb/package.json').version" 2>/dev/null || echo '?')"
 
 echo "== deploying"
