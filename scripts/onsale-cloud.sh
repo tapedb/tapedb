@@ -36,9 +36,14 @@ if [ ! -f "$WORK/wrangler.jsonc" ]; then
   npx -y -p @tapedb/tapedb@latest tapedb init --dir "$WORK" --name "$NAME" --local --yes --no-start
 fi
 cd "$WORK"
-# The version under test: the newest on npm unless ONSALE_VERSION says otherwise.
-npm install --no-audit --no-fund "@tapedb/tapedb@${ONSALE_VERSION:-latest}" >/dev/null
-echo "== tapedb $(node -p "require('./node_modules/@tapedb/tapedb/package.json').version" 2>/dev/null || echo '?')"
+# The version under test: the newest on npm unless ONSALE_VERSION says otherwise,
+# asked of the registry rather than npm's cache (which lags a release by minutes),
+# and installed exactly. A drill on another version than the one asked for stops here.
+WANT="${ONSALE_VERSION:-$(npm view @tapedb/tapedb version --prefer-online)}"
+npm install --no-audit --no-fund --prefer-online "@tapedb/tapedb@$WANT" >/dev/null
+GOT="$(node -p "require('./node_modules/@tapedb/tapedb/package.json').version" 2>/dev/null || echo '?')"
+echo "== tapedb $GOT"
+if [ "$GOT" != "$WANT" ]; then echo "!! installed $GOT, not $WANT; stopping"; exit 1; fi
 
 echo "== deploying"
 DEPLOY_OUT="$(mktemp)"
