@@ -846,6 +846,12 @@
         "kind": "type",
         "shape": "<F> ScalarKeys<F> | BelongsToKeys<F>"
       },
+      "PartitionOptions": {
+        "kind": "interface",
+        "shape": {
+          "buckets": "number | undefined"
+        }
+      },
       "Placement": {
         "kind": "interface",
         "shape": {
