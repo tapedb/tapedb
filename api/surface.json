@@ -1047,10 +1047,14 @@
           "createWorkspace": "(user: string) => Promise<{ id: string; role: WorkspaceRole; }>",
           "getRole": "(workspace: string, user: string) => Promise<WorkspaceRole | null>",
           "workspaces": "(user: string) => Promise<import(\"src/engine/tx-sql\").SqlRow[]>",
-          "listMembers": "(actor: string, workspace: string) => Promise<({ id: string; name: string; image: string | null; } | null)[]>",
+          "listMembers": "(actor: string, workspace: string) => Promise<WorkspaceMember[]>",
           "setMember": "(actor: string, workspace: string, user: string, role: WorkspaceRole | null) => Promise<void>",
           "workspaceProfiles": "(workspace: string, user: string) => Promise<{ id: string; name: string; image: string | null; }[]>",
           "profile": "(user: string) => Promise<{ id: string; name: string; image: string | null; } | null>",
+          "createInvite": "(actor: string, workspace: string, input: { role: WorkspaceRole; email: string | null; ttlMs: number; }) => Promise<{ invite: { id: `${string}-${string}-${string}-${string}-${string}`; role: WorkspaceRole; email: string | null; createdBy: string; createdAt: number; expiresAt: number; }; token: string; inviter: { id: string; name: string; image: string | null; } | null; }>",
+          "listInvites": "(actor: string, workspace: string) => Promise<import(\"src/auth/members\").PendingInvite[]>",
+          "revokeInvite": "(actor: string, workspace: string, id: string) => Promise<void>",
+          "acceptInvite": "(user: string, token: string) => Promise<{ workspace: string; role: WorkspaceRole; }>",
           "configure": "(tables: AuthTables) => Promise<void>",
           "execute": "(command: AuthCommand) => Promise<unknown>",
           "alarm": "((alarmInfo?: AlarmInvocationInfo) => void | Promise<void>) | undefined",
@@ -2915,6 +2919,16 @@
       "WithUsers (src/model/schema.ts)": {
         "kind": "type",
         "shape": "<M extends Models> \"$users\" extends ModelTargets<M> ? M & {\"$users\":ReturnType<typeof usersModel>} : M"
+      },
+      "WorkspaceMember (src/auth/room.ts)": {
+        "kind": "interface",
+        "shape": {
+          "id": "string",
+          "role": "number",
+          "name": "string | undefined",
+          "image": "string | null | undefined",
+          "email": "string | null"
+        }
       }
     }
   },
@@ -2952,6 +2966,7 @@
     "invalid_envelope",
     "invalid_format",
     "invalid_history",
+    "invalid_invite",
     "invalid_json",
     "invalid_key",
     "invalid_limit",
@@ -2982,6 +2997,9 @@
     "invalid_webhook_query",
     "invalid_webhook_retry",
     "invalid_workspace_id",
+    "invite_email_mismatch",
+    "invite_invalid",
+    "invite_limit",
     "json_required",
     "jurisdiction_mismatch",
     "last_owner",
@@ -3040,6 +3058,7 @@
     "unsupported_message_type",
     "upgrade_required",
     "upload_too_large",
+    "user_erasing",
     "user_not_found",
     "vector_search_disabled",
     "vector_search_unavailable",

@@ -1914,8 +1914,14 @@ Install Better Auth only in applications that use auth. `@tapedb/tapedb/auth` ex
 | `POST /_tapedb/workspaces` | Creates a UUID workspace and assigns its creator OWNER |
 | `GET /_tapedb/auth/members?workspaceId=<uuid>` | Member profiles and roles; ADMIN or OWNER |
 | `POST /_tapedb/auth/members?workspaceId=<uuid>` | OWNER only; `{ userId, role }`, levels 0–6, or null to remove |
+| `GET /_tapedb/auth/invites?workspaceId=<uuid>` | Pending invites (`id`, `role`, `email`, `createdBy`, `createdAt`, `expiresAt`); ADMIN or OWNER |
+| `POST /_tapedb/auth/invites?workspaceId=<uuid>` | OWNER only; `{ role, email?, expiresInDays?, returnTo? }` → `201 { invite, url, emailed }` |
+| `POST /_tapedb/auth/invites/revoke?workspaceId=<uuid>` | OWNER only; `{ id }` |
+| `POST /_tapedb/auth/invites/accept` | Signed in; `{ token }` → `{ workspace, role }` |
 | `GET /_tapedb/studio/users` | Sign-in, workspaces, membership, own sessions and erasure UI |
 | `GET /_tapedb/dev/emails` | Local inbox only on loopback, outside production, with TAPEDB_DEV_CLAIMS=true |
+
+**Invites.** An owner invites with a role from 1 to 6 and, optionally, an email address. The response's `url` is `returnTo` (a path on the same origin, default `/`) with `?invite=<token>`; with an email and the app's sender (EMAIL and EMAIL_FROM, or the development inbox) the link is also emailed, and `emailed` says whether it was. The token is 32 random bytes, shown once; the AuthRoom keeps only its SHA-256. An invite works once and until `expiresInDays` (1–30, default 7). Accepting needs a signed-in user, and for an invite bound to an email, that address verified; it adds the user with the invite's role, or keeps a higher one they already have. Unknown, used, expired and revoked invites all answer `410 invite_invalid`; a wrong or unverified address answers `403 invite_email_mismatch` and leaves the invite usable. A workspace holds at most 100 pending invites and creates at most 50 an hour (`429 invite_limit`). Erasing a workspace removes its invites.
 
 Membership never appears as a side effect of claiming an arbitrary workspace. The final owner cannot be demoted, removed or erased before ownership is transferred. Existing claims expire within five minutes; revoking a Better Auth session prevents new claims.
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 - 2026-11-30
+
+- Invites for built-in auth. An owner invites with a role and, optionally, an email address (`POST /_tapedb/auth/invites`); the invite's link is in the response and, with the app's email sender, in an email to that address. The invitee opens it, signs in, and accepts (`POST /_tapedb/auth/invites/accept`), joining with the invite's role or keeping a higher one. A token is 32 random bytes, shown once, and stored only as its SHA-256; an invite works once and expires after 7 days by default (up to 30). An invite bound to an email needs that address, verified. Owners revoke pending invites; admins and owners list them. At most 100 pending invites per workspace, and 50 new ones an hour. The members list (`GET /_tapedb/auth/members`, admins and owners) now carries each member's email address, so people with the same name can be told apart.
+
 ## 0.6.0 - 2026-11-30
 
 - `index({ global: true })`: a global secondary index for a string or number field. Entries are placed by the value, so a read across shards whose `where` pins the field to one value asks only the shards that hold matching rows (falling back to every shard past 512 rows or while the directory changes). Writes to the field keep the entries, across shards when they live elsewhere. New engine migration `tapedb_0013_global_index`.
