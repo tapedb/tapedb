@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# The on-sale drill on real Cloudflare, start to finish (bench/onsale/README.md):
+# makes a project for it, deploys it, gives it a claim secret the drill can
+# use, and runs the drill. Run from the repo:
+#
+#   bash scripts/onsale-cloud.sh
+#
+# The project lives in $ONSALE_DIR (default ~/tapedb-onsale) and deploys as
+# $ONSALE_NAME (default tapedb-onsale); running again reuses both. Its claim
+# secret is kept in $ONSALE_DIR/.onsale-secret (mode 600): anyone with it can act
+# as any member or owner of that deployment, so use the deployment for the
+# drill only. Drill size: ONSALE_ARGS (default: the full gate). Everything is
+# logged to bench/results/onsale-cloud.log.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+WORK="${ONSALE_DIR:-$HOME/tapedb-onsale}"
+NAME="${ONSALE_NAME:-tapedb-onsale}"
+ARGS="${ONSALE_ARGS:---sections 500 --seats 200 --buyers 250000 --minutes 10 --concurrency 2000 --splits 6}"
+# Signing in to Cloudflare needs the terminal, so it comes before the log.
+if ! npx -y wrangler whoami 2>/dev/null | grep -q "associated with"; then npx -y wrangler login; fi
+
+mkdir -p "$REPO/bench/results"
+LOG="$REPO/bench/results/onsale-cloud.log"
+exec > >(tee "$LOG") 2>&1
+
+echo "== on-sale drill: project $WORK, worker $NAME, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+node --version
+
+if [ ! -f "$WORK/wrangler.jsonc" ]; then
+  echo "== making the project"
+  mkdir -p "$WORK"
+  # The drill's schema first: init keeps it and makes the first migration from it.
+  cp "$REPO/bench/onsale/tapedb.schema.ts" "$WORK/tapedb.schema.ts"
+  npx -y -p @tapedb/tapedb@latest tapedb init --dir "$WORK" --name "$NAME" --local --yes --no-start
+fi
+cd "$WORK"
+echo "== tapedb $(node -p "require('./node_modules/@tapedb/tapedb/package.json').version" 2>/dev/null || echo '?')"
+
+echo "== deploying"
+DEPLOY_OUT="$(mktemp)"
+npx tapedb deploy --yes | tee "$DEPLOY_OUT"
+URL="$(grep -Eo 'https://[a-z0-9.-]+\.workers\.dev' "$DEPLOY_OUT" | head -1 || true)"
+rm -f "$DEPLOY_OUT"
+if [ -z "$URL" ]; then echo "!! no workers.dev address in the deploy output"; exit 1; fi
+echo "== deployed at $URL"
+
+SECRET_FILE="$WORK/.onsale-secret"
+if [ ! -s "$SECRET_FILE" ]; then
+  echo "== setting the claim secret"
+  (umask 077; openssl rand -base64 32 | tr -d '\n' > "$SECRET_FILE")
+  npx wrangler secret put TAPEDB_CLAIM_SECRET < "$SECRET_FILE"
+  sleep 20
+fi
+
+echo "== waiting for $URL"
+for _ in $(seq 1 30); do
+  if curl -fsS "$URL/status" >/dev/null 2>&1; then break; fi
+  sleep 2
+done
+
+echo "== running the drill: $ARGS"
+cd "$REPO"
+# shellcheck disable=SC2086
+node scripts/onsale.mjs --url "$URL" --secret "$(cat "$SECRET_FILE")" $ARGS
+echo "== done; results in bench/results/"
