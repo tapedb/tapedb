@@ -54,6 +54,8 @@ export interface AttributeDefinition {
    * and kept as pools across shards (tx-apply.ts, src/shards/stock.ts).
    */
   stock?: boolean;
+  /** `index({ global: true })`: kept in an index across shards (tx-unique.ts). */
+  globalIndex?: boolean;
 }
 
 export interface NamespaceDefinition {

@@ -33,6 +33,7 @@ const models = () => ({
   account: model({ name: t.string(), profiles: t.hasMany("profile") }).access(anyone),
   profile: model({ handle: t.string().unique(), account: t.belongsTo("account", { onDelete: "cascade" }) }).access(anyone).partitionBy("account"),
   person: model({ email: t.string().unique(), name: t.string() }).access(anyone),
+  ticket: model({ eventId: t.string().index({ global: true }), seat: t.number() }).access(anyone),
 });
 
 function idOn(index: number, label: string): string {
@@ -71,7 +72,12 @@ async function harness(directory?: ShardDirectory) {
     WORKSPACE: { idFromName: (name: string) => name, get: (name: string) => new Proxy({}, { get: (_t, method: string) => async (...args: unknown[]) => {
       const entry = open(name);
       await entry.context.ready;
-      if (method === "fetch") { const [input, init] = args as [Request | string, RequestInit | undefined]; return entry.room.fetch(typeof input === "string" ? new Request(input, init) : input); }
+      if (method === "fetch") {
+        const [input, init] = args as [Request | string, RequestInit | undefined];
+        const request = typeof input === "string" ? new Request(input, init) : input;
+        calls.push(`${new URL(request.url).pathname}@${name}`);
+        return entry.room.fetch(request);
+      }
       calls.push(method);
       return (entry.room as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
     } }) },
@@ -91,7 +97,13 @@ async function harness(directory?: ShardDirectory) {
   };
   const people = () => [...rooms.values()].flatMap((entry) => (entry.db.query("SELECT id, email FROM person WHERE id NOT IN (SELECT id FROM _tapedb_split_hidden)").all() as Array<{ id: string; email: string }>));
   const person = (id: string, email: string) => ({ op: "insert", namespace: "person", id, values: { email, name: id } });
-  return { transact, call, rooms, open, index, people, person, calls };
+  const query = async (document: unknown) => {
+    const { token } = await signRoleClaim(SECRET, { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER });
+    const response = await app.worker.fetch(new Request(`https://tapedb.test/engine/workspaces/${WS}/query`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ query: document }) }), env, {} as ExecutionContext);
+    return (await response.json()) as { ok: boolean; data: Record<string, Array<Record<string, unknown>>>; error?: { code: string } };
+  };
+  const entries = () => [...rooms.entries()].flatMap(([shard, entry]) => (entry.db.query(`SELECT row_id, value FROM _tapedb_gindex WHERE id NOT IN (SELECT id FROM _tapedb_split_hidden)`).all() as Array<{ row_id: string; value: string }>).map((row) => ({ shard, row: row.row_id, value: row.value })));
+  return { transact, call, rooms, open, index, people, person, calls, query, entries };
 }
 
 afterEach(() => useStoredDirectorySource());
@@ -120,6 +132,63 @@ describe("unique values on one shard", () => {
     await h.rooms.get(shard)!.context.ready;
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(h.index().map((item) => item.value)).toEqual(["a@x.test", "b@x.test"]);
+  });
+});
+
+describe("global indexes", () => {
+  const ticket = (id: string, eventId: string, seat: number) => ({ op: "insert", namespace: "ticket", id, values: { eventId, seat } });
+  const asked = (h: Awaited<ReturnType<typeof harness>>) => new Set(h.calls.filter((call) => call.startsWith("/query@")).map((call) => call.slice("/query@".length)));
+
+  test("a read of one value asks only the shards that hold it", async () => {
+    const h = await harness(four);
+    const ids = [idOn(0, "t"), idOn(0, "t2"), idOn(2, "t")];
+    for (const [n, id] of ids.entries()) expect((await h.transact([ticket(id, "concert", n)])).status).toBe(200);
+    expect((await h.transact([ticket(idOn(1, "other"), "opera", 9), ticket(idOn(3, "other"), "opera", 8)])).status).toBe(200);
+    // Every entry for one value is on the value's shard.
+    const concert = h.entries().filter((entry) => entry.value === "concert");
+    expect(concert.map((entry) => entry.row).sort()).toEqual([...ids].sort());
+    expect(new Set(concert.map((entry) => entry.shard)).size).toBe(1);
+
+    h.calls.length = 0;
+    const read = await h.query({ ticket: { $: { where: { eventId: "concert" }, order: { seat: "asc" } } } });
+    expect(read.data.ticket!.map((row) => row.id)).toEqual(ids);
+    expect(asked(h)).toEqual(new Set([shards[0]!, shards[2]!]));
+
+    h.calls.length = 0;
+    expect((await h.query({ ticket: { $: { where: { eventId: "nothing" } } } })).data.ticket).toEqual([]);
+    expect(asked(h).size).toBe(1);
+
+    // A read that pins nothing still asks every shard.
+    h.calls.length = 0;
+    expect((await h.query({ ticket: { $: { where: { seat: { $gte: 0 } } } } })).data.ticket!.length).toBe(5);
+    expect(asked(h).size).toBe(4);
+  });
+
+  test("changes and deletes move and remove entries, and reads follow", async () => {
+    const h = await harness(four);
+    const a = idOn(1, "ta");
+    const b = idOn(3, "tb");
+    await h.transact([ticket(a, "concert", 1), ticket(b, "concert", 2)]);
+    expect((await h.transact([{ op: "patch", namespace: "ticket", id: a, values: { eventId: "opera" } }])).status).toBe(200);
+    expect(h.entries().filter((entry) => entry.value === "concert").map((entry) => entry.row)).toEqual([b]);
+    expect(h.entries().filter((entry) => entry.value === "opera").map((entry) => entry.row)).toEqual([a]);
+    h.calls.length = 0;
+    expect((await h.query({ ticket: { $: { where: { eventId: "opera" } } } })).data.ticket!.map((row) => row.id)).toEqual([a]);
+    expect(asked(h)).toEqual(new Set([shards[1]!]));
+    expect((await h.transact([{ op: "delete", namespace: "ticket", id: b }])).status).toBe(200);
+    expect(h.entries().filter((entry) => entry.value === "concert")).toEqual([]);
+  });
+
+  test("a split moves entries with their values, and reads stay whole", async () => {
+    const one: ShardDirectory = { workspaceId: WS, epoch: 1, ranges: [{ from: 0, shard: shardName(WS, 0) }] };
+    const h = await harness(one);
+    for (let n = 0; n < 40; n += 1) expect((await h.transact([ticket(`tk-${n}`, `event-${n % 4}`, n)])).status).toBe(200);
+    expect((await h.call("/shards/split", {}, WORKSPACE_ROLE_LEVELS.OWNER)).status).toBe(200);
+    expect(h.entries().length).toBe(40);
+    for (let event = 0; event < 4; event += 1) {
+      const read = await h.query({ ticket: { $: { where: { eventId: `event-${event}` }, order: { seat: "asc" } } } });
+      expect(read.data.ticket!.map((row) => row.seat)).toEqual(Array.from({ length: 10 }, (_, n) => n * 4 + event));
+    }
   });
 });
 

@@ -136,7 +136,7 @@ import { PersonalRuntime, hasPersonalFields, personalKeyPrefix } from "./persona
 import { installPersonalCapture, runPersonalTransaction } from "./personal-write";
 import { appendLogEntry, runTransaction } from "./tx-pipeline";
 import { stampHolds, validateEnvelope } from "./tx-validate";
-import { backfillUnique, dropUniqueCapture, globalUniqueFields, installUniqueCapture, type UniqueField } from "./tx-unique";
+import { backfillUnique, dropUniqueCapture, globalUniqueFields, indexedRows, indexValueKey, installUniqueCapture, type UniqueField } from "./tx-unique";
 import {
   countWrites,
   releaseWriteBudget,
@@ -2986,6 +2986,22 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     if (sql.one(`SELECT 1 AS found FROM "${pools.table}" WHERE id = ? AND transfer IS NOT NULL`, transferId) === undefined) return;
     await this.stockWrite({ txId: crypto.randomUUID(), ops: [{ op: "delete", namespace: "$stock", id: transferId }] });
+  }
+
+  /**
+   * Trusted RPC only: the rows that hold one value of a globally indexed
+   * field, from this shard's part of the index. Null when the Worker's
+   * directory is not this shard's, when the value's entries are not kept
+   * here, or when there are more than `limit`: the read then asks every shard.
+   */
+  async globalIndexRows(input: { model: string; field: string; value: string | number; limit: number; epoch: number }): Promise<Array<{ row: string; rowKey: string }> | null> {
+    if (!(await this.bootAgain()) || this.recovering || this.erased) return null;
+    if (input.epoch > (this.shardDirectory?.epoch ?? 0)) await this.reloadShardDirectory().catch(() => undefined);
+    const directory = this.shardDirectory;
+    if (directory === null || directory.epoch !== input.epoch) return null;
+    if (shardForKey(directory, indexValueKey(input.model, input.field, input.value)) !== this.storageId) return null;
+    if (this.splitRecord !== null && this.splitRecord.state !== "dropping") return null;
+    return indexedRows(durableObjectSqlExecutor(this.ctx.storage), input.model, input.field, input.value, input.limit);
   }
 
   /** Trusted RPC only: this shard's pools and transfers in flight, for an export of every shard. */

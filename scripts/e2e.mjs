@@ -700,6 +700,7 @@ export default schema({
   post: model({ feed: t.string(), body: t.string(), at: t.number() }).partitionBy("feed", { buckets: 8 }),
   ticket: model({ buyer: t.string(), show: t.string() }),
   member: model({ email: t.string().unique(), name: t.string() }),
+  pass: model({ eventId: t.string().index({ global: true }), n: t.number() }),
 }, {
   queries: {
     spots: sqlQuery({
@@ -883,6 +884,17 @@ export default schema({
     assert.equal(members.length, 5);
     assert.equal(new Set(members.map((row) => row.email)).size, 5);
 
+    // A global index: reads of one event find its passes on whichever shards hold them.
+    await db.$transaction(Array.from({ length: 60 }, (_, n) => db.pass.create({ data: { eventId: `ev-${n % 3}`, n } })));
+    for (let event = 0; event < 3; event += 1) {
+      const passes = await db.pass.findMany({ where: { eventId: `ev-${event}` }, orderBy: { n: "asc" } });
+      assert.deepEqual(passes.map((row) => row.n), Array.from({ length: 20 }, (_, n) => n * 3 + event));
+    }
+    const moved = (await db.pass.findMany({ where: { eventId: "ev-0" }, take: 1 }))[0];
+    await db.pass.update({ where: { id: moved.id }, data: { eventId: "ev-9" } });
+    assert.equal((await db.pass.findMany({ where: { eventId: "ev-0" } })).length, 19);
+    assert.equal((await db.pass.findMany({ where: { eventId: "ev-9" } })).length, 1);
+
     // A published view: no claim, one run per interval, the edge cache between.
     await db.$transaction(Array.from({ length: 20 }, (_, n) => db.spot.create({ data: { aisle: "A", number: n } })));
     const viewUrl = `${url}/engine/workspaces/${workspace}/views/spots?aisle=A`;
@@ -904,7 +916,7 @@ export default schema({
     assert.equal(sources.filter((source) => source === "hit").length >= 40, true, JSON.stringify(sources));
     assert.equal((await fetch(`${url}/engine/workspaces/${randomUUID()}/views/spots?aisle=A`)).status, 404);
     db.$close();
-    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, a published view served from the cache, five of forty sign-ups with five emails kept unique across shards, one export`);
+    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, a published view served from the cache, five of forty sign-ups with five emails kept unique across shards, reads through a global index, one export`);
   } catch (error) {
     console.log(log.join("").split("\n").slice(-40).join("\n"));
     throw error;

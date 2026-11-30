@@ -1020,8 +1020,35 @@ With every shard made to think it owns every value, four of those fail.
 The workerd drill has forty sign-ups with five emails across three shards
 keep five.
 
-Not done: global secondary indexes (`index({ global: true })`); a read that
-filters on an indexed field that is not the partition key asks every shard.
+Global secondary indexes followed the same day: see below.
+
+**Phase 5: global secondary indexes (2026-11-30).** `index({ global: true })`
+reuses the unique machinery. Entries live in `_tapedb_gindex` (engine
+migration `tapedb_0013_global_index`, which also gives
+`_tapedb_unique_pending` a `kind` and a `row_key`), one per row, with the
+row's id and partition key. An entry's id hashes model, field, value and row,
+but it is placed by `vkey`, a hash of model, field and value only, so every
+entry for one value is on one shard; the split code moves the table by
+`vkey`. The same triggers note changes (`kind = 'index'`), the same settle
+step writes entries it owns and collects the rest, and the Worker turns a
+write that touches another shard's entries into a transaction across shards
+with `unique` ops of kind `index` in the `$gindex` namespace. Nothing is
+refused for a value two rows share.
+
+A read across several shards whose `where` pins a global field to one
+string or number first asks the value's shard (`globalIndexRows`, by RPC,
+with the directory epoch) for the rows' keys, routes each key as a write
+would, and asks only those shards. The owner answers nothing (and the read
+asks every shard) when its epoch differs, when a split other than the drop
+is running, or when more than 512 rows hold the value; hidden rows are left
+out. No rows means the control shard alone answers, with an empty list.
+
+Tests: on four shards a read of one value asks only the two shards holding
+it, a value no row holds asks one, a read that pins nothing asks four;
+changing a row's value moves its entry and deleting it removes it; forty
+rows on one shard split and every value reads back whole. With narrowing
+turned off two of those fail. The workerd drill reads sixty rows through a
+global index across three shards, before and after a change.
 
 **The on-sale drill, and holds (2026-11-30).** The drill needs holds that
 expire, which a stock field did not have. A hold is an `adjust` of a stock

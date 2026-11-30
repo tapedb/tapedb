@@ -559,7 +559,7 @@ export interface RelationInfo {
 
 export interface ModelInfo {
   key: string;
-  scalars: Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number; stock?: boolean }>;
+  scalars: Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number; stock?: boolean; globalIndex?: boolean }>;
   relations: Record<string, RelationInfo>;
   /** Attributes a filter may name: id, non-json scalars, foreign keys. */
   filterable: Set<string>;
@@ -701,6 +701,7 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
           ...(subject ? { personal: { subject, required: !member.isOptional, ...(member.hasDefault ? { defaultValue: storedDefault(member.kind, member.defaultValue) } : {}) } } : {}),
           indexed: member.isIndexed || undefined,
           unique: member.isUnique || undefined,
+          ...(member.isGlobalIndex ? { globalIndex: true } : {}),
           ...(member instanceof EnumField ? { values: member.values } : {}),
           ...(member instanceof VectorField ? { dimensions: member.dimensions } : {}),
           ...(member instanceof StockField ? { stock: true } : {}),
@@ -713,6 +714,7 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
           defaultValue: member.defaultValue,
           ...(member instanceof VectorField ? { dimensions: member.dimensions } : {}),
           ...(member instanceof StockField ? { stock: true } : {}),
+          ...(member.isGlobalIndex ? { globalIndex: true } : {}),
         };
         // An embedding is a fixed-length blob of base64: no filter, sort or
         // group can mean anything on it, and the engine refuses one that tries.

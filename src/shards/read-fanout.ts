@@ -34,6 +34,8 @@ export interface ReadModel {
   readonly partitionColumn: string;
   /** `partitionBy(field, { buckets })`: one key's rows are spread over this many shard keys. */
   readonly buckets?: number;
+  /** Fields declared `index({ global: true })`: a read pinning one may ask only the shards that hold it. */
+  readonly globalIndexes?: readonly string[];
   readonly relations: Readonly<Record<string, { readonly kind: "belongsTo" | "hasMany"; readonly target: string; readonly foreignKey?: string }>>;
 }
 export type ReadGraph = Readonly<Record<string, ReadModel>>;
