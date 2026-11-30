@@ -106,7 +106,9 @@ export interface ValidatedAdjustOp {
 /** Claims or frees one unique value on the shard that owns it (tx-unique.ts). */
 export interface ValidatedUniqueOp {
   kind: "unique";
-  namespace: "$unique";
+  namespace: "$unique" | "$gindex";
+  /** A global index entry: where its value is kept, and the row's own key. */
+  index?: { key: string; rowKey: string };
   id: string;
   claim: boolean;
   row: string;
@@ -263,6 +265,11 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
     const stored = (value as { value?: unknown }).value;
     if (typeof id !== "string" || !ID_PATTERN.test(id) || typeof claim !== "boolean" || typeof row !== "string" || typeof model !== "string" || typeof field !== "string" || (typeof stored !== "string" && typeof stored !== "number")) {
       throw invalidOp("A unique op is { id, claim, row, model, field, value }.", context);
+    }
+    if ((value as { kind?: unknown }).kind === "index") {
+      const { key, rowKey } = value as { key?: unknown; rowKey?: unknown };
+      if (typeof key !== "string" || !ID_PATTERN.test(key) || typeof rowKey !== "string") throw invalidOp("A global index op also needs key and rowKey.", context);
+      return { kind: "unique", namespace: "$gindex", index: { key, rowKey }, id, claim, row, model, field, value: stored };
     }
     return { kind: "unique", namespace: "$unique", id, claim, row, model, field, value: stored };
   }

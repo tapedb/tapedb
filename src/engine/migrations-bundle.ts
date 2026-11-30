@@ -173,6 +173,26 @@ export const ENGINE_MIGRATIONS: readonly BundledWorkspaceMigration[] = [
       claim INTEGER NOT NULL
     );`,
   },
+  {
+    // Global indexes (src/engine/tx-unique.ts): one row per row and value of
+    // a field declared index({ global: true }), placed by the value (vkey),
+    // with the row's own placement key, so a read of one value finds the
+    // shards that hold it.
+    id: "tapedb_0013_global_index",
+    sql: `CREATE TABLE "_tapedb_gindex" (
+      id TEXT PRIMARY KEY NOT NULL,
+      vkey TEXT NOT NULL,
+      row_id TEXT NOT NULL,
+      row_key TEXT NOT NULL,
+      model TEXT NOT NULL,
+      field TEXT NOT NULL,
+      value,
+      updated_seq INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    CREATE INDEX "_tapedb_gindex_vkey" ON "_tapedb_gindex" (vkey);
+    ALTER TABLE "_tapedb_unique_pending" ADD COLUMN kind TEXT NOT NULL DEFAULT 'unique';
+    ALTER TABLE "_tapedb_unique_pending" ADD COLUMN row_key TEXT;`,
+  },
 ];
 
 /** Configured migrations, applied in order on Durable Object boot. */

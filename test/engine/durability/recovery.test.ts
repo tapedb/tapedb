@@ -441,7 +441,7 @@ describe("recoverWorkspace", () => {
     expect(manifest.logSeq).toBe(1);
     expect(manifest.tables.map((table) => table.name)).toEqual([
       ...namespaceTables(),
-      "_files", "_tx_receipts", "_tapedb_unique",
+      "_files", "_tx_receipts", "_tapedb_unique", "_tapedb_gindex",
     ]);
 
     const target = createSource();
@@ -456,7 +456,7 @@ describe("recoverWorkspace", () => {
       recovered: true,
       baseSeq: 1,
       logSeq: 1,
-      tables: namespaceTables().length + 3, // models, file index, transaction receipts, and the unique index
+      tables: namespaceTables().length + 4, // models, file index, transaction receipts, the unique index and the global index
       rows: 22,
       replayed: 0,
     });

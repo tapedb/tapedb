@@ -32,6 +32,10 @@ import { TxError, type TxErrorShape } from "./tx-types";
 import type { SqlExecutor } from "./tx-sql";
 
 export const UNIQUE_TABLE = "_tapedb_unique";
+/** Global index entries: one per row and value, placed by the value (`vkey`). */
+export const GINDEX_TABLE = "_tapedb_gindex";
+/** The namespace global index ops are routed under: placed by `vkey`, passed as the op's key. */
+export const GINDEX_NAMESPACE = "$gindex";
 export const UNIQUE_PENDING_TABLE = "_tapedb_unique_pending";
 /** The namespace `unique` ops are routed under: placed by id, like a model's rows. */
 export const UNIQUE_NAMESPACE = "$unique";
@@ -41,6 +45,10 @@ export interface UniqueField {
   field: string;
   table: string;
   column: string;
+  /** "unique" for `.unique()`, "index" for `index({ global: true })`. */
+  kind: "unique" | "index";
+  /** For an index: the column the model is placed by, kept with each entry. */
+  keyColumn: string;
 }
 
 /** Where a value is claimed or let go of, and by which shard's write. */
@@ -54,6 +62,11 @@ export interface UniqueEntry {
   claim: boolean;
   /** The shard whose write produced it. */
   from: string;
+  /** A global index entry rather than a unique value. */
+  kind?: "index";
+  /** For an index entry: the value's placement key, and the row's own. */
+  key?: string;
+  rowKey?: string;
 }
 
 /** What a shard needs to settle values: who it is and which values it owns. */
@@ -74,8 +87,20 @@ export function uniqueId(model: string, field: string, value: string | number): 
   return `u:${fnv1a64(text)}${fnv1a64(`${text}\u0001`)}`;
 }
 
-export function entryKey(entry: Pick<UniqueEntry, "id" | "row" | "claim" | "from">): string {
-  return `${entry.claim ? "claim" : "free"}\u0000${entry.id}\u0000${entry.row}\u0000${entry.from}`;
+export function entryKey(entry: Pick<UniqueEntry, "id" | "row" | "claim" | "from" | "kind">): string {
+  return `${entry.kind ?? "unique"}\u0000${entry.claim ? "claim" : "free"}\u0000${entry.id}\u0000${entry.row}\u0000${entry.from}`;
+}
+
+/** Where all entries for one value of a globally indexed field are kept. */
+export function indexValueKey(model: string, field: string, value: string | number): string {
+  const text = `${model}\u0000${field}\u0000${typeof value}\u0000${String(value)}`;
+  return `g:${fnv1a64(text)}${fnv1a64(`${text}\u0002`)}`;
+}
+
+/** One row's entry for its value. */
+export function indexEntryId(model: string, field: string, value: string | number, row: string): string {
+  const text = `${model}\u0000${field}\u0000${typeof value}\u0000${String(value)}\u0000${row}`;
+  return `e:${fnv1a64(text)}${fnv1a64(`${text}\u0003`)}`;
 }
 
 /**
@@ -89,11 +114,13 @@ export function globalUniqueFields(partitionColumns: Readonly<Record<string, str
     if (model.startsWith("$")) continue;
     const partition = partitionColumns[model] ?? "id";
     for (const [field, attribute] of Object.entries(namespace.attributes)) {
-      if (!attribute.unique || attribute.personal !== undefined) continue;
+      if ((!attribute.unique && !attribute.globalIndex) || attribute.personal !== undefined) continue;
       if (attribute.type !== "string" && attribute.type !== "number") continue;
       const column = toSnakeCase(field);
       if (column === toSnakeCase(partition) || field === partition) continue;
-      fields.push({ model, field, table: namespace.table, column });
+      const base = { model, field, table: namespace.table, column, keyColumn: toSnakeCase(partition) };
+      if (attribute.unique) fields.push({ ...base, kind: "unique" });
+      if (attribute.globalIndex) fields.push({ ...base, kind: "index" });
     }
   }
   return fields;
@@ -122,13 +149,12 @@ export function installUniqueCapture(sql: SqlExecutor, fields: readonly UniqueFi
   fields.forEach((field, index) => {
     const table = quoteIdentifier(field.table);
     const column = quoteIdentifier(field.column);
+    const key = quoteIdentifier(field.keyColumn);
+    const literal = (text: string) => `'${text.replace(/'/g, "''")}'`;
     const note = (row: "NEW" | "OLD", claim: 0 | 1) =>
-      `INSERT INTO "${UNIQUE_PENDING_TABLE}" (model, field, value, row_id, claim) VALUES ('${field.model.replace(/'/g, "''")}', '${field.field.replace(/'/g, "''")}', ${row}.${column}, ${row}."id", ${claim});`;
+      `INSERT INTO "${UNIQUE_PENDING_TABLE}" (model, field, value, row_id, claim, kind, row_key) SELECT ${literal(field.model)}, ${literal(field.field)}, ${row}.${column}, ${row}."id", ${claim}, ${literal(field.kind)}, CAST(${row}.${key} AS TEXT) WHERE ${row}.${column} IS NOT NULL;`;
     sql.exec(`CREATE TRIGGER IF NOT EXISTS "_tapedb_uq_${index}_i" AFTER INSERT ON ${table} WHEN NEW.${column} IS NOT NULL BEGIN ${note("NEW", 1)} END`);
-    sql.exec(`CREATE TRIGGER IF NOT EXISTS "_tapedb_uq_${index}_u" AFTER UPDATE OF ${column} ON ${table} WHEN OLD.${column} IS NOT NEW.${column} BEGIN
-      INSERT INTO "${UNIQUE_PENDING_TABLE}" (model, field, value, row_id, claim) SELECT '${field.model.replace(/'/g, "''")}', '${field.field.replace(/'/g, "''")}', OLD.${column}, OLD."id", 0 WHERE OLD.${column} IS NOT NULL;
-      INSERT INTO "${UNIQUE_PENDING_TABLE}" (model, field, value, row_id, claim) SELECT '${field.model.replace(/'/g, "''")}', '${field.field.replace(/'/g, "''")}', NEW.${column}, NEW."id", 1 WHERE NEW.${column} IS NOT NULL;
-    END`);
+    sql.exec(`CREATE TRIGGER IF NOT EXISTS "_tapedb_uq_${index}_u" AFTER UPDATE OF ${column} ON ${table} WHEN OLD.${column} IS NOT NEW.${column} BEGIN ${note("OLD", 0)} ${note("NEW", 1)} END`);
     sql.exec(`CREATE TRIGGER IF NOT EXISTS "_tapedb_uq_${index}_d" AFTER DELETE ON ${table} WHEN OLD.${column} IS NOT NULL BEGIN ${note("OLD", 0)} END`);
   });
 }
@@ -142,15 +168,19 @@ export function backfillUnique(sql: SqlExecutor, fields: readonly UniqueField[],
   if (!ready(sql)) return 0;
   let added = 0;
   for (const field of fields) {
-    const flag = `unique_backfilled:${field.model}.${field.field}`;
+    const flag = `${field.kind === "index" ? "gindex" : "unique"}_backfilled:${field.model}.${field.field}`;
     if (!force && sql.one(`SELECT 1 AS found FROM "_engine_meta" WHERE "key" = ?`, flag) !== undefined) continue;
     let after = "";
     for (;;) {
-      const rows = sql.all<{ id: string; value: string | number }>(
-        `SELECT "id", ${quoteIdentifier(field.column)} AS value FROM ${quoteIdentifier(field.table)} WHERE ${quoteIdentifier(field.column)} IS NOT NULL AND "id" > ? ORDER BY "id" LIMIT 1000`, after
+      const rows = sql.all<{ id: string; value: string | number; key: string | number | null }>(
+        `SELECT "id", ${quoteIdentifier(field.column)} AS value, ${quoteIdentifier(field.keyColumn)} AS key FROM ${quoteIdentifier(field.table)} WHERE ${quoteIdentifier(field.column)} IS NOT NULL AND "id" > ? ORDER BY "id" LIMIT 1000`, after
       );
       for (const row of rows) {
-        sql.exec(`INSERT OR IGNORE INTO "${UNIQUE_TABLE}" (id, row_id, model, field, value) VALUES (?, ?, ?, ?, ?)`, uniqueId(field.model, field.field, row.value), row.id, field.model, field.field, row.value);
+        if (field.kind === "index") {
+          sql.exec(`INSERT OR IGNORE INTO "${GINDEX_TABLE}" (id, vkey, row_id, row_key, model, field, value) VALUES (?, ?, ?, ?, ?, ?, ?)`, indexEntryId(field.model, field.field, row.value, row.id), indexValueKey(field.model, field.field, row.value), row.id, String(row.key ?? row.id), field.model, field.field, row.value);
+        } else {
+          sql.exec(`INSERT OR IGNORE INTO "${UNIQUE_TABLE}" (id, row_id, model, field, value) VALUES (?, ?, ?, ?, ?)`, uniqueId(field.model, field.field, row.value), row.id, field.model, field.field, row.value);
+        }
         added += 1;
       }
       if (rows.length < 1000) break;
@@ -184,24 +214,35 @@ export function forgetUniqueNotes(sql: SqlExecutor): void {
  */
 export function settleUnique(sql: SqlExecutor, seq: number, run: UniqueRun | undefined, replay: boolean): void {
   if (!ready(sql)) return;
-  const notes = sql.all<{ model: string; field: string; value: string | number; row_id: string; claim: number }>(
-    `SELECT model, field, value, row_id, claim FROM "${UNIQUE_PENDING_TABLE}" ORDER BY n`
+  const notes = sql.all<{ model: string; field: string; value: string | number; row_id: string; claim: number; kind: string; row_key: string | null }>(
+    `SELECT model, field, value, row_id, claim, kind, row_key FROM "${UNIQUE_PENDING_TABLE}" ORDER BY n`
   );
   if (notes.length === 0) return;
   sql.exec(`DELETE FROM "${UNIQUE_PENDING_TABLE}"`);
   for (const note of notes) {
-    const id = uniqueId(note.model, note.field, note.value);
+    const index = note.kind === "index";
+    const id = index ? indexEntryId(note.model, note.field, note.value, note.row_id) : uniqueId(note.model, note.field, note.value);
+    const placedBy = index ? indexValueKey(note.model, note.field, note.value) : id;
+    const entry: Omit<UniqueEntry, "from"> = {
+      id, model: note.model, field: note.field, value: note.value, row: note.row_id, claim: note.claim === 1,
+      ...(index ? { kind: "index" as const, key: placedBy, rowKey: note.row_key ?? note.row_id } : {}),
+    };
     const scope = run?.scope;
-    if (scope !== undefined && !scope.owns(id)) {
-      if (!replay) run!.produced.push({ id, model: note.model, field: note.field, value: note.value, row: note.row_id, claim: note.claim === 1, from: scope.from });
+    if (scope !== undefined && !scope.owns(placedBy)) {
+      if (!replay) run!.produced.push({ ...entry, from: scope.from });
       continue;
     }
-    applyUnique(sql, seq, { id, model: note.model, field: note.field, value: note.value, row: note.row_id, claim: note.claim === 1 }, replay);
+    applyUnique(sql, seq, entry, replay);
   }
 }
 
 /** Claims or frees one value here. A value another row holds refuses the write. */
 export function applyUnique(sql: SqlExecutor, seq: number, entry: Omit<UniqueEntry, "from">, replay: boolean): void {
+  if (entry.kind === "index") {
+    if (entry.claim) sql.exec(`INSERT OR REPLACE INTO "${GINDEX_TABLE}" (id, vkey, row_id, row_key, model, field, value, updated_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, entry.id, entry.key!, entry.row, entry.rowKey ?? entry.row, entry.model, entry.field, entry.value, seq);
+    else sql.exec(`DELETE FROM "${GINDEX_TABLE}" WHERE id = ?`, entry.id);
+    return;
+  }
   if (!entry.claim) {
     sql.exec(`DELETE FROM "${UNIQUE_TABLE}" WHERE id = ? AND row_id = ?`, entry.id, entry.row);
     return;
@@ -243,6 +284,7 @@ export function declaredIndex(value: unknown): ReadonlySet<string> | null {
   const keys = new Set<string>();
   for (const entry of value as Array<Partial<UniqueEntry> | null>) {
     if (entry === null || typeof entry !== "object" || typeof entry.id !== "string" || typeof entry.row !== "string" || typeof entry.from !== "string" || typeof entry.claim !== "boolean") continue;
+    if (entry.kind !== undefined && entry.kind !== "index") continue;
     keys.add(entryKey(entry as UniqueEntry));
   }
   return keys;
@@ -250,5 +292,22 @@ export function declaredIndex(value: unknown): ReadonlySet<string> | null {
 
 /** The op that claims or frees a value on the shard that owns it. */
 export function uniqueOp(entry: UniqueEntry): Record<string, unknown> {
+  if (entry.kind === "index") {
+    return { op: "unique", kind: "index", namespace: GINDEX_NAMESPACE, id: entry.id, key: entry.key, rowKey: entry.rowKey, claim: entry.claim, row: entry.row, model: entry.model, field: entry.field, value: entry.value };
+  }
   return { op: "unique", namespace: UNIQUE_NAMESPACE, id: entry.id, claim: entry.claim, row: entry.row, model: entry.model, field: entry.field, value: entry.value };
+}
+
+/**
+ * The rows that hold one value of a globally indexed field, as this shard's
+ * part of the index has them: each row's id and its placement key. More
+ * than `limit` answers null, for the caller to ask every shard instead.
+ */
+export function indexedRows(sql: SqlExecutor, model: string, field: string, value: string | number, limit: number): Array<{ row: string; rowKey: string }> | null {
+  const rows = sql.all<{ row_id: string; row_key: string }>(
+    `SELECT row_id, row_key FROM "${GINDEX_TABLE}" WHERE vkey = ? AND model = ? AND field = ? AND value = ? AND id NOT IN (SELECT id FROM "_tapedb_split_hidden" WHERE table_name = '${GINDEX_TABLE}') LIMIT ?`,
+    indexValueKey(model, field, value), model, field, value, limit + 1
+  );
+  if (rows.length > limit) return null;
+  return rows.map((row) => ({ row: row.row_id, rowKey: row.row_key }));
 }

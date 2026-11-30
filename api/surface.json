@@ -1266,6 +1266,7 @@
           "stockGive": "(input: { namespace: string; id: string; field: string; need: number; to: string; }) => Promise<StockGift>",
           "stockAccept": "(input: { namespace: string; id: string; field: string; amount: number; transferId: string; }) => Promise<boolean>",
           "stockSettle": "(transferId: string) => Promise<void>",
+          "globalIndexRows": "(input: { model: string; field: string; value: string | number; limit: number; epoch: number; }) => Promise<Array<{ row: string; rowKey: string; }> | null>",
           "stockLedger": "() => Promise<StockLedger>",
           "stockAccepted": "(ids: string[]) => Promise<string[]>",
           "txDecide": "(part: TxPart) => Promise<TxVote>",
@@ -1777,7 +1778,8 @@
           "values": "readonly string[] | undefined",
           "dimensions": "number | undefined",
           "references": "AttributeReference | undefined",
-          "stock": "boolean | undefined"
+          "stock": "boolean | undefined",
+          "globalIndex": "boolean | undefined"
         }
       },
       "AttributeReference (src/engine/registry.ts)": {
@@ -1956,6 +1958,7 @@
           "defaultValue": "unknown",
           "isIndexed": "boolean",
           "isUnique": "boolean",
+          "isGlobalIndex": "boolean",
           "(declaration)": "<V extends string = string, O extends boolean = boolean, D extends boolean = boolean> extends Field<\"string\", O, D>"
         }
       },
@@ -1983,10 +1986,11 @@
           "defaultValue": "unknown",
           "isIndexed": "boolean",
           "isUnique": "boolean",
+          "isGlobalIndex": "boolean",
           "personal": "<S extends string>(this: Field<K, O, D> & (K extends \"string\" | \"json\" ? unknown : never), options: { subject: S; }) => PersonalField<Extract<K, \"string\" | \"json\">, O, D, S>",
           "optional": "() => Field<K, true, D>",
           "default": "(value: KindInput[K]) => Field<K, O, true>",
-          "index": "() => Field<K, O, D>",
+          "index": "(options?: { global?: boolean; }) => Field<K, O, D>",
           "unique": "() => Field<K, O, D>",
           "(declaration)": "<K extends ScalarKind = ScalarKind, O extends boolean = boolean, D extends boolean = boolean>"
         }
@@ -2228,7 +2232,7 @@
         "kind": "interface",
         "shape": {
           "key": "string",
-          "scalars": "Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number; stock?: boolean; }>",
+          "scalars": "Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number; stock?: boolean; globalIndex?: boolean; }>",
           "relations": "Record<string, RelationInfo>",
           "filterable": "Set<string>",
           "partitionColumn": "string",
@@ -2575,6 +2579,7 @@
           "defaultValue": "unknown",
           "isIndexed": "boolean",
           "isUnique": "boolean",
+          "isGlobalIndex": "boolean",
           "(declaration)": "<D extends boolean = boolean> extends Field<\"number\", false, D>"
         }
       },

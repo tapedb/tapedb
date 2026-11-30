@@ -50,7 +50,7 @@ import type { SqlExecutor, SqlRow, SqlValue } from "../engine/tx-sql";
 import { parseShardName, shardName } from "../engine/r2-keys";
 import { HASH_SPACE, type ShardDirectory, hashKey, routingKey, shardForHash, shardsOf } from "./directory";
 import { REPLICATED_MODELS, type ReadGraph } from "./read-fanout";
-import { forgetUniqueNotes, UNIQUE_NAMESPACE, UNIQUE_TABLE } from "../engine/tx-unique";
+import { forgetUniqueNotes, GINDEX_NAMESPACE, GINDEX_TABLE, UNIQUE_NAMESPACE, UNIQUE_TABLE } from "../engine/tx-unique";
 import { SPLIT_HIDDEN_TABLE } from "../engine/query-compile";
 
 export type SplitErrorCode = "split_unsupported" | "invalid_split" | "split_conflict" | "shard_splitting";
@@ -221,6 +221,7 @@ function parentFirst(sql?: SqlExecutor): Array<{ model: string; table: string }>
     }
   }
   if (sql !== undefined && hasTable(sql, UNIQUE_TABLE)) order.push({ model: UNIQUE_NAMESPACE, table: UNIQUE_TABLE });
+  if (sql !== undefined && hasTable(sql, GINDEX_TABLE)) order.push({ model: GINDEX_NAMESPACE, table: GINDEX_TABLE });
   return order;
 }
 
@@ -283,7 +284,7 @@ export function dropHidden(sql: SqlExecutor, config: DeploymentConfig, rows: Rea
 export function installDirtyCapture(sql: SqlExecutor, placements: SplitPlacements): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_DIRTY_TABLE}" (table_name TEXT NOT NULL, id TEXT NOT NULL, key TEXT, deleted INTEGER NOT NULL, PRIMARY KEY (table_name, id)) WITHOUT ROWID`);
   installReceiptCapture(sql);
-  const captured = [...Object.entries(NAMESPACES).map(([model, namespace]) => ({ model, table: namespace.table })), ...(hasTable(sql, UNIQUE_TABLE) ? [{ model: UNIQUE_NAMESPACE, table: UNIQUE_TABLE }] : [])];
+  const captured = [...Object.entries(NAMESPACES).map(([model, namespace]) => ({ model, table: namespace.table })), ...(hasTable(sql, UNIQUE_TABLE) ? [{ model: UNIQUE_NAMESPACE, table: UNIQUE_TABLE }] : []), ...(hasTable(sql, GINDEX_TABLE) ? [{ model: GINDEX_NAMESPACE, table: GINDEX_TABLE }] : [])];
   for (const { model, table } of captured) {
     const column = toSnakeCase(placementOf(placements, model).column);
     const note = (row: "NEW" | "OLD", deleted: 0 | 1) =>
@@ -337,7 +338,7 @@ export function dirtyCount(sql: SqlExecutor): number {
  */
 export function takeDirty(sql: SqlExecutor, at: number, to: number, limit = SPLIT_BATCH_ROWS, placements: SplitPlacements = {}): { rows: Array<{ table: string; row: SqlRow }>; deletes: Array<{ table: string; id: string }>; taken: number } {
   const replicated = new Set(Object.entries(NAMESPACES).filter(([model]) => REPLICATED_MODELS.has(model)).map(([, namespace]) => namespace.table));
-  const modelOf = new Map([...Object.entries(NAMESPACES).map(([model, namespace]) => [namespace.table, model] as const), [UNIQUE_TABLE, UNIQUE_NAMESPACE] as const]);
+  const modelOf = new Map([...Object.entries(NAMESPACES).map(([model, namespace]) => [namespace.table, model] as const), [UNIQUE_TABLE, UNIQUE_NAMESPACE] as const, [GINDEX_TABLE, GINDEX_NAMESPACE] as const]);
   return sql.transactionSync(() => {
     const notes = sql.all<{ table_name: string; id: string; key: string | null; deleted: number }>(`SELECT table_name, id, key, deleted FROM "${SPLIT_DIRTY_TABLE}" LIMIT ?`, limit);
     const rows: Array<{ table: string; row: SqlRow }> = [];
@@ -494,7 +495,7 @@ function forgetSplitWrites(sql: SqlExecutor, seq: number): void {
  * Ops carry `moved`, so a reader of the log does not report an insert.
  */
 export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: SplitBatch): number {
-  const tables = new Set([...Object.values(NAMESPACES).map((namespace) => namespace.table), ...(hasTable(sql, UNIQUE_TABLE) ? [UNIQUE_TABLE] : [])]);
+  const tables = new Set([...Object.values(NAMESPACES).map((namespace) => namespace.table), ...(hasTable(sql, UNIQUE_TABLE) ? [UNIQUE_TABLE] : []), ...(hasTable(sql, GINDEX_TABLE) ? [GINDEX_TABLE] : [])]);
   return sql.transactionSync(() => {
     sql.exec("PRAGMA defer_foreign_keys = ON");
     if (batch.floor !== undefined && batch.floor > 0) {

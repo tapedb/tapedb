@@ -32,7 +32,7 @@ import { isWorkspaceId, manifestKey, parseShardName } from "../engine/r2-keys";
 import { defaultViewCache, viewCacheKey, viewEtag, viewParams, viewResponse, type ViewAnswer, type ViewCache } from "./views";
 import { isEngineOnlyEnvelope, WorkspaceRoom, type StockLedger, type WorkspaceRoomOptions } from "../engine/workspace-room";
 import { RELAY_TO_HEADER } from "../engine/live-relay";
-import { uniqueOp, type UniqueEntry } from "../engine/tx-unique";
+import { indexValueKey, uniqueOp, type UniqueEntry } from "../engine/tx-unique";
 import { sourceEnvironment, readMove } from "../engine/workspace-move";
 import { ADMIN_PREFIX, handleAdminRequest, resolveHttpApi, type HttpApiOptions } from "./admin";
 import { apiError, discardBody, json } from "../http";
@@ -51,7 +51,7 @@ import { RouteError, partsForOps, type Placements } from "../shards/route-tx";
 import { runAcrossShards, type TxParticipant } from "../shards/two-phase";
 import { readTrustedRoleClaim } from "../engine/trusted-claim";
 import { SHARDS_HEADER, movedEpoch, movedResponse } from "../shards/moved";
-import { controlShard, shardForKey, shardsOf, type ShardDirectory } from "../shards/directory";
+import { bucketKeys, controlShard, routingKey, shardForKey, shardsOf, type ShardDirectory } from "../shards/directory";
 import { ReadRouteError, checkReadAcrossShards, compareBy, mergeAnswers, shardDocument, shardsForQuery, type ReadGraph, type ShardAnswer } from "../shards/read-fanout";
 import {
   authenticateEngineRequest,
@@ -367,6 +367,39 @@ function postTo(env: Env, shard: string, request: Request, directory: ShardDirec
  * several, the Worker sends it to the shards it may touch and merges their
  * answers into the one a single shard would give (read-fanout.ts).
  */
+/** At most this many rows from a global index; more, and the read asks every shard. */
+const GLOBAL_INDEX_LOOKUP_LIMIT = 512;
+
+/**
+ * The shards a read must ask when each of its models is pinned by its
+ * partition key or by a field declared `index({ global: true })`: for the
+ * latter, the shard that keeps the value's entries says which rows hold it
+ * and so which shards. Null when a model is pinned by neither, or an index
+ * answer is too long or from another directory: then every shard is asked.
+ */
+async function shardsByGlobalIndex(env: Env, directory: ShardDirectory, graph: ReadGraph, document: Record<string, Record<string, unknown>>): Promise<string[] | null> {
+  const scalar = (value: unknown): value is string | number => typeof value === "string" || (typeof value === "number" && Number.isFinite(value));
+  const shards = new Set<string>();
+  for (const [namespace, node] of Object.entries(document)) {
+    const model = graph[namespace];
+    if (model === undefined) return null;
+    const where = ((node.$ as { where?: Record<string, unknown> } | undefined)?.where) ?? {};
+    const key = where[model.partitionColumn];
+    if (scalar(key)) {
+      for (const bucket of bucketKeys(String(key), model.buckets)) shards.add(shardForKey(directory, bucket));
+      continue;
+    }
+    const field = model.globalIndexes?.find((name) => scalar(where[name]));
+    if (field === undefined) return null;
+    const value = where[field] as string | number;
+    const owner = shardForKey(directory, indexValueKey(namespace, field, value));
+    const rows = await workspaceStub(env, owner).globalIndexRows({ model: namespace, field, value, limit: GLOBAL_INDEX_LOOKUP_LIMIT, epoch: directory.epoch }).catch(() => null);
+    if (rows === null) return null;
+    for (const row of rows) shards.add(shardForKey(directory, routingKey(row.rowKey, row.row, model.buckets)));
+  }
+  return [...shards];
+}
+
 async function queryFetch(env: Env, workspaceId: string, request: Request, graph: ReadGraph): Promise<Response> {
   const body = await request.text();
   return routeTwice(env, workspaceId, async (directory) => {
@@ -381,7 +414,11 @@ async function queryFetch(env: Env, workspaceId: string, request: Request, graph
       if (error instanceof ReadRouteError) return apiError(409, error.code, error.message);
       return apiError(400, "invalid_envelope", "Request body must be valid JSON.");
     }
-    const shards = shardsForQuery(directory, graph, document);
+    let shards = shardsForQuery(directory, graph, document);
+    if (shards.length > 1) {
+      const narrowed = await shardsByGlobalIndex(env, directory, graph, document);
+      if (narrowed !== null && narrowed.length < shards.length) shards = narrowed.length === 0 ? [controlShard(directory)] : narrowed;
+    }
     if (shards.length === 1) return postTo(env, shards[0]!, request, directory, body);
     const payload = JSON.stringify({ query: shardDocument(document) });
     const responses = await Promise.all(shards.map((shard) => postTo(env, shard, request, directory, payload)));
@@ -645,11 +682,11 @@ function resolveLive(options: DefineTapeDBOptions["live"]): { relayAt: number | 
 
 /** Each model's placement as a split records it: the column, with its buckets when it has them. */
 function splitPlacements(graph: ReadGraph): SplitPlacements {
-  return Object.fromEntries(Object.entries(graph).map(([model, info]) => [model,
+  return Object.fromEntries([["$gindex", "vkey"], ...Object.entries(graph).map(([model, info]) => [model,
     // A shard's pools of a t.stock() quantity have no hold and stay where they
     // are; a hold moves with its id, which is where the Worker sends it.
     model === "$stock" ? "hold"
-      : info.buckets !== undefined ? { column: info.partitionColumn, buckets: info.buckets } : info.partitionColumn]));
+      : info.buckets !== undefined ? { column: info.partitionColumn, buckets: info.buckets } : info.partitionColumn])]);
 }
 
 const AUTO_SPLIT_DEFAULTS = { atBytes: 4 * 1024 ** 3, atWritesPerSecond: 400, max: 64 } as const;
@@ -879,12 +916,16 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
   const claimLimits = resolveClaimLimits(options.identity?.limits);
   // Each model's partition column, for routing transactions (ADR 0002). A
   // schema from before partitionBy has no graph entry for it: placed by id.
-  const graph = (schema as { graph?: Record<string, { partitionColumn?: string; buckets?: number; scalars?: Record<string, { stock?: boolean }> }> }).graph ?? {};
-  const placements: Placements = Object.fromEntries(Object.entries(graph).map(([key, info]) => {
-    const stock = Object.entries(info.scalars ?? {}).filter(([, scalar]) => scalar.stock).map(([field]) => field);
-    return [key, { partitionColumn: info.partitionColumn ?? "id", ...(info.buckets !== undefined ? { buckets: info.buckets } : {}), ...(stock.length > 0 ? { stock } : {}) }];
-  }));
-  const readGraph = Object.fromEntries(Object.entries(graph).map(([key, info]) => [key, { partitionColumn: info.partitionColumn ?? "id", ...(info.buckets !== undefined ? { buckets: info.buckets } : {}), relations: (info as { relations?: ReadGraph[string]["relations"] }).relations ?? {} }])) as ReadGraph;
+  const graph = (schema as { graph?: Record<string, { partitionColumn?: string; buckets?: number; scalars?: Record<string, { stock?: boolean; globalIndex?: boolean }> }> }).graph ?? {};
+  const placements: Placements = {
+    // Global index entries are placed by their value's key (tx-unique.ts).
+    $gindex: { partitionColumn: "vkey" },
+    ...Object.fromEntries(Object.entries(graph).map(([key, info]) => {
+      const stock = Object.entries(info.scalars ?? {}).filter(([, scalar]) => scalar.stock).map(([field]) => field);
+      return [key, { partitionColumn: info.partitionColumn ?? "id", ...(info.buckets !== undefined ? { buckets: info.buckets } : {}), ...(stock.length > 0 ? { stock } : {}) }];
+    })),
+  };
+  const readGraph = Object.fromEntries(Object.entries(graph).map(([key, info]) => [key, { partitionColumn: info.partitionColumn ?? "id", ...(info.buckets !== undefined ? { buckets: info.buckets } : {}), globalIndexes: Object.entries(info.scalars ?? {}).filter(([, scalar]) => scalar.globalIndex).map(([field]) => field), relations: (info as { relations?: ReadGraph[string]["relations"] }).relations ?? {} }])) as ReadGraph;
 
   // One schema per Worker instance. Installed at module evaluation, before any
   // request or Durable Object is constructed.

@@ -53,7 +53,7 @@ export function applyOps(context: ApplyContext, ops: ValidatedOp[]): number {
   for (const [opIndex, op] of ops.entries()) {
     try {
       if (op.kind === "unique") {
-        applyUnique(context.sql, context.seq, op, context.replay === true);
+        applyUnique(context.sql, context.seq, uniqueEntryOf(op), context.replay === true);
         applied += 1;
         continue;
       }
@@ -208,12 +208,19 @@ function applyStock(context: ApplyContext, op: ValidatedAdjustOp): number {
   return applied;
 }
 
+function uniqueEntryOf(op: Extract<ValidatedOp, { kind: "unique" }>): Parameters<typeof applyUnique>[2] {
+  return {
+    id: op.id, model: op.model, field: op.field, value: op.value, row: op.row, claim: op.claim,
+    ...(op.index === undefined ? {} : { kind: "index" as const, key: op.index.key, rowKey: op.index.rowKey }),
+  };
+}
+
 function applyOp(context: ApplyContext, op: ValidatedOp): number {
   if (isLinkOp(op)) {
     return applyLink(context, op);
   }
   if (op.kind === "unique") {
-    applyUnique(context.sql, context.seq, op, context.replay === true);
+    applyUnique(context.sql, context.seq, uniqueEntryOf(op), context.replay === true);
     return 1;
   }
 

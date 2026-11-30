@@ -51,7 +51,9 @@ export class Field<
     readonly hasDefault: D,
     readonly defaultValue: unknown = undefined,
     readonly isIndexed = false,
-    readonly isUnique = false
+    readonly isUnique = false,
+    /** `index({ global: true })`: an index row per row, placed by the value (tx-unique.ts). */
+    readonly isGlobalIndex = false
   ) {}
 
   /** Encrypt this value under the named subject's erasable key. */
@@ -63,22 +65,32 @@ export class Field<
 
   /** The field may be null, and may be left out of `create`. */
   optional(): Field<K, true, D> {
-    return new Field(this.kind, true, this.hasDefault, this.defaultValue, this.isIndexed, this.isUnique);
+    return new Field(this.kind, true, this.hasDefault, this.defaultValue, this.isIndexed, this.isUnique, this.isGlobalIndex);
   }
 
   /** Filled in by `create` when the field is left out. */
   default(value: KindInput[K]): Field<K, O, true> {
-    return new Field(this.kind, this.isOptional, true, value, this.isIndexed, this.isUnique);
+    return new Field(this.kind, this.isOptional, true, value, this.isIndexed, this.isUnique, this.isGlobalIndex);
   }
 
-  /** Adds an index, for filters and sorts on this field. */
-  index(): Field<K, O, D> {
-    return new Field(this.kind, this.isOptional, this.hasDefault, this.defaultValue, true, this.isUnique);
+  /**
+   * Adds an index, for filters and sorts on this field.
+   *
+   * `{ global: true }` also keeps an index across shards: each row's value
+   * has an index row on the shard the value hashes to, so a read whose
+   * `where` gives this field one value asks only the shards that hold such
+   * rows, instead of every shard. Writes to the field cost a transaction
+   * across two shards when the value's index row is elsewhere. A string or
+   * number field only, and not the model's partition key, which needs none.
+   */
+  index(options: { global?: boolean } = {}): Field<K, O, D> {
+    if (options.global && this.kind !== "string" && this.kind !== "number") throw new Error("index({ global: true }) takes a string or number field.");
+    return new Field(this.kind, this.isOptional, this.hasDefault, this.defaultValue, true, this.isUnique, options.global === true || this.isGlobalIndex);
   }
 
   /** Adds a unique index. */
   unique(): Field<K, O, D> {
-    return new Field(this.kind, this.isOptional, this.hasDefault, this.defaultValue, this.isIndexed, true);
+    return new Field(this.kind, this.isOptional, this.hasDefault, this.defaultValue, this.isIndexed, true, this.isGlobalIndex);
   }
 }
 

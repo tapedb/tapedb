@@ -246,6 +246,17 @@ that is the model's partition key does not, since rows with the same value
 share a shard. The index is filled from the rows already there the first
 time a shard runs this version, and rebuilt after a restore from R2.
 
+`.index({ global: true })` on a string or number field keeps a second index
+of the same kind, without the uniqueness: one entry per row, placed by the
+value, so every row holding one value is listed on one shard. A read whose
+`where` pins the field to one value (`where: { eventId: "e1" }`) asks that
+shard which shards hold matching rows, then asks only those, instead of
+every shard. If more than 512 rows hold the value, or the directory changed
+in between, the read asks every shard as before; the answer is the same
+either way. Each write to the field also writes the entry, so on several
+shards it usually costs a transaction across shards, as a unique field
+does. The field keeps its local index too.
+
 A named SQL query sees one shard's rows, so it says in the schema how it
 runs once there are several:
 
