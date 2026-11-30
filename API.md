@@ -1515,6 +1515,39 @@ changes `version`; readers check it.
   `query:diff`, `query:error`, `query:unsubscribed`, `presence:update`,
   `cursor:update`, `drag:update`, `error`, and **experimental** `topic:message`, `topic:error`
 
+### Relays
+
+A shard sends every change to every socket it holds, so the sockets on one
+shard bound how many people can watch it. Once a shard holds
+`live.relayAt` sockets (2,000 by default), the Worker sends new ones to one
+of `live.relays` relays (16): Durable Objects of the same class, named
+`<shard>#relay<n>`, that need no binding or migration of their own.
+
+```ts
+defineTapeDB({ schema, live: { relayAt: 2_000, relays: 16 } });
+defineTapeDB({ schema, live: { relayAt: false } }); // every socket on its shard
+```
+
+The client does not notice: a relay answers the same messages. Viewers on a
+relay who subscribe to the same query with the same role share one
+subscription at the shard, so the shard runs and diffs it once per relay,
+and the relay sends the result to each of them; a viewer who subscribes
+later gets the relay's current answer without asking the shard. When a
+queried model's read rule depends on who is reading (`filter` with
+`auth.sub`, or `check`), viewers share a subscription only with their own
+other sockets. Each viewer's claim is still checked by the relay, which
+closes the socket when it expires.
+
+Presence, cursors, topics and anything else a viewer sends go over a socket
+of the viewer's own between the relay and the shard, opened when the viewer
+first needs it, with the viewer's claim and client id: the shard sees the
+viewer as if it had connected directly.
+
+A relay stores nothing. When the shard closes the relay's socket (a split,
+an erase), the relay closes its viewers with the same code and their clients
+reconnect through the Worker. `GET /metrics` counts the sockets a shard sent
+to relays as `sockets.relayed`.
+
 Messages have no size bound of TapeDB's own. A frame is at most
 Cloudflare's 32 MiB; the client sends a message longer than 256 Ki
 characters as frames of that size:

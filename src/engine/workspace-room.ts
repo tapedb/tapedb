@@ -57,8 +57,10 @@ import {
   DEFAULT_INVALIDATION_DEBOUNCE_MS,
   diffQueryResults,
   queryMatchesTouched,
+  queriedNamespaces,
   touchedNamespacesFromEnvelope,
 } from "./subscriptions";
+import { LiveRelay, parseRelayName, relayName, RELAY_CLIENT_HEADER, RELAY_HEADER, RELAY_TO_HEADER, type UpstreamConnector } from "./live-relay";
 import { WorkspaceMetrics, type MetricsSnapshot } from "./metrics";
 import {
   listWebhookDeliveries,
@@ -246,6 +248,8 @@ export interface WorkspaceRoomOptions {
   vectorIndex?: VectorIndex;
   /** How long a prepared part of a transaction across shards waits before asking for the outcome; for tests. */
   prepareTimeoutMs?: number;
+  /** How a relay opens its sockets to the shard. Tests replace it; the runtime uses the Durable Object's fetch. */
+  relayConnector?: UpstreamConnector;
   /** How long a stock transfer waits to be confirmed before the giver delivers it. Tests shorten it. */
   stockSettleMs?: number;
   /** How long a shard waits between considering an automatic split; for tests. */
@@ -376,6 +380,9 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * workspace never split. Requests routed by an older one are fenced.
    */
   private shardDirectory: ShardDirectory | null = null;
+  /** Set when this object is a relay for a shard's live queries (live-relay.ts). */
+  private relay: LiveRelay | null = null;
+  private readonly relayConnector: UpstreamConnector | null;
   /** Sweeps for more of a t.stock() quantity that are running, by pool id. */
   private readonly stockBorrows = new Map<string, Promise<boolean>>();
   /** Until when a quantity is taken to be gone everywhere, after a sweep found none. */
@@ -472,6 +479,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     this.vectorIndexOverride = options.vectorIndex ?? null;
     this.prepareTimeoutMs = options.prepareTimeoutMs ?? PREPARE_TIMEOUT_MS;
     this.stockSettleMs = options.stockSettleMs ?? STOCK_SETTLE_MS;
+    this.relayConnector = options.relayConnector ?? null;
     this.autoSplitCooldownMs = options.autoSplitCooldownMs ?? AUTO_SPLIT_COOLDOWN_MS;
     void ctx.blockConcurrencyWhile(() => this.boot());
   }
@@ -484,6 +492,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const expected = env.TAPEDB_JURISDICTION;
     if (expected && ctx.id.jurisdiction !== expected) {
       this.misplaced = `This workspace's Durable Object is in jurisdiction ${JSON.stringify(ctx.id.jurisdiction ?? null)}, not ${JSON.stringify(expected)}; it serves nothing.`;
+      return;
+    }
+
+    // A relay (live-relay.ts) holds viewers' sockets and keeps no state.
+    const relayOf = parseRelayName(ctx.id.name);
+    if (relayOf !== null) {
+      this.relay = new LiveRelay({ ctx, shard: relayOf.shard, workspaceId: parseShardName(relayOf.shard)!.workspaceId, connect: this.relayConnector ?? ((shard, headers) => this.connectToShard(shard, headers)) });
       return;
     }
 
@@ -1298,6 +1313,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       return apiError(410, "workspace_erased", "This workspace was erased.");
     }
     if (this.limiter) return handleLimitRequest(request, durableObjectSqlExecutor(this.ctx.storage));
+    if (this.relay) return this.relay.fetch(request);
     const fenced = await this.shardFence(request);
     if (fenced) {
       await discardBody(request);
@@ -1353,6 +1369,15 @@ export class WorkspaceRoom extends DurableObject<Env> {
     let ns = this.roomEnv.WORKSPACE;
     if (this.roomEnv.TAPEDB_JURISDICTION) ns = ns.jurisdiction(this.roomEnv.TAPEDB_JURISDICTION as DurableObjectJurisdiction);
     return ns.get(ns.idFromName(name)) as unknown as DurableObjectStub<WorkspaceRoom>;
+  }
+
+  /** A relay's socket to its shard: a WebSocket upgrade through the shard's fetch. */
+  private async connectToShard(shard: string, headers: Headers): Promise<import("./live-relay").UpstreamSocket> {
+    const response = await this.shardStub(shard).fetch(new Request("https://room.internal/websocket", { headers }));
+    const socket = (response as Response & { webSocket?: WebSocket | null }).webSocket;
+    if (!socket) throw new Error(`The shard answered a relay's socket with ${response.status}.`);
+    socket.accept();
+    return socket as unknown as import("./live-relay").UpstreamSocket;
   }
 
   /** Why this workspace cannot be split yet, or null. */
@@ -3402,10 +3427,21 @@ export class WorkspaceRoom extends DurableObject<Env> {
   // ---- WebSocket live queries ---------------------------------------------
 
   private handleWebSocket(request: Request): Response {
+    const fromRelay = request.headers.get(RELAY_HEADER) !== null;
+    const relayAt = this.config.live.relayAt;
+    // Past the set number of sockets, a new one goes to a relay, which
+    // shares one subscription here among the viewers it holds.
+    if (!fromRelay && relayAt !== null && this.ctx.getWebSockets().length >= relayAt) {
+      this.metrics.count("sockets.relayed");
+      const relay = relayName(this.storageId, Math.floor(Math.random() * this.config.live.relays));
+      return new Response(null, { status: 307, headers: { [RELAY_TO_HEADER]: relay } });
+    }
+    const relayClient = fromRelay ? request.headers.get(RELAY_CLIENT_HEADER) : null;
     const accepted = acceptVerifiedSocket<SocketAttachment>({
       ctx: this.ctx,
       request,
       workspaceId: this.workspaceId,
+      ...(relayClient !== null && /^[A-Za-z0-9-]{1,64}$/.test(relayClient) ? { clientId: relayClient } : {}),
       buildAttachment: (claim, clientId) => ({
         clientId,
         sub: claim.sub,
@@ -3444,6 +3480,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     ws: WebSocket,
     message: string | ArrayBuffer
   ): Promise<void> {
+    if (this.relay) return this.relay.webSocketMessage(ws, message);
     if (!(await this.bootAgain()) || this.recovering || this.misplaced !== null) { this.closeSocket(ws, 1012, "workspace unavailable"); return; }
     if (this.erased) { this.closeSocket(ws, 4410, "workspace erased"); return; }
     try { return await this.trackWork(() => this.handleSocketMessage(ws, message)); }
@@ -3571,6 +3608,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
   }
 
   webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    if (this.relay) return this.relay.webSocketClose(ws, code, reason);
     if (this.erased) { this.closeSocket(ws, 4410, "workspace erased"); return; }
     this.countSocketClosed(ws);
     this.dropSubscriptionResults(ws);
@@ -3584,6 +3622,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
   }
 
   webSocketError(ws: WebSocket): void {
+    if (this.relay) return this.relay.webSocketError(ws);
     if (this.erased) { this.closeSocket(ws, 4410, "workspace erased"); return; }
     this.countSocketClosed(ws);
     this.dropSubscriptionResults(ws);
@@ -4601,6 +4640,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
    */
   async alarm(): Promise<void> {
     if (!(await this.bootAgain())) return;
+    if (this.relay) return;
     if (this.erasurePending) {
       try { await this.finishErase(); }
       catch (error) {
@@ -5193,18 +5233,6 @@ export class WorkspaceRoom extends DurableObject<Env> {
       ...(await this.vectorStatus() ?? {}),
     });
   }
-}
-
-/** Every namespace a compiled query reads: its levels and their relation filters. */
-function queriedNamespaces(compiled: CompiledQuery): string[] {
-  const namespaces = new Set<string>();
-  const visit = (node: CompiledQuery["nodes"][number]): void => {
-    namespaces.add(node.namespace);
-    for (const reference of node.references) namespaces.add(reference);
-    for (const child of node.children) visit(child.node);
-  };
-  for (const node of compiled.nodes) visit(node);
-  return [...namespaces];
 }
 
 type SubscriptionRun =

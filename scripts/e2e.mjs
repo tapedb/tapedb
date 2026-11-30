@@ -662,6 +662,9 @@ export default schema({
 });
 `;
   writeFileSync(join(dir, "tapedb.schema.ts"), source);
+  // Relays from the fourth socket on a shard, so the drill reaches them with a handful of clients.
+  const workerFile = join(dir, "worker.ts");
+  writeFileSync(workerFile, readFileSync(workerFile, "utf8").replace("  devClaims: true,", "  devClaims: true,\n  live: { relayAt: 3, relays: 2 },"));
   writeFileSync(join(dir, "schema.mjs"), source.replace("export default schema(", "export const s = schema("));
   run(process.execPath, [cli, "migrate", "dev", "--dir", dir, "--name", "shards", "--accept-data-loss"], { cwd: project });
 
@@ -762,6 +765,7 @@ export default schema({
     // One busy feed, bucketed: written on every shard, read back in order, live.
     const live = db.post.findMany({ where: { feed: "main" }, orderBy: { at: "desc" }, take: 10 });
     let liveRows = null;
+    let relayed = 0;
     const stop = live.subscribe((state) => { if (state.data) liveRows = state.data.map((row) => row.at); });
     await Promise.all(Array.from({ length: 90 }, (_, n) => db.post.create({ data: { feed: "main", body: `post ${n}`, at: n } })));
     assert.equal(await db.post.count({ where: { feed: "main" } }), 90);
@@ -774,6 +778,28 @@ export default schema({
     const first = (await db.post.findMany({ where: { feed: "main", at: 0 } }))[0];
     await db.post.update({ where: { id: first.id, feed: "main" }, data: { body: "edited" } });
     assert.equal((await db.post.findUnique({ where: { id: first.id } })).body, "edited");
+
+    // Viewers past the third socket of a shard are served by relays, over
+    // real Durable Object sockets: each sees every change, and the shard runs
+    // the query for the relays, not for each viewer.
+    {
+      const room = randomUUID();
+      const watchers = Array.from({ length: 12 }, () => createClient({ schema: s, url, workspace: room }));
+      const seen = watchers.map(() => null);
+      const stops = watchers.map((watcher, n) => watcher.post.findMany({ where: { feed: "live" }, orderBy: { at: "asc" } }).subscribe((state) => { if (state.data) seen[n] = state.data.map((row) => row.at); }));
+      for (let waited = 0; seen.some((rows) => rows === null) && waited < 10_000; waited += 100) await sleep(100);
+      assert.equal(seen.every((rows) => Array.isArray(rows) && rows.length === 0), true, JSON.stringify(seen));
+      const writer = createClient({ schema: s, url, workspace: room });
+      for (let n = 0; n < 3; n += 1) await writer.post.create({ data: { feed: "live", body: `live ${n}`, at: n } });
+      for (let waited = 0; seen.some((rows) => JSON.stringify(rows) !== "[0,1,2]") && waited < 10_000; waited += 100) await sleep(100);
+      assert.deepEqual(seen, watchers.map(() => [0, 1, 2]));
+      const { token } = await (await fetch(`${url}/_tapedb/claim`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspaceId: room }) })).json();
+      const metrics = await (await fetch(`${url}/engine/workspaces/${room}/metrics`, { headers: { authorization: `Bearer ${token}` } })).json();
+      assert.equal(metrics.metrics.counters["sockets.relayed"] >= 9, true, JSON.stringify(metrics.metrics.counters));
+      for (const stop of stops) stop();
+      for (const watcher of [...watchers, writer]) watcher.$close();
+      relayed = metrics.metrics.counters["sockets.relayed"];
+    }
 
     // A split moves rows, not pools: the quantity is the same after it, and still sells.
     assert.match(shards("split"), /directory epoch 3/);
@@ -796,7 +822,7 @@ export default schema({
     assert.equal(lines.find((line) => line.type === "row" && line.model === "show").data.seats, 0);
     assert.equal(lines.some((line) => line.model === "$stock"), false);
     db.$close();
-    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, one export`);
+    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, one export`);
   } catch (error) {
     console.log(log.join("").split("\n").slice(-40).join("\n"));
     throw error;

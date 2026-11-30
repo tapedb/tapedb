@@ -331,6 +331,7 @@ export type { SqlQuery, SqlQueries, SqlQueryOptions, QueryParams, QueryColumns, 
 export type {
   ModelOptions,
   Placement,
+  PartitionOptions,
   PartitionKey,
   RowAddress,
   SchemaExtension,

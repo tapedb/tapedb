@@ -10,6 +10,7 @@ export { encodeVector, decodeVector, VECTOR_TAG, VECTOR_MAX_DIMENSIONS } from ".
 export type {
   ModelOptions,
   Placement,
+  PartitionOptions,
   PartitionKey,
   RowAddress,
   SchemaExtension,
