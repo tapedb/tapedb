@@ -1439,7 +1439,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * it resumes. Answers rather than throws, since an RPC error loses its code.
    */
   async splitShard(input: { at?: number; placements?: SplitPlacements } = {}): Promise<
-    { ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string }
+    { ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number; phases?: Record<string, number> } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string }
   > {
     if (!(await this.bootAgain())) return { ok: false, code: "shard_splitting", message: "The shard could not read its state from storage. Retry shortly." };
     if (this.splitting) return { ok: false, code: "split_conflict", message: "A split of this shard is already running." };
@@ -1488,6 +1488,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
       const target = this.shardStub(split.target || this.storageId);
       let moved = 0;
       let fenceMs = 0;
+      // Where the time writes were held went, step by step.
+      const phases = { quiesceMs: 0, drainMs: 0, flushMs: 0, storeMs: 0, publishMs: 0 };
+      // Writes are held from the moment the record says "fencing".
+      let holdStarted = split.state === "fencing" ? Date.now() : 0;
       // Rows, with what belongs to them, to the new shard. The floor is read
       // per batch: while the shard takes writes its sequence still moves.
       const send = async (rows: Array<{ table: string; row: SqlRow }>, deletes: Array<{ table: string; id: string }> = []) => {
@@ -1542,6 +1546,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
           // The bulk of the copy reaches R2 before writes are held, so the
           // flush inside the fence has only the last rows to ship.
           await target.flushShardLog();
+          holdStarted = Date.now();
           save({ ...record!, state: "fencing" });
           if (!(await this.quiesceWrites(SPLIT_QUIESCE_MS))) {
             save({ ...record!, state: "copying" });
@@ -1549,10 +1554,15 @@ export class WorkspaceRoom extends DurableObject<Env> {
           }
         }
         const fencedAt = Date.now();
+        phases.quiesceMs = fencedAt - (holdStarted || fencedAt);
         await drain(0);
+        phases.drainMs = Date.now() - fencedAt;
         // This shard deletes what it gave away; first the new shard's copy
         // must be in R2, not only in that object's storage.
-        if (!(await target.flushShardLog())) {
+        const flushing = Date.now();
+        const flushed = await target.flushShardLog();
+        phases.flushMs = Date.now() - flushing;
+        if (!flushed) {
           save({ ...record!, state: "copying" });
           return { ok: false, code: "shard_splitting", message: "The new shard could not ship its log to R2, so nothing was published; ask again to go on." };
         }
@@ -1560,8 +1570,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
         if (plan.target !== split.target || plan.from !== split.from || plan.to !== split.to) {
           return { ok: false, code: "split_conflict", message: "The shard directory changed while this split copied rows; nothing was published. Ask again to start over." };
         }
+        const storing = Date.now();
         try {
           stored = await storeDirectory(this.roomEnv.DATA, plan.next, stored);
+          phases.storeMs = Date.now() - storing;
         } catch (error) {
           if (error instanceof StoreDirectoryError) return { ok: false, code: error.code, message: error.message };
           throw error;
@@ -1572,27 +1584,30 @@ export class WorkspaceRoom extends DurableObject<Env> {
           hideMoving(sql);
           save({ ...record!, state: "published", epoch: plan.next.epoch });
         });
-        fenceMs = Date.now() - fencedAt;
+        // This shard takes the directory it just stored, without reading it back.
+        this.adoptShardDirectory(plan.next);
       }
       record = record!;
       const publishedAt = Date.now();
 
-      // Published: every shard reads the directory, and this one's sockets
-      // reconnect through it. Then this shard serves again.
-      await this.reloadShardDirectory();
+      // Published: this shard serves again under the new directory, and its
+      // sockets reconnect through it. The other shards learn the directory
+      // after that, in parallel: none of them needs it before writes resume,
+      // since a shard reloads it when a request routed by a newer one arrives.
+      if (record.state !== "published") await this.reloadShardDirectory();
       const directory = this.shardDirectory ?? current;
       if (record.state === "published") {
-        for (const shard of shardsOf(directory)) {
-          if (shard !== this.storageId) await this.shardStub(shard).reloadShardDirectory();
-        }
+        save({ ...record, state: "dropping" });
+        this.subscriptionResults.clear();
         for (const socket of this.ctx.getWebSockets()) {
           try { socket.close(MOVED_CLOSE_CODE, "This shard split; reconnect."); } catch { /* already closing */ }
         }
-        save({ ...record, state: "dropping" });
-        this.subscriptionResults.clear();
+        phases.publishMs = Date.now() - publishedAt;
         // From the first write held to here: what a client waited.
-        fenceMs += Date.now() - publishedAt;
+        fenceMs = Date.now() - (holdStarted || publishedAt);
         this.metrics.observe("splitFence", fenceMs);
+        const others = shardsOf(directory).filter((shard) => shard !== this.storageId);
+        await Promise.allSettled(others.map((shard) => this.shardStub(shard).reloadShardDirectory(directory)));
       }
 
       // Dropping: the rows given away are hidden from every read, and go a
@@ -1620,7 +1635,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       this.subscriptionResults.clear();
       this.scheduleInvalidation(Object.keys(NAMESPACES));
       await this.scheduleNextDurabilityAlarm(Date.now());
-      return { ok: true, directory, shard: record.target, moved: Math.max(moved, dropped), fenceMs };
+      return { ok: true, directory, shard: record.target, moved: Math.max(moved, dropped), fenceMs, phases };
     } catch (error) {
       if (error instanceof SplitError) return { ok: false, code: error.code, message: error.message };
       throw error;
@@ -1667,15 +1682,29 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * Trusted RPC only: reads the stored shard directory again, for the split
    * that just changed it. Returns the epoch this shard now fences on.
    */
-  async reloadShardDirectory(): Promise<number> {
+  /**
+   * Reads the stored directory again, or takes the one a splitting shard just
+   * stored and sends along (`known`), which saves this shard an R2 read.
+   */
+  async reloadShardDirectory(known?: ShardDirectory): Promise<number> {
+    if (known !== undefined && known.workspaceId === this.workspaceId) {
+      this.adoptShardDirectory(known);
+      return this.shardDirectory?.epoch ?? 0;
+    }
     const stored = await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId);
-    // A stored directory never goes back; a read that saw an older one is ignored.
-    if (stored && stored.directory.epoch > (this.shardDirectory?.epoch ?? 0)) {
-      this.shardDirectory = stored.directory;
+    if (stored) this.adoptShardDirectory(stored.directory);
+    return this.shardDirectory?.epoch ?? 0;
+  }
+
+  /** A directory this shard has read or been given: kept if it is newer. */
+  private adoptShardDirectory(next: ShardDirectory): void {
+    // A stored directory never goes back; an older one is ignored.
+    if (next.epoch > (this.shardDirectory?.epoch ?? 0)) {
+      this.shardDirectory = next;
       // Remembered, so this shard reads the directory again when it wakes:
       // which unique values it keeps depends on it (tx-unique.ts).
       try {
-        durableObjectSqlExecutor(this.ctx.storage).exec(`INSERT OR REPLACE INTO "_engine_meta" ("key", value) VALUES ('shard_epoch', ?)`, String(stored.directory.epoch));
+        durableObjectSqlExecutor(this.ctx.storage).exec(`INSERT OR REPLACE INTO "_engine_meta" ("key", value) VALUES ('shard_epoch', ?)`, String(next.epoch));
       } catch {
         // Before the engine's tables exist; the next reload records it.
       }
@@ -1683,7 +1712,6 @@ export class WorkspaceRoom extends DurableObject<Env> {
       // what this shard remembers as gone everywhere may be on the new shard.
       this.stockEmptyUntil.clear();
     }
-    return this.shardDirectory?.epoch ?? 0;
   }
 
   /**
@@ -2885,34 +2913,49 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (running) return running;
     if ((this.stockEmptyUntil.get(key) ?? 0) > Date.now()) return false;
     const sweep = (async () => {
-      // The shard that gave last time is the likeliest to have more.
-      const last = this.stockGivers.get(key);
-      const order = last !== undefined && peers.includes(last) ? [last, ...peers.filter((shard) => shard !== last)] : peers;
       let got = 0;
       let known = false;
-      for (const shard of order) {
-        let gift: StockGift;
+      let busy = false;
+      // Asks one shard; what it gives is taken in below, one gift at a time.
+      const ask = async (shard: string, amount: number): Promise<{ shard: string; gift: StockGift } | null> => {
         try {
-          gift = await this.shardStub(shard).stockGive({ namespace: need.namespace, id: need.id, field: need.field, need: need.short - got, to: this.storageId });
+          const gift = await this.shardStub(shard).stockGive({ namespace: need.namespace, id: need.id, field: need.field, need: amount, to: this.storageId });
+          known ||= gift.known;
+          busy ||= gift.busy === true;
+          return { shard, gift };
         } catch (error) {
           console.error("workspace_stock_give_failed", { workspaceId: this.workspaceId, shard: this.storageId, from: shard, error: errorMessage(error) });
-          continue;
+          busy = true;
+          return null;
         }
-        known ||= gift.known;
-        if (gift.amount > 0 && gift.transferId !== undefined) {
-          const accepted = await this.stockAccept({ namespace: need.namespace, id: need.id, field: need.field, amount: gift.amount, transferId: gift.transferId });
+      };
+      // Each gift is added here, then the giver forgets it. One after another:
+      // they are writes on this shard, and at once they would queue for it.
+      const take = async (answers: Array<{ shard: string; gift: StockGift } | null>): Promise<void> => {
+        for (const answer of answers) {
+          if (answer === null || answer.gift.amount <= 0 || answer.gift.transferId === undefined) continue;
+          const { shard, gift } = answer;
+          const accepted = await this.stockAccept({ namespace: need.namespace, id: need.id, field: need.field, amount: gift.amount, transferId: gift.transferId! });
           // Not accepted: the giver still holds it as in flight, and delivers it from its alarm.
-          if (!accepted) break;
+          if (!accepted) continue;
           got += gift.amount;
           this.stockGivers.set(key, shard);
           this.metrics.count("stock.borrowed", gift.amount);
-          await this.shardStub(shard).stockSettle(gift.transferId).catch(() => undefined);
+          await this.shardStub(shard).stockSettle(gift.transferId!).catch(() => undefined);
         }
-        if (need.short > 0 ? got >= need.short : known) break;
-      }
+      };
+      // The shard that gave last time is the likeliest to have more: it is
+      // asked alone first. The rest are asked at once, not one after another,
+      // so a quantity nearly sold out on many shards costs one round, not one
+      // per shard; what they give beyond the need stays here for later sales.
+      const last = this.stockGivers.get(key);
+      if (last !== undefined && peers.includes(last)) await take([await ask(last, need.short)]);
+      const rest = peers.filter((shard) => shard !== last);
+      if (need.short > 0 ? got < need.short : !known) await take(await Promise.all(rest.map((shard) => ask(shard, Math.max(need.short - got, 0)))));
       // An increment on a shard with no pool yet: the row exists somewhere, so open one.
       if (need.short === 0 && known) return (await this.stockAccept({ namespace: need.namespace, id: need.id, field: need.field, amount: 0, transferId: `open:${crypto.randomUUID()}` }));
-      if (got === 0) {
+      // Remembered as gone everywhere only when every shard could look.
+      if (got === 0 && !busy) {
         this.stockEmptyUntil.set(key, Date.now() + STOCK_EMPTY_MS);
         if (this.stockEmptyUntil.size > 10_000) this.stockEmptyUntil.clear();
       }
@@ -2936,7 +2979,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const namespace = findNamespace(input.namespace);
     if (namespace === undefined || !namespace.attributes[input.field]?.stock) return { amount: 0, known: false };
     // Held for a transaction across shards: answer now rather than wait for it.
-    if (this.preparedTx !== null) return { amount: 0, known: true };
+    if (this.preparedTx !== null) return { amount: 0, known: true, busy: true };
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     const here = stockHere(sql, namespace, input.id, input.field);
     const known = here.row !== null || here.pool !== null;
@@ -2952,7 +2995,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
           { op: "insert", namespace: "$stock", id: transferId, values: { model: input.namespace, row: input.id, field: input.field, amount, transfer: transferId, to: input.to } },
         ],
       });
-      if (result === null) return { amount: 0, known };
+      if (result === null) return { amount: 0, known, busy: true };
     } catch (error) {
       // Sold in the moment between the look and the write.
       if (error instanceof TxError) return { amount: 0, known };
@@ -5450,6 +5493,8 @@ export interface StockGift {
   amount: number;
   transferId?: string;
   known: boolean;
+  /** The giver could not look just now (a transaction held it): not the same as having none. */
+  busy?: boolean;
 }
 /** A shard that just considered splitting waits this long before it considers it again. */
 const AUTO_SPLIT_COOLDOWN_MS = 30_000;

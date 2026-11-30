@@ -205,8 +205,8 @@ export async function runOnsale(options) {
       }
       const at = Date.now();
       const split = await post("/shards/split", { shard: busiest }, ownerToken);
-      splitResults.push({ at: at - started, shard: busiest, ok: split.body?.ok === true, ms: Date.now() - at, fenceMs: split.body?.fenceMs ?? null, moved: split.body?.moved ?? null, code: split.body?.code ?? split.body?.error?.code ?? null });
-      log(`onsale: split ${busiest} at ${Math.round((at - started) / 1000)} s: ${split.body?.ok ? `moved ${split.body.moved} rows, held writes ${split.body.fenceMs} ms` : split.text.slice(0, 200)}`);
+      splitResults.push({ at: at - started, shard: busiest, ok: split.body?.ok === true, ms: Date.now() - at, fenceMs: split.body?.fenceMs ?? null, phases: split.body?.phases ?? null, moved: split.body?.moved ?? null, code: split.body?.code ?? split.body?.error?.code ?? null });
+      log(`onsale: split ${busiest} at ${Math.round((at - started) / 1000)} s: ${split.body?.ok ? `moved ${split.body.moved} rows, held writes ${split.body.fenceMs} ms${split.body.phases ? ` (${Object.entries(split.body.phases).map(([k, v]) => `${k.replace(/Ms$/, "")} ${v}`).join(", ")})` : ""}` : split.text.slice(0, 200)}`);
     }
   })();
 

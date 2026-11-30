@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+From the on-sale drill on Cloudflare, which passed on 0.6.3 with a split holding writes 1.5 to 5 s and hold p99 rising to 12 s as sections sold out:
+
+- A split holds writes for less. The shard that split serves again as soon as it has the new directory, taking the one it just stored rather than reading it back from R2; the other shards learn it afterwards and in parallel, from the directory sent to them (a shard that has not yet reloads it when a request routed by the newer one arrives). Before, writes waited while each other shard read the directory from R2 in turn. `fenceMs` now counts from the first write held, including the wait for writes in progress, and the split's answer carries `phases` (`quiesceMs`, `drainMs`, `flushMs`, `storeMs`, `publishMs`).
+- A `t.stock()` quantity running short asks the other shards at once instead of one after another, so near a sell-out a sale costs one round of calls, not one per shard; the gifts are then taken in one at a time. A shard that could not look (it held a transaction's part) says so, and is no longer counted as having none: a sale was refused as sold out while seats were on that shard.
+
 ## 0.6.3 - 2026-11-30
 
 Found by the on-sale drill on real Cloudflare, which failed (seats sold past capacity, 144,000 of 250,000 buyers refused), and by the history checker once it split shards while holds were open:

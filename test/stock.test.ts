@@ -222,6 +222,24 @@ describe("t.stock() across shards", () => {
     expect(h.held(event).total).toBe(38);
   });
 
+  test("a shard too busy to look is not taken for one that has none", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "busy");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 5 } }]);
+    // Two seats come back on shard 3, so they are there and not on the event's shard.
+    expect((await h.transact([{ op: "insert", namespace: "order", id: idOn(3, "back"), values: { buyer: "u", eventId: event } }, h.take(event, 2)])).status).toBe(200);
+    // Shard 3 holds a transaction's part: it cannot give just now.
+    const busy = h.rooms.get(shardName(WS, 3))!.room as unknown as { preparedTx: unknown };
+    busy.preparedTx = { txId: "held", attempt: "a", decider: shardName(WS, 1), at: Date.now(), envelope: { txId: "t", clientTxId: "held", ops: [] } };
+    // Sold on the event's shard (the order lives there), which must borrow from shard 3.
+    const sell = (order: string) => h.transact([{ op: "insert", namespace: "order", id: idOn(0, order), values: { buyer: "u", eventId: event } }, h.take(event, -7)]);
+    expect((await sell("first")).code).toBe("bound_exceeded");
+    busy.preparedTx = null;
+    // At once, not after a memory of "none anywhere" fades.
+    expect((await sell("second")).status).toBe(200);
+    expect(h.held(event).total).toBe(0);
+  });
+
   test("seats come back on any shard, and a row that is nowhere is not found", async () => {
     const h = await harness(four);
     const event = idOn(0, "show");
