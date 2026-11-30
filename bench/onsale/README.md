@@ -23,6 +23,16 @@ is paid and no other is.
 
 ## Run it on Cloudflare
 
+All of it, in one command from the repo (it signs in to Cloudflare if needed,
+makes `~/tapedb-onsale`, deploys it as `tapedb-onsale`, gives it a claim
+secret and runs the full drill, logging to `bench/results/onsale-cloud.log`):
+
+```sh
+bash scripts/onsale-cloud.sh
+```
+
+By hand:
+
 On your machine, in a new project:
 
 ```sh
