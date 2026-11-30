@@ -1,0 +1,100 @@
+{
+  "at": "2026-11-30T17:27:39.354Z",
+  "url": "https://tapedb-onsale.brndndiaz.workers.dev",
+  "workspace": "b05590d2-fbae-4a29-8c96-ff0b7ce794c1",
+  "sections": 500,
+  "seats": 100000,
+  "buyers": 250000,
+  "buyingSeconds": 965,
+  "concurrency": {
+    "limit": 2000,
+    "max": 2000
+  },
+  "holdSeconds": 60,
+  "counts": {
+    "held": 71396,
+    "paid": 42244,
+    "expiredBeforePay": 598,
+    "walkedAway": 28554,
+    "soldOut": 581482,
+    "failed": 0,
+    "retriesExhausted": 0,
+    "seatsSold": 99975
+  },
+  "codes": {},
+  "hold": {
+    "count": 71396,
+    "p50": 165,
+    "p95": 1783,
+    "p99": 4699,
+    "max": 39102
+  },
+  "pay": {
+    "count": 42244,
+    "p50": 62,
+    "p95": 207,
+    "p99": 508,
+    "max": 4912
+  },
+  "holdsPerSecond": 74,
+  "presplit": 8,
+  "splits": [
+    {
+      "at": 86288,
+      "shard": "b05590d2-fbae-4a29-8c96-ff0b7ce794c1.s4",
+      "ok": true,
+      "ms": 3686,
+      "fenceMs": 1493,
+      "moved": 1532,
+      "code": null
+    },
+    {
+      "at": 176297,
+      "shard": "b05590d2-fbae-4a29-8c96-ff0b7ce794c1.s2",
+      "ok": true,
+      "ms": 4604,
+      "fenceMs": 1511,
+      "moved": 2522,
+      "code": null
+    },
+    {
+      "at": 267769,
+      "shard": "b05590d2-fbae-4a29-8c96-ff0b7ce794c1.s5",
+      "ok": true,
+      "ms": 15729,
+      "fenceMs": 3220,
+      "moved": 3522,
+      "code": null
+    },
+    {
+      "at": 370238,
+      "shard": "b05590d2-fbae-4a29-8c96-ff0b7ce794c1.s1",
+      "ok": true,
+      "ms": 14498,
+      "fenceMs": 3494,
+      "moved": 4242,
+      "code": null
+    },
+    {
+      "at": 471811,
+      "shard": "b05590d2-fbae-4a29-8c96-ff0b7ce794c1.s1",
+      "ok": true,
+      "ms": 10708,
+      "fenceMs": 4270,
+      "moved": 2301,
+      "code": null
+    },
+    {
+      "at": 569952,
+      "shard": "b05590d2-fbae-4a29-8c96-ff0b7ce794c1.s6",
+      "ok": true,
+      "ms": 19139,
+      "fenceMs": 4998,
+      "moved": 4397,
+      "code": null
+    }
+  ],
+  "shards": 15,
+  "passed": true,
+  "problems": []
+}
