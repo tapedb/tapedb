@@ -393,6 +393,10 @@ export type ExportRecord<M extends Models = Models> =
 export interface ClientExtras {
   /** Runs a named SQL query (typed on `Client`). */
   $query(name: string, params?: Record<string, unknown>): Promise<Array<Record<string, unknown>>>;
+  /** Reads a published view without a claim (typed on `Client`). */
+  $view(name: string, params?: Record<string, unknown>): Promise<Array<Record<string, unknown>>>;
+  /** Follows a published view (typed on `Client`). */
+  $watchView(name: string, params: Record<string, unknown> | undefined, listener: (rows: Array<Record<string, unknown>>) => void, options?: { onError?: (error: unknown) => void }): () => void;
   /** Sends several writes as one log entry: one sequence, all or nothing. */
   $transaction(writes: Write[]): Promise<WriteResult[]>;
   $files: FilesClient;
@@ -509,7 +513,19 @@ export type QueryRows<Q> = Q extends SqlQuery<QueryParams, infer R> ? Array<Quer
 
 export type Client<M extends Models, Q extends SqlQueries = {}> = {
   [K in keyof M & string]: ModelClient<M, FieldsOf<M[K]>>;
-} & Omit<ClientExtras, "$export" | "$history" | "$query"> & {
+} & Omit<ClientExtras, "$export" | "$history" | "$query" | "$view" | "$watchView"> & {
+  /**
+   * Reads a published view (`sqlQuery({ published })`) as anyone can: no
+   * claim is sent, and the answer is the edge cache's copy, at most one
+   * interval old.
+   */
+  $view<N extends keyof Q & string>(name: N, ...args: QueryArgs<Q[N]>): Promise<QueryRows<Q[N]>>;
+  /**
+   * Follows a published view: the listener gets the rows now and each time
+   * they change. It asks once per the view's interval and is answered 304
+   * while nothing changed. Returns a function that stops it.
+   */
+  $watchView<N extends keyof Q & string>(name: N, params: QueryArgs<Q[N]>[0], listener: (rows: QueryRows<Q[N]>) => void, options?: { onError?: (error: unknown) => void }): () => void;
   /**
    * Runs a named SQL query from the schema with these params, as the
    * signed-in caller. The engine runs it read-only and checks its role and
@@ -880,6 +896,8 @@ export function createClient<M extends Models, Q extends SqlQueries = {}>(
     $webhookRetry: (request) => impl.webhookRetry(request),
     $queryProfile: (options) => impl.queryProfile(options),
     $query: (name: string, params?: Record<string, unknown>) => impl.sqlQuery(name, params),
+    $view: async (name: string, params?: Record<string, unknown>) => (await impl.viewOnce(name, params)).rows,
+    $watchView: (name: string, params: Record<string, unknown> | undefined, listener: (rows: Array<Record<string, unknown>>) => void, options?: { onError?: (error: unknown) => void }) => impl.watchView(name, params, listener, options),
     $export: () => impl.exportRecords() as AsyncIterable<ExportRecord<Models>>,
     $flush: () => impl.flushOutbox(),
     $disconnect: () => {

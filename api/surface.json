@@ -141,7 +141,7 @@
       },
       "Client": {
         "kind": "type",
-        "shape": "<M extends Models, Q extends SqlQueries = {}> { [K in keyof M & string]: ModelClient<M, FieldsOf<M[K]>>; } & Omit<ClientExtras, \"$export\" | \"$history\" | \"$query\"> & { $query<N extends keyof Q & string>(name: N, ...args: QueryArgs<Q[N]>): Promise<QueryRows<Q[N]>>; readonly clientId: string | undefined; $export(): AsyncIterable<ExportRecord<M>>; $history(target: { model: keyof M & string; id: string }): Promise<HistoryEntry[]>; $across(workspaceIds: string[], options?: AcrossOptions): Across<M>; }"
+        "shape": "<M extends Models, Q extends SqlQueries = {}> { [K in keyof M & string]: ModelClient<M, FieldsOf<M[K]>>; } & Omit<ClientExtras, \"$export\" | \"$history\" | \"$query\" | \"$view\" | \"$watchView\"> & { $view<N extends keyof Q & string>(name: N, ...args: QueryArgs<Q[N]>): Promise<QueryRows<Q[N]>>; $watchView<N extends keyof Q & string>(name: N, params: QueryArgs<Q[N]>[0], listener: (rows: QueryRows<Q[N]>) => void, options?: { onError?: (error: unknown) => void }): () => void; $query<N extends keyof Q & string>(name: N, ...args: QueryArgs<Q[N]>): Promise<QueryRows<Q[N]>>; readonly clientId: string | undefined; $export(): AsyncIterable<ExportRecord<M>>; $history(target: { model: keyof M & string; id: string }): Promise<HistoryEntry[]>; $across(workspaceIds: string[], options?: AcrossOptions): Across<M>; }"
       },
       "ClientConfig": {
         "kind": "interface",
@@ -936,6 +936,7 @@
           "role": "RoleName",
           "bypassReadRules": "boolean",
           "shards": "SqlAcrossShards | undefined",
+          "publishedEveryMs": "number | undefined",
           "(declaration)": "<P extends QueryParams = QueryParams, R extends QueryColumns = QueryColumns>"
         }
       },
@@ -948,6 +949,7 @@
           "role": "RoleName | undefined",
           "bypassReadRules": "boolean | undefined",
           "shards": "SqlAcrossShards | undefined",
+          "published": "{ every: number | string; } | undefined",
           "(declaration)": "<P extends QueryParams, R extends QueryColumns>"
         }
       },
@@ -1315,6 +1317,10 @@
           "authorize": "TopicAuthorizer | undefined",
           "replaySeconds": "number | undefined"
         }
+      },
+      "useViewCache": {
+        "kind": "function",
+        "shape": "(cache: ViewCache | null) => void"
       },
       "VectorIndex": {
         "kind": "interface",
@@ -1903,6 +1909,8 @@
         "kind": "interface",
         "shape": {
           "$query": "(name: string, params?: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>",
+          "$view": "(name: string, params?: Record<string, unknown>) => Promise<Array<Record<string, unknown>>>",
+          "$watchView": "(name: string, params: Record<string, unknown> | undefined, listener: (rows: Array<Record<string, unknown>>) => void, options?: { onError?: (error: unknown) => void; }) => () => void",
           "$transaction": "(writes: Write[]) => Promise<WriteResult[]>",
           "$files": "FilesClient",
           "$presence": "(room: string) => PresenceRoom",
@@ -1961,6 +1969,7 @@
           "body": "ReadableStream<Uint8Array<ArrayBufferLike>> | null | undefined",
           "ok": "boolean",
           "status": "number",
+          "headers": "{ get(name: string): string | null; } | undefined",
           "json": "() => Promise<unknown>"
         }
       },
@@ -2833,6 +2842,21 @@
           "completedAt": "number | null"
         }
       },
+      "ViewAnswer (src/worker/views.ts)": {
+        "kind": "interface",
+        "shape": {
+          "status": "number",
+          "body": "string",
+          "etag": "string"
+        }
+      },
+      "ViewCache (src/worker/views.ts)": {
+        "kind": "interface",
+        "shape": {
+          "match": "(key: string) => Promise<ViewAnswer | null>",
+          "put": "(key: string, answer: ViewAnswer, maxAgeSeconds: number) => Promise<void>"
+        }
+      },
       "ViewWhereRule (src/engine/tx-permissions.ts)": {
         "kind": "interface",
         "shape": {
@@ -2922,6 +2946,7 @@
     "invalid_upload",
     "invalid_value",
     "invalid_vector_query",
+    "invalid_view_params",
     "invalid_webhook_query",
     "invalid_webhook_retry",
     "invalid_workspace_id",
@@ -2978,6 +3003,8 @@
     "unknown_namespace",
     "unknown_query",
     "unknown_shard",
+    "unknown_view",
+    "unknown_workspace",
     "unsupported_message_type",
     "upgrade_required",
     "upload_too_large",

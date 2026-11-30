@@ -67,6 +67,28 @@ export interface SqlQueryOptions<P extends QueryParams, R extends QueryColumns> 
    *   own rows and the answers would sit side by side.
    */
   shards?: SqlAcrossShards;
+  /**
+   * Publish the result for anyone to read, without a claim:
+   * `GET /engine/workspaces/<id>/views/<name>?<param>=<value>`. The Worker
+   * runs the query as a guest at most once per `every` for each set of
+   * parameters, and serves the edge cache's copy in between, so a crowd of
+   * viewers (everyone looking at a seat map) costs the shard one run per
+   * interval. `every` is seconds, or a string such as "1s", "30s" or "5m";
+   * 1 second to 1 hour. A published query must declare `role: "guest"`.
+   */
+  published?: { every: number | string };
+}
+
+/** How often a published query runs, in milliseconds, from what the schema says. */
+export function publishedEvery(every: unknown, label = "published"): number {
+  let ms: number;
+  if (typeof every === "number") ms = every * 1000;
+  else if (typeof every === "string" && /^\d+(\.\d+)?\s*(ms|s|m|h)$/.test(every.trim())) {
+    const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)$/.exec(every.trim())!;
+    ms = Number(match[1]) * ({ ms: 1, s: 1_000, m: 60_000, h: 3_600_000 } as const)[match[2] as "ms" | "s" | "m" | "h"];
+  } else throw new Error(`${label}.every: seconds, or a string such as "1s", "30s" or "5m".`);
+  if (!Number.isFinite(ms) || ms < 1_000 || ms > 3_600_000) throw new Error(`${label}.every: from 1 second to 1 hour.`);
+  return Math.round(ms);
 }
 
 export type SqlAcrossShards =
@@ -81,6 +103,8 @@ export interface SqlQuery<P extends QueryParams = QueryParams, R extends QueryCo
   readonly role: RoleName;
   readonly bypassReadRules: boolean;
   readonly shards?: SqlAcrossShards;
+  /** Milliseconds between runs of a published query; absent when it is not published. */
+  readonly publishedEveryMs?: number;
 }
 
 export type SqlQueries = Record<string, SqlQuery>;
@@ -102,6 +126,7 @@ export function sqlQuery<P extends QueryParams = {}, R extends QueryColumns = Qu
     role: options.role ?? "member",
     bypassReadRules: options.bypassReadRules === true,
     ...(options.shards === undefined ? {} : { shards: options.shards }),
+    ...(options.published === undefined ? {} : { publishedEveryMs: publishedEvery(options.published?.every, "sqlQuery.published") }),
   };
 }
 
@@ -210,6 +235,9 @@ export function checkSqlQuery(name: string, query: unknown): SqlQuery {
     if (!(used in definition.params) && !(AUTH_PARAMS as readonly string[]).includes(used)) {
       throw new Error(`${label}: :${used} is not in params.`);
     }
+  }
+  if (definition.publishedEveryMs !== undefined && definition.role !== "guest") {
+    throw new Error(`${label}: a published query is read by anyone who has its URL, so it must say role: "guest".`);
   }
   const across = definition.shards as { key?: unknown; merge?: { orderBy?: unknown; limit?: unknown } } | undefined;
   if (across !== undefined) {

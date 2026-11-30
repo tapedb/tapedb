@@ -977,6 +977,32 @@ resubscribes. The workerd drill runs 12 clients on one workspace with
 `relayAt: 3`: 10 sockets go to relays over real Durable Object sockets, and
 every client sees every write.
 
+**Phase 4, step 4: published views (2026-11-30).** The ADR's
+`.published({ every })` is an option of a named SQL query:
+`sqlQuery({ role: "guest", published: { every: "1s" } })`. A named query
+already has typed parameters, a role, and a way to run across shards, which
+is what a view needs. `GET /views/<name>?<params>` is the one engine route
+without a claim. The Worker keys the edge cache on host, workspace, view and
+sorted parameters; on a miss it runs the query through the same path as
+`POST /sql` with a guest claim it mints itself, caches the answer for
+`every` (a refusal for at most 5 seconds, a failure not at all), and shares
+one run among the misses in the isolate. The ETag hashes the rows alone, so
+a run that finds the same rows answers 304. Because the route has no claim,
+it first checks that the workspace's manifest is in R2, so it can never
+create a Durable Object.
+
+Tests: 200 concurrent viewers cost one run; a change is seen after the
+interval from one more run; another parameter set is another run; a 304
+holds across a run with the same rows; no workspace is created for an
+unknown id; a view over a member-only model refuses and leaks nothing; a
+view on two shards merges as its query says. The workerd drill reads a
+published view without a claim, sends 50 viewers with `If-None-Match`, and
+sees at least 40 answered from the Cache API.
+
+Not done: a streaming view (server-sent events); a view of a live query
+document rather than SQL; purging the cache on write instead of waiting out
+the interval.
+
 Not done: relays of relays (one level reaches relays × the sockets a relay
 can hold); moving viewers onto relays when a shard is already past the
 mark (only new sockets go); a relay per region near the viewers.
