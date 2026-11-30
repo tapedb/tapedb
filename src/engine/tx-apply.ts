@@ -13,7 +13,7 @@ import {
   type NamespaceDefinition,
 } from "./registry";
 import type { SqlExecutor, SqlValue } from "./tx-sql";
-import { StockError, TxError } from "./tx-types";
+import { RowMovedError, StockError, TxError } from "./tx-types";
 import { applyUnique, settleUnique, type UniqueRun } from "./tx-unique";
 import { SPLIT_HIDDEN_TABLE } from "./query-compile";
 import {
@@ -51,6 +51,13 @@ export function applyOps(context: ApplyContext, ops: ValidatedOp[]): number {
   let applied = 0;
 
   for (const [opIndex, op] of ops.entries()) {
+    // A row a split handed away is not here, for a write as for a read.
+    if (!context.replay && op.kind !== "unique" && "id" in op && typeof op.id === "string") {
+      const namespace = findNamespace(op.namespace);
+      if (namespace !== undefined && !namespace.apiName.startsWith("$") && context.sql.one(`SELECT 1 AS found FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ? AND "id" = ?`, namespace.table, op.id) !== undefined) {
+        throw new RowMovedError(op.namespace, op.id);
+      }
+    }
     try {
       if (op.kind === "unique") {
         applyUnique(context.sql, context.seq, uniqueEntryOf(op), context.replay === true);
@@ -117,7 +124,7 @@ export function stockHere(sql: SqlExecutor, namespace: NamespaceDefinition, id: 
     id, namespace.table
   );
   const pools = findNamespace("$stock");
-  const pool = pools === undefined ? undefined : sql.one<{ amount: number | null }>(`SELECT "amount" FROM ${quoteIdentifier(pools.table)} WHERE "id" = ?`, stockPoolId(namespace.apiName, id, field));
+  const pool = pools === undefined ? undefined : sql.one<{ amount: number | null }>(`SELECT "amount" FROM ${quoteIdentifier(pools.table)} WHERE "id" = ? AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, stockPoolId(namespace.apiName, id, field), pools.table);
   return {
     row: row === undefined ? null : typeof row.value === "number" ? row.value : 0,
     pool: pool === undefined ? null : typeof pool.amount === "number" ? pool.amount : 0,
@@ -145,7 +152,9 @@ function applyHoldAction(context: ApplyContext, op: ValidatedAdjustOp, action: "
   const namespace = findNamespace(op.namespace)!;
   const pools = findNamespace("$stock")!;
   const id = stockHoldId(namespace.apiName, op.id, op.field, holdId);
-  const held = context.sql.one<{ amount: number }>(`SELECT amount FROM ${quoteIdentifier(pools.table)} WHERE "id" = ?`, id);
+  // A hold a split has handed to another shard, and not yet deleted here, is
+  // not here: ending it here as well would give its units back twice.
+  const held = context.sql.one<{ amount: number }>(`SELECT amount FROM ${quoteIdentifier(pools.table)} WHERE "id" = ? AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, id, pools.table);
   if (held === undefined) {
     if (context.replay) return 0;
     throw new TxError("hold_not_found", `No hold "${holdId}" on "${namespace.apiName}.${op.field}" of "${op.id}" here: it was confirmed, released or expired, or never taken in a transaction that lands where this one does.`);
@@ -174,7 +183,8 @@ function applyStock(context: ApplyContext, op: ValidatedAdjustOp): number {
   const namespace = findNamespace(op.namespace)!;
   if (op.hold?.action !== undefined) return applyHoldAction(context, op, op.hold.action, op.hold.id);
   const holdRow = op.hold === undefined ? null : stockHoldId(namespace.apiName, op.id, op.field, op.hold.id);
-  if (holdRow !== null && context.sql.one(`SELECT 1 AS found FROM ${quoteIdentifier(findNamespace("$stock")!.table)} WHERE "id" = ?`, holdRow) !== undefined) {
+  const stockTable = findNamespace("$stock")!.table;
+  if (holdRow !== null && context.sql.one(`SELECT 1 AS found FROM ${quoteIdentifier(stockTable)} WHERE "id" = ? AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, holdRow, stockTable) !== undefined) {
     if (context.replay) return 0;
     throw new TxError("hold_exists", `There is already a hold "${op.hold!.id}" on "${namespace.apiName}.${op.field}" of "${op.id}".`);
   }

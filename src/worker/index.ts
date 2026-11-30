@@ -10,6 +10,7 @@
  *   export default tapedb.worker;
  */
 
+import { opsHash } from "../engine/tx-hash";
 import { resolveQueries } from "../engine/sql-query";
 import { prepareSql } from "../model/queries";
 import { role, type RoleName } from "../model/schema";
@@ -36,6 +37,7 @@ import { indexValueKey, uniqueOp, type UniqueEntry } from "../engine/tx-unique";
 import { sourceEnvironment, readMove } from "../engine/workspace-move";
 import { ADMIN_PREFIX, handleAdminRequest, resolveHttpApi, type HttpApiOptions } from "./admin";
 import { apiError, discardBody, json } from "../http";
+import { transientShardAnswer } from "./transient";
 import { handleClaimRequest } from "../claim-route";
 import { limiterKey, limiterName, resolveClaimLimits, type ClaimLimits, type LimitDecision } from "../engine/claim-limits";
 import { mintClaim, mintDevClaim, signRoleClaim, type ClaimIdentity } from "../mint";
@@ -488,6 +490,7 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
         const run = await runAcrossShards({
           envelope: { txId: envelope.txId, ...(envelope.clientTxId === undefined ? {} : { clientTxId: envelope.clientTxId as string }), ...(typeof envelope.issuedAt === "number" ? { issuedAt: envelope.issuedAt } : {}), ...(declared.length > 0 ? { index: declared } : {}) },
           parts,
+          wholeOpsHash: opsHash(envelope.ops as unknown[]),
           claim: readTrustedRoleClaim(request, workspaceId),
           epoch: directory.epoch,
           stub: (shard) => workspaceStub(env, shard) as unknown as TxParticipant,
@@ -997,6 +1000,15 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       }
     },
     async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+      try {
+        return await worker.handle(request, env, ctx);
+      } catch (error) {
+        const answer = transientShardAnswer(error);
+        if (answer !== null) return answer;
+        throw error;
+      }
+    },
+    async handle(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
       if (!registryConfigured()) {
         return apiError(500, "engine_not_configured", "Call defineTapeDB({ schema }) first.");
       }

@@ -2729,7 +2729,7 @@
         "shape": {
           "txId": "string",
           "attempt": "string",
-          "envelope": "{ txId: string; clientTxId: string; issuedAt?: number; ops: unknown[]; }",
+          "envelope": "{ txId: string; clientTxId: string; issuedAt?: number; wholeOpsHash?: string; ops: unknown[]; }",
           "claim": "RoleClaim",
           "decider": "string",
           "epoch": "number"
