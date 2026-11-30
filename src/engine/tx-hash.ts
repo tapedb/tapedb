@@ -88,7 +88,7 @@ function serialise(value: unknown, seen: Set<object>): string | undefined {
   return undefined;
 }
 
-function fnv1a64(input: string): string {
+export function fnv1a64(input: string): string {
   // 64-bit FNV-1a in four 16-bit limbs: the same digest as BigInt arithmetic,
   // without a BigInt multiply per byte (a bulk write hashes megabytes).
   const bytes = new TextEncoder().encode(input);

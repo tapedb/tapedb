@@ -50,6 +50,7 @@ import type { SqlExecutor, SqlRow, SqlValue } from "../engine/tx-sql";
 import { parseShardName, shardName } from "../engine/r2-keys";
 import { HASH_SPACE, type ShardDirectory, hashKey, routingKey, shardForHash, shardsOf } from "./directory";
 import { REPLICATED_MODELS, type ReadGraph } from "./read-fanout";
+import { forgetUniqueNotes, UNIQUE_NAMESPACE, UNIQUE_TABLE } from "../engine/tx-unique";
 import { SPLIT_HIDDEN_TABLE } from "../engine/query-compile";
 
 export type SplitErrorCode = "split_unsupported" | "invalid_split" | "split_conflict" | "shard_splitting";
@@ -171,7 +172,7 @@ export function planSplit(directory: ShardDirectory, shard: string, at?: number)
  */
 export function balancedSplitPoint(sql: SqlExecutor, placements: SplitPlacements, from: number, to: number, perTable = 4_000): number | null {
   const hashes: number[] = [];
-  for (const { model, table } of parentFirst()) {
+  for (const { model, table } of parentFirst(sql)) {
     if (REPLICATED_MODELS.has(model)) continue;
     const column = toSnakeCase(placementOf(placements, model).column);
     for (const row of sql.all<{ id: SqlValue; key: SqlValue }>(`SELECT id, "${column}" AS key FROM "${table}" LIMIT ?`, perTable)) {
@@ -201,8 +202,12 @@ export function writeSplit(sql: SqlExecutor, record: SplitRecord | null): void {
   else sql.exec(`INSERT OR REPLACE INTO "${SPLIT_TABLE}" (id, data) VALUES (1, ?)`, JSON.stringify(record));
 }
 
-/** Tables in an order where a parent comes before the rows that reference it. */
-function parentFirst(): Array<{ model: string; table: string }> {
+/**
+ * Tables in an order where a parent comes before the rows that reference it,
+ * and last the index of unique values (tx-unique.ts), whose rows are placed
+ * by their own id and move like any row.
+ */
+function parentFirst(sql?: SqlExecutor): Array<{ model: string; table: string }> {
   const remaining = Object.entries(NAMESPACES).map(([model, namespace]) => ({ model, table: namespace.table, refs: Object.values(namespace.attributes).map((a) => a.references?.table).filter((t): t is string => !!t && t !== namespace.table) }));
   const done = new Set<string>();
   const order: Array<{ model: string; table: string }> = [];
@@ -215,6 +220,7 @@ function parentFirst(): Array<{ model: string; table: string }> {
       remaining.splice(remaining.indexOf(entry), 1);
     }
   }
+  if (sql !== undefined && hasTable(sql, UNIQUE_TABLE)) order.push({ model: UNIQUE_NAMESPACE, table: UNIQUE_TABLE });
   return order;
 }
 
@@ -251,7 +257,7 @@ export function hideMoving(sql: SqlExecutor): void {
 
 /** The next hidden rows to delete, children's tables before their parents'. */
 export function hiddenBatch(sql: SqlExecutor, limit = SPLIT_BATCH_ROWS): Array<{ table: string; id: string }> {
-  for (const { table } of parentFirst().reverse()) {
+  for (const { table } of parentFirst(sql).reverse()) {
     const ids = sql.all<{ id: string }>(`SELECT id FROM "${SPLIT_HIDDEN_TABLE}" WHERE table_name = ? LIMIT ?`, table, limit);
     if (ids.length > 0) return ids.map(({ id }) => ({ table, id }));
   }
@@ -277,8 +283,8 @@ export function dropHidden(sql: SqlExecutor, config: DeploymentConfig, rows: Rea
 export function installDirtyCapture(sql: SqlExecutor, placements: SplitPlacements): void {
   sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_DIRTY_TABLE}" (table_name TEXT NOT NULL, id TEXT NOT NULL, key TEXT, deleted INTEGER NOT NULL, PRIMARY KEY (table_name, id)) WITHOUT ROWID`);
   installReceiptCapture(sql);
-  for (const [model, namespace] of Object.entries(NAMESPACES)) {
-    const table = namespace.table;
+  const captured = [...Object.entries(NAMESPACES).map(([model, namespace]) => ({ model, table: namespace.table })), ...(hasTable(sql, UNIQUE_TABLE) ? [{ model: UNIQUE_NAMESPACE, table: UNIQUE_TABLE }] : [])];
+  for (const { model, table } of captured) {
     const column = toSnakeCase(placementOf(placements, model).column);
     const note = (row: "NEW" | "OLD", deleted: 0 | 1) =>
       `INSERT OR REPLACE INTO "${SPLIT_DIRTY_TABLE}" (table_name, id, key, deleted) VALUES ('${table.replace(/'/g, "''")}', ${row}.id, CAST(${row}."${column}" AS TEXT), ${deleted});`;
@@ -331,7 +337,7 @@ export function dirtyCount(sql: SqlExecutor): number {
  */
 export function takeDirty(sql: SqlExecutor, at: number, to: number, limit = SPLIT_BATCH_ROWS, placements: SplitPlacements = {}): { rows: Array<{ table: string; row: SqlRow }>; deletes: Array<{ table: string; id: string }>; taken: number } {
   const replicated = new Set(Object.entries(NAMESPACES).filter(([model]) => REPLICATED_MODELS.has(model)).map(([, namespace]) => namespace.table));
-  const modelOf = new Map(Object.entries(NAMESPACES).map(([model, namespace]) => [namespace.table, model]));
+  const modelOf = new Map([...Object.entries(NAMESPACES).map(([model, namespace]) => [namespace.table, model] as const), [UNIQUE_TABLE, UNIQUE_NAMESPACE] as const]);
   return sql.transactionSync(() => {
     const notes = sql.all<{ table_name: string; id: string; key: string | null; deleted: number }>(`SELECT table_name, id, key, deleted FROM "${SPLIT_DIRTY_TABLE}" LIMIT ?`, limit);
     const rows: Array<{ table: string; row: SqlRow }> = [];
@@ -351,7 +357,7 @@ export function takeDirty(sql: SqlExecutor, at: number, to: number, limit = SPLI
       }
     }
     // Parents before children, as the full copy sends them.
-    const order = new Map(parentFirst().map((entry, index) => [entry.table, index]));
+    const order = new Map(parentFirst(sql).map((entry, index) => [entry.table, index]));
     rows.sort((a, b) => (order.get(a.table) ?? 0) - (order.get(b.table) ?? 0));
     noteMoving(sql, rows.map(({ table, row }) => ({ table, id: String(row.id) })));
     deletes.sort((a, b) => (order.get(b.table) ?? 0) - (order.get(a.table) ?? 0));
@@ -371,7 +377,7 @@ export interface MovingBatch {
  * replicated model (auth profiles) is copied whole and never dropped.
  */
 export function movingRows(sql: SqlExecutor, placements: SplitPlacements, at: number, to: number, cursor: { table: number; after: string }, mode: "copy" | "drop" = "copy"): MovingBatch {
-  const tables = parentFirst();
+  const tables = parentFirst(sql);
   const rows: Array<{ table: string; row: SqlRow }> = [];
   for (let index = cursor.table; index < tables.length; index += 1) {
     const { model, table } = tables[index]!;
@@ -448,7 +454,7 @@ export function inSplitSession(sql: SqlExecutor, session: string | undefined): b
  * go on from, or null at the end.
  */
 export function hideForeignRows(sql: SqlExecutor, placements: SplitPlacements, directory: ShardDirectory, shard: string, cursor: { table: number; after: string }): { table: number; after: string } | null {
-  const tables = parentFirst();
+  const tables = parentFirst(sql);
   for (let index = cursor.table; index < tables.length; index += 1) {
     const { model, table } = tables[index]!;
     if (REPLICATED_MODELS.has(model)) continue;
@@ -488,7 +494,7 @@ function forgetSplitWrites(sql: SqlExecutor, seq: number): void {
  * Ops carry `moved`, so a reader of the log does not report an insert.
  */
 export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: SplitBatch): number {
-  const tables = new Set(Object.values(NAMESPACES).map((namespace) => namespace.table));
+  const tables = new Set([...Object.values(NAMESPACES).map((namespace) => namespace.table), ...(hasTable(sql, UNIQUE_TABLE) ? [UNIQUE_TABLE] : [])]);
   return sql.transactionSync(() => {
     sql.exec("PRAGMA defer_foreign_keys = ON");
     if (batch.floor !== undefined && batch.floor > 0) {
@@ -500,7 +506,7 @@ export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: Sp
     const log = new LogWriter(sql, seq, config.logPartBytes);
     log.push({ op: "state:begin" });
     if (batch.reset) {
-      for (const { table } of parentFirst().reverse()) {
+      for (const { table } of parentFirst(sql).reverse()) {
         log.push({ op: "state:truncate", table, moved: true });
         sql.exec(`DELETE FROM "${table}"`);
       }
@@ -554,6 +560,8 @@ export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: Sp
     log.push({ op: "state:end" });
     log.close();
     forgetCapturedChanges(sql, batch.rows.map(({ table, row }) => ({ table, id: String(row.id) })));
+    // The values' own index rows came in the batch.
+    forgetUniqueNotes(sql);
     return seq;
   });
 }
@@ -608,6 +616,7 @@ export function dropRows(sql: SqlExecutor, config: DeploymentConfig, rows: Reado
     log.push({ op: "state:end" });
     log.close();
     forgetCapturedChanges(sql, rows);
+    forgetUniqueNotes(sql);
     return seq;
   });
 }

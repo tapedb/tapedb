@@ -977,6 +977,52 @@ resubscribes. The workerd drill runs 12 clients on one workspace with
 `relayAt: 3`: 10 sockets go to relays over real Durable Object sockets, and
 every client sees every write.
 
+**Phase 5: unique values across shards (2026-11-30).** The design above
+says index shards partitioned by the value; what was built is an index
+table, `_tapedb_unique` (engine migration `tapedb_0012_unique_index`), whose
+rows are placed by their id like any row, the id being a 128-bit hash of
+model, field and value. It needs no schema model, so an app with unique
+fields needs no new migration, and the split code moves it with the rest
+(it is last in the table order, captured while a split copies, and on the
+tape as state rows).
+
+Triggers on each unique column, not the partition column, note every value
+a row takes or lets go of in `_tapedb_unique_pending` during the write's own
+SQLite transaction, which covers bulk writes and cascades. After each step
+of the write the shard settles the notes: values whose index row it owns it
+claims (refusing one another row holds with `unique_violation`) or frees in
+the same transaction; values another shard owns it collects. At the end the
+collected list must equal what the envelope's `index` says other shards
+handle for this shard; otherwise the write is refused with
+`index_elsewhere` and the list. The Worker then runs it as a transaction
+across shards: the original ops, plus a `unique` op (claim or free) for each
+listed value, routed to the shard that owns the value, and the list as
+`index`. Each shard checks again during prepare, so a row that changed in
+between asks for a new list, and the Worker tries up to five rounds before
+answering `conflict`. `unique` ops and `index` are refused from clients, at
+the Worker and at the room's HTTP route; they arrive only by RPC as parts
+of a transaction the Worker built.
+
+A shard has to know its directory to know which values it owns, so a shard
+of a workspace with several now records the directory's epoch and reads the
+directory when it wakes, before it serves a write. The index is filled from
+existing rows on first boot (per field, flagged in `_engine_meta`), after an
+import, and after a restore from R2 (a snapshot from before the index lacks
+it; what another shard owns, the scrub hides).
+
+Tests: on one shard every insert, change and delete keeps the index; rows
+from before the index are added on wake; across four shards a value is
+taken once whatever the shards of the rows, freed by a change or a delete;
+forty writers of five values on four shards leave five rows; a cascade frees
+its rows' values on other shards; a client's `unique` op or `index` is
+refused; a split moves index rows and every value is still taken after it.
+With every shard made to think it owns every value, four of those fail.
+The workerd drill has forty sign-ups with five emails across three shards
+keep five.
+
+Not done: global secondary indexes (`index({ global: true })`); a read that
+filters on an indexed field that is not the partition key asks every shard.
+
 **The on-sale drill, and holds (2026-11-30).** The drill needs holds that
 expire, which a stock field did not have. A hold is an `adjust` of a stock
 field with `hold: { id, seconds }`: the units leave the shard's part as any

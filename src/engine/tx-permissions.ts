@@ -277,7 +277,8 @@ export function assertOpPermission(claim: RoleClaim, op: ValidatedOp): void {
 }
 
 export function authorizeOps(claim: RoleClaim, ops: ValidatedOp[]): void {
-  for (const op of ops) assertOpPermission(claim, op);
+  // A unique op is the engine's own; only a transaction the Worker built across shards carries one.
+  for (const op of ops) if (op.kind !== "unique") assertOpPermission(claim, op);
 }
 
 interface RowTarget {
@@ -296,6 +297,7 @@ interface RowTarget {
  * create rule entirely.
  */
 function targetOf(op: ValidatedOp, rowExists: boolean): RowTarget {
+  if (op.kind === "unique") return { namespace: op.namespace, action: "update", id: op.id };
   if (isBulkOp(op)) {
     // expandBulkOps resolves these to per-row ops before rules are evaluated.
     throw new TxError(
@@ -421,6 +423,7 @@ export function assertRowPermissions(
   ops: ValidatedOp[]
 ): void {
   for (const op of ops) {
+    if (op.kind === "unique") continue;
     if (isBulkOp(op)) {
       throw new TxError(
         "invalid_op",

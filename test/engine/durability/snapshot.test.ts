@@ -76,7 +76,7 @@ describe("snapshotWorkspace", () => {
     expect(manifest.logSeq).toBe(5);
     expect(
       manifest.tables.map((table: { name: string }) => table.name)
-    ).toEqual([...namespaceTables(), "_files", "_tx_receipts"]);
+    ).toEqual([...namespaceTables(), "_files", "_tx_receipts", "_tapedb_unique"]);
     expect(manifest.totalRows).toBe(5);
 
     const folderTable = manifest.tables.find(

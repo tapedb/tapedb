@@ -1,5 +1,5 @@
 import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
-import { HASH_SPACE, shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
+import { HASH_SPACE, shardForKey, shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
 import { PREPARE_TIMEOUT_MS, TX_LOCK_WAIT_MS, TX_PREPARED_TABLE, createTxTables, type TxOutcome, type TxPart, type TxPartResult, type TxVote } from "../shards/two-phase";
 import { StoreDirectoryError, readStoredDirectoryWithRetries, storeDirectory, type StoreDirectoryErrorCode } from "../shards/stored";
 import { SPLIT_BATCH_ROWS, acceptRows, auditOf, balancedSplitPoint, hideForeignRows, inSplitSession, dropHidden, hiddenBatch, hideMoving, noteMoving, resetMoving, vectorStateOf, dirtyCount, installDirtyCapture, removeDirtyCapture, takeDirty, takeReceipts, dropRows, movingRows, type SplitBatch, planSplit, readSplit, receiptBatch, SplitError, writeSplit, type SplitErrorCode, type SplitPlacements, type SplitRecord } from "../shards/split";
@@ -136,6 +136,7 @@ import { PersonalRuntime, hasPersonalFields, personalKeyPrefix } from "./persona
 import { installPersonalCapture, runPersonalTransaction } from "./personal-write";
 import { appendLogEntry, runTransaction } from "./tx-pipeline";
 import { stampHolds, validateEnvelope } from "./tx-validate";
+import { backfillUnique, dropUniqueCapture, globalUniqueFields, installUniqueCapture, type UniqueField } from "./tx-unique";
 import {
   countWrites,
   releaseWriteBudget,
@@ -417,6 +418,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
   private invalidationTimer: ReturnType<typeof setTimeout> | null = null;
   /** This deployment's configuration; a frozen value, never a module global. */
   private readonly config: DeploymentConfig;
+  /**
+   * The config writes run with: the deployment's, and which unique values
+   * this shard keeps (tx-unique.ts), read from the directory at each write.
+   */
+  private readonly writeConfig: DeploymentConfig;
   /** This deployment's write budgets, already validated; absent means none. */
   private readonly writeLimits?: ResolvedWriteLimits;
   /** Tests only: the index this room drains into; the deployment binding otherwise. */
@@ -475,6 +481,17 @@ export class WorkspaceRoom extends DurableObject<Env> {
           ...(options.webhookTransport === undefined ? {} : { webhookTransport: options.webhookTransport }),
           ...(options.logPartBytes === undefined ? {} : { logPartBytes: options.logPartBytes }),
         });
+    const room = this;
+    this.writeConfig = {
+      ...this.config,
+      unique: {
+        get from() { return room.storageId; },
+        owns: (id: string) => {
+          const directory = room.shardDirectory;
+          return directory === null || directory.ranges.length < 2 || shardForKey(directory, id) === room.storageId;
+        },
+      },
+    };
     this.clock = options.clock ?? Date.now;
     this.vectorIndexOverride = options.vectorIndex ?? null;
     this.prepareTimeoutMs = options.prepareTimeoutMs ?? PREPARE_TIMEOUT_MS;
@@ -576,7 +593,20 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // consumer asked about; capture starts again once the schema is final.
     dropWebhookCapture(durableObjectSqlExecutor(ctx.storage));
     dropVectorCapture(durableObjectSqlExecutor(ctx.storage));
+    dropUniqueCapture(durableObjectSqlExecutor(ctx.storage));
     await this.applyMigrations();
+    {
+      // Unique values have an index row each, placed by the value, so two
+      // shards cannot both take one (tx-unique.ts).
+      const sql = durableObjectSqlExecutor(ctx.storage);
+      installUniqueCapture(sql, this.uniqueFields());
+      if (!recoveryInProgress(ctx.storage.sql)) backfillUnique(sql, this.uniqueFields());
+      // A shard of a workspace with several knows its directory before it
+      // serves a write, whatever the request that wakes it says.
+      const parsed = parseShardName(ctx.id.name ?? "");
+      const known = Number(sql.one<{ value: string }>(`SELECT value FROM "_engine_meta" WHERE "key" = 'shard_epoch'`)?.value ?? 0);
+      if (parsed !== null && (parsed.shard > 0 || known > 0)) await this.reloadShardDirectory().catch((error) => console.error("workspace_directory_boot_read_failed", { workspaceId: this.workspaceId, error: errorMessage(error) }));
+    }
     this.splitRecord = readSplit(durableObjectSqlExecutor(ctx.storage));
     // Nobody may ask again for a split this object was running when it stopped.
     if (this.splitRecord !== null) await ctx.storage.setAlarm(Date.now() + 1_000);
@@ -714,6 +744,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
       this.splitRecord = { state: "scrubbing", target: "", from: 0, to: 0, at: 0, placements: this.config.shards.placements };
       writeSplit(sql, this.splitRecord);
       await this.ctx.storage.setAlarm(Date.now());
+    }
+    if (recovery.recovered && recovery.rows > 0) {
+      // A snapshot from before the index existed brings rows without their
+      // values' index rows; what another shard keeps, the scrub hides.
+      backfillUnique(durableObjectSqlExecutor(this.ctx.storage), this.uniqueFields(), true);
     }
     if (recovery.recovered) {
       // Every step this restore took, including the ones that paused. A
@@ -1371,6 +1406,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
     return ns.get(ns.idFromName(name)) as unknown as DurableObjectStub<WorkspaceRoom>;
   }
 
+  /** The unique fields that need a value index: not the column the model is placed by. */
+  private uniqueFields(): UniqueField[] {
+    const columns: Record<string, string> = {};
+    for (const [model, placement] of Object.entries(this.config.shards.placements)) columns[model] = typeof placement === "string" ? placement : placement.column;
+    return globalUniqueFields(columns);
+  }
+
   /** A relay's socket to its shard: a WebSocket upgrade through the shard's fetch. */
   private async connectToShard(shard: string, headers: Headers): Promise<import("./live-relay").UpstreamSocket> {
     const response = await this.shardStub(shard).fetch(new Request("https://room.internal/websocket", { headers }));
@@ -1630,6 +1672,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // A stored directory never goes back; a read that saw an older one is ignored.
     if (stored && stored.directory.epoch > (this.shardDirectory?.epoch ?? 0)) {
       this.shardDirectory = stored.directory;
+      // Remembered, so this shard reads the directory again when it wakes:
+      // which unique values it keeps depends on it (tx-unique.ts).
+      try {
+        durableObjectSqlExecutor(this.ctx.storage).exec(`INSERT OR REPLACE INTO "_engine_meta" ("key", value) VALUES ('shard_epoch', ?)`, String(stored.directory.epoch));
+      } catch {
+        // Before the engine's tables exist; the next reload records it.
+      }
       // A split moved rows, and their part of a t.stock() quantity with them:
       // what this shard remembers as gone everywhere may be on the new shard.
       this.stockEmptyUntil.clear();
@@ -1724,8 +1773,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
         const sql = durableObjectSqlExecutor(this.ctx.storage);
         for (let index = 0; index < ops.length; index += 100) {
           const envelope = { txId: crypto.randomUUID(), ops: ops.slice(index, index + 100) };
-          if (this.personal) await runPersonalTransaction(sql, this.personal, this.workspaceId, claim, envelope, this.config);
-          else runTransaction(sql, this.workspaceId, claim, envelope, this.config);
+          if (this.personal) await runPersonalTransaction(sql, this.personal, this.workspaceId, claim, envelope, this.writeConfig);
+          else runTransaction(sql, this.workspaceId, claim, envelope, this.writeConfig);
         }
         changed = true;
       });
@@ -1764,6 +1813,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
       if (fencedSource) dropVectorCapture(durableObjectSqlExecutor(this.ctx.storage));
       try {
         const rows = await importWorkspace(durableObjectSqlExecutor(this.ctx.storage), request, claim, this.workspaceId, this.config, this.personal);
+        // The imported rows' unique values, into the index (tx-unique.ts).
+        backfillUnique(durableObjectSqlExecutor(this.ctx.storage), this.uniqueFields(), true);
         await this.scheduleNextDurabilityAlarm(Date.now());
         if (fencedSource) {
           console.log("workspace_vector_restore_withheld", { workspaceId: this.workspaceId, source: exportedFrom });
@@ -2311,6 +2362,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
         400
       );
     }
+    // Unique values another shard keeps are written only by a transaction
+    // the Worker builds across shards, which reaches this shard by RPC.
+    if (isEngineOnlyEnvelope(envelope)) {
+      return json({ ok: false, error: { code: "invalid_op", message: "A unique op or an index list is the engine's own; a client cannot send one." } }, 400);
+    }
 
     try {
       const workspaceId = this.workspaceId;
@@ -2334,8 +2390,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
           // commit, so only writes that actually landed spend budget.
           budget = this.chargeWriteBudget(sql, envelope);
           result = this.personal
-            ? await this.ctx.storage.transaction(() => runPersonalTransaction(sql, this.personal!, workspaceId, claim, envelope, this.config))
-            : runTransaction(sql, workspaceId, claim, envelope, this.config);
+            ? await this.ctx.storage.transaction(() => runPersonalTransaction(sql, this.personal!, workspaceId, claim, envelope, this.writeConfig))
+            : runTransaction(sql, workspaceId, claim, envelope, this.writeConfig);
         } catch (error) {
           if (budget !== null) releaseWriteBudget(sql, budget);
           if (!(error instanceof StockError) || attempt >= STOCK_BORROW_ATTEMPTS) throw error;
@@ -2613,13 +2669,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
     try {
       if (this.personal) {
         return await this.ctx.storage.transaction(async () => {
-          const result = await runPersonalTransaction(sql, this.personal!, this.workspaceId, claim, envelope, this.config);
+          const result = await runPersonalTransaction(sql, this.personal!, this.workspaceId, claim, envelope, this.writeConfig);
           also?.(sql, result);
           return result;
         });
       }
       return sql.transactionSync(() => {
-        const result = runTransaction(sql, this.workspaceId, claim, envelope, this.config);
+        const result = runTransaction(sql, this.workspaceId, claim, envelope, this.writeConfig);
         also?.(sql, result);
         return result;
       });
@@ -5375,6 +5431,13 @@ function txBusy(): Response {
   return response;
 }
 
+/** An envelope carrying what only the engine writes between shards (tx-unique.ts). */
+export function isEngineOnlyEnvelope(envelope: unknown): boolean {
+  if (typeof envelope !== "object" || envelope === null) return false;
+  const { index, ops } = envelope as { index?: unknown; ops?: unknown };
+  return index !== undefined || (Array.isArray(ops) && ops.some((op) => (op as { op?: unknown } | null)?.op === "unique"));
+}
+
 function statusForTxError(code: TxErrorCode): number {
   switch (code) {
     case "permission_denied":
@@ -5386,6 +5449,7 @@ function statusForTxError(code: TxErrorCode): number {
     case "bound_exceeded":
     case "hold_exists":
     case "hold_not_found":
+    case "index_elsewhere":
       return 409;
     case "retry_expired":
       return 410;

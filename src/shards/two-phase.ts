@@ -80,7 +80,7 @@ export type TxRun =
  * one that is not reached finds out from the deciding shard.
  */
 export async function runAcrossShards(input: {
-  envelope: { txId: string; clientTxId?: string; issuedAt?: number };
+  envelope: { txId: string; clientTxId?: string; issuedAt?: number; index?: unknown[] };
   parts: ReadonlyMap<string, unknown[]>;
   claim: RoleClaim;
   epoch: number;
@@ -97,7 +97,7 @@ export async function runAcrossShards(input: {
     decider,
     claim,
     epoch,
-    envelope: { txId: envelope.txId, clientTxId: txId, ...(envelope.issuedAt === undefined ? {} : { issuedAt: envelope.issuedAt }), ops: input.parts.get(shard)! },
+    envelope: { txId: envelope.txId, clientTxId: txId, ...(envelope.issuedAt === undefined ? {} : { issuedAt: envelope.issuedAt }), ...(envelope.index === undefined ? {} : { index: envelope.index }), ops: input.parts.get(shard)! },
   });
 
   const prepared: string[] = [];

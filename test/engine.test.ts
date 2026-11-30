@@ -234,7 +234,7 @@ describe("recovery ordering", () => {
     expect(boards).toBeGreaterThanOrEqual(0);
     expect(boards).toBeLessThan(columns);
     expect(columns).toBeLessThan(tasks);
-    expect(order.slice(-3)).toEqual(["_files", "_tx_receipts", "_tx_audit"]);
+    expect(order.slice(-4)).toEqual(["_files", "_tx_receipts", "_tx_audit", "_tapedb_unique"]);
   });
 });
 

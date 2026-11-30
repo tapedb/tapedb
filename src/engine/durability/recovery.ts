@@ -43,6 +43,7 @@ import {
   toSnakeCase,
 } from "../registry";
 import { applyOps, quoteIdentifier, stockPoolId } from "../tx-apply";
+import { forgetUniqueNotes, settleUnique, UNIQUE_TABLE } from "../tx-unique";
 import { opsHash, stableStringify } from "../tx-hash";
 import { expandLogOps } from "../tx-log";
 import type {
@@ -226,7 +227,7 @@ export function restoreOrder(): string[] {
     remaining = remaining.filter((namespace) => !done.has(namespace.table));
   }
 
-  emitted.push(ENGINE_TABLES.files, ENGINE_TABLES.txReceipts, ENGINE_TABLES.txAudit);
+  emitted.push(ENGINE_TABLES.files, ENGINE_TABLES.txReceipts, ENGINE_TABLES.txAudit, UNIQUE_TABLE);
   return emitted;
 }
 
@@ -259,7 +260,7 @@ export function allowedTables(): Set<string> {
   if (allowedTableCache === null || allowedTableCache.generation !== generation) {
     allowedTableCache = {
       generation,
-      tables: new Set<string>([...namespaceTables(), ENGINE_TABLES.files, ENGINE_TABLES.txReceipts, ENGINE_TABLES.txAudit]),
+      tables: new Set<string>([...namespaceTables(), ENGINE_TABLES.files, ENGINE_TABLES.txReceipts, ENGINE_TABLES.txAudit, UNIQUE_TABLE]),
     };
   }
   return allowedTableCache.tables;
@@ -574,7 +575,8 @@ function evolveOps(ops: unknown[], changes: SchemaChange[]): unknown[] {
   if (changes.length === 0) return ops;
   const out: unknown[] = [];
   for (const raw of ops) {
-    if (!isPlainRecord(raw) || typeof raw.namespace !== "string") {
+    // A unique value's own op: its id already names the model and field it was for.
+    if (!isPlainRecord(raw) || typeof raw.namespace !== "string" || raw.op === "unique") {
       out.push(raw);
       continue;
     }
@@ -874,6 +876,7 @@ function targetFor(op: ValidatedOp): TargetRow {
     }
     return { table: child.table, id: op.childId };
   }
+  if (op.kind === "unique") return { table: UNIQUE_TABLE, id: op.id };
 
   const namespace = findNamespace(op.namespace);
   if (!namespace) {
@@ -976,7 +979,7 @@ function replayLine(
       if (raw.op === "state:delete") {
         const changes = changesAfter(line.schemaVersion), table = evolveTable(raw.table, changes);
         if (typeof raw.id !== "string") throw new Error("Invalid state deletion.");
-        if (table && namespaceTables().includes(table)) txSql.exec(`DELETE FROM "${table}" WHERE id = ? AND updated_seq <= ?`, raw.id, line.seq);
+        if (table && (namespaceTables().includes(table) || table === UNIQUE_TABLE)) txSql.exec(`DELETE FROM "${table}" WHERE id = ? AND updated_seq <= ?`, raw.id, line.seq);
         // A row a split moved away took its audit history with it.
         if (table && (raw as { moved?: boolean }).moved === true) txSql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, raw.id);
         continue;
@@ -985,7 +988,7 @@ function replayLine(
       // A new shard emptied before a split copied into it (src/shards/split.ts).
       if (raw.op === "state:truncate") {
         const table = evolveTable((raw as { table?: string }).table ?? "", changesAfter(line.schemaVersion));
-        if (table && namespaceTables().includes(table)) txSql.exec(`DELETE FROM "${table}"`);
+        if (table && (namespaceTables().includes(table) || table === UNIQUE_TABLE)) txSql.exec(`DELETE FROM "${table}"`);
         continue;
       }
       // A split's copied rows are not writes to audit (src/shards/split.ts).
@@ -998,13 +1001,18 @@ function replayLine(
       if (raw.op !== "import:row" && raw.op !== "state:row") continue;
       const changes = changesAfter(line.schemaVersion);
       const table = evolveTable(raw.table, changes);
-      if (table === null || !namespaceTables().includes(table)) continue;
+      if (table === null || !(namespaceTables().includes(table) || table === UNIQUE_TABLE)) continue;
       const row = evolveRows([raw.row], raw.table, changes)[0];
       const old = sql.exec<{ updated_seq: number }>(`SELECT updated_seq FROM "${table}" WHERE id = ?`, String(row.id)).toArray()[0];
       if (old && old.updated_seq >= line.seq) continue;
       const allowed = new Set(sql.exec<{ name: string }>(`PRAGMA table_info("${table}")`).toArray().map(column => column.name));
       insertChunk(sql, table, [row], allowed);
     }
+    // Rows written back note their unique values; a split's lines carry
+    // their values' own rows, so those notes are dropped, and a workspace's
+    // own state lines get their values here.
+    if (line.ops.some((op) => isPlainRecord(op) && (op as { moved?: unknown }).moved === true)) forgetUniqueNotes(txSql);
+    else settleUnique(txSql, line.seq, undefined, true);
     return true;
   }
 

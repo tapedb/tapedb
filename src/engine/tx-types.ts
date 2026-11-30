@@ -21,7 +21,9 @@ export type TxOpKind =
   | "adjust"
   | "link"
   | "unlink"
-  | "delete";
+  | "delete"
+  /** The engine's own, between shards (tx-unique.ts): never sent by a client. */
+  | "unique";
 
 export interface TxOpBase {
   op: TxOpKind;
@@ -191,6 +193,7 @@ export type TxErrorCode =
   | "bound_exceeded"
   | "hold_exists"
   | "hold_not_found"
+  | "index_elsewhere"
   | "unique_violation"
   | "foreign_key_violation"
   | "permission_denied"

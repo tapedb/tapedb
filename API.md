@@ -231,6 +231,21 @@ of them, and `loadMore()` on a live query widens every shard's subscription
 a page. A read across shards cannot include models that are not placed
 together.
 
+A `.unique()` field stays unique across shards. Each value a unique field
+holds also has a row in the engine's own index, placed by the value, so
+whichever shard a row is on, one shard decides who holds each value. A
+write whose values are kept on its own shard is one write, as before; a
+write that takes or frees a value another shard keeps becomes a transaction
+across the two, which the Worker builds by itself (the shard refuses with
+`index_elsewhere`, and the Worker sends the write again with the value's
+change for the shard that keeps it). Inserts, changes, deletes, bulk writes
+and cascades all count. A second writer of a value gets
+`unique_violation`, as on one shard. So with several shards, a write to a
+model with a unique field usually costs a transaction across shards; a field
+that is the model's partition key does not, since rows with the same value
+share a shard. The index is filled from the rows already there the first
+time a shard runs this version, and rebuilt after a restore from R2.
+
 A named SQL query sees one shard's rows, so it says in the schema how it
 runs once there are several:
 
@@ -1787,6 +1802,7 @@ usually handles:
 | `role_above_membership` | 403 | the claim route was asked for a role above the caller's own |
 | `rate_limited` | 429 | a claim limit or `identity.allowRequest` refused a claim request, or a write budget (`limits.writes`) refused a write; `Retry-After` is set, and a write budget's error also carries `model`, `limit`, `windowSeconds` and `retryAfterMs` |
 | `unique_violation`, `foreign_key_violation` | 409 | a constraint refused the write |
+| `index_elsewhere` | 409 | between a shard and the Worker only: the write takes or frees unique values another shard keeps, listed in `index`; the Worker sends it again across shards. A client sees `conflict` if the rows kept changing |
 | `bound_exceeded` | 409 | an `increment` or `decrement` would take the field past its `min` or `max`, or a `t.stock()` field below zero; nothing in the transaction was written |
 | `hold_exists` | 409 | a hold with that id is already on that `t.stock()` field of that row |
 | `hold_not_found` | 409 | the hold being confirmed or released was confirmed, released or has ended, or was taken where this transaction does not land |
