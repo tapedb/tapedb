@@ -29,11 +29,15 @@ On your machine, in a new project:
 npx @tapedb/tapedb init --dir onsale --no-start
 cp bench/onsale/tapedb.schema.ts onsale/tapedb.schema.ts
 cd onsale && npx tapedb migrate dev --name onsale
+# The drill mints member and owner claims, so it needs the claim secret.
+# `tapedb deploy` makes a random one you never see, unless one is set:
+export TAPEDB_CLAIM_SECRET=$(openssl rand -base64 32)
+echo "$TAPEDB_CLAIM_SECRET" | npx wrangler secret put TAPEDB_CLAIM_SECRET
 npx tapedb deploy
 ```
 
-Then, with the deployment's URL and its claim secret (the drill mints member
-and owner claims with it, so use a deployment made for the drill):
+Use a deployment made for the drill: anyone with that secret can act as any
+member or owner of it. Then, with its URL:
 
 ```sh
 node scripts/onsale.mjs --url https://onsale.<you>.workers.dev --secret "$TAPEDB_CLAIM_SECRET" \
