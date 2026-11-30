@@ -326,6 +326,14 @@ export interface TxAdjustOp extends TxOpBase {
   by: number;
   min?: number;
   max?: number;
+  /**
+   * For a `t.stock()` field. With `seconds` (or `until`, ms since the epoch)
+   * and a negative `by`, the units are taken and kept as a hold named `id`
+   * until it is confirmed, released, or expires; an expired hold gives them
+   * back. With `action` and `by: 0`, confirms (the units are gone for good)
+   * or releases (they come back) the hold.
+   */
+  hold?: { id: string; seconds?: number; until?: number; action?: "confirm" | "release" };
 }
 
 export interface TxLinkOp extends TxOpBase {

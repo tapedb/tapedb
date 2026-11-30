@@ -23,9 +23,10 @@ import { type ShardDirectory, bucketKeys, controlShard, shardForKey, shardsOf } 
 export const REPLICATED_MODELS: ReadonlySet<string> = new Set(["$users"]);
 
 /**
- * Models whose rows belong to the shard that wrote them: a split neither
- * copies nor deletes them. `$stock` is each shard's pool of a `t.stock()`
- * quantity.
+ * Models whose rows are each shard's own: never read across shards or
+ * exported as rows. `$stock` holds each shard's pool of a `t.stock()`
+ * quantity (no hold, so a split leaves it where it is) and its holds (a
+ * split moves those by the hold's id).
  */
 export const LOCAL_MODELS: ReadonlySet<string> = new Set(["$stock"]);
 

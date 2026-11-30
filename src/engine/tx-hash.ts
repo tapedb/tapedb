@@ -20,7 +20,21 @@ export function stableStringify(value: unknown): string {
 
 /** Stable, order-independent digest of an ops array. */
 export function opsHash(ops: unknown): string {
-  return fnv1a64(stableStringify(ops));
+  return fnv1a64(stableStringify(withoutHoldEnds(ops)));
+}
+
+/**
+ * A hold asked for in seconds is given its end when it first runs. A retry
+ * of the write asks again in seconds, and is the same write.
+ */
+function withoutHoldEnds(ops: unknown): unknown {
+  if (!Array.isArray(ops)) return ops;
+  return ops.map((op) => {
+    const hold = (op as { op?: unknown; hold?: { seconds?: unknown; until?: unknown } } | null)?.hold;
+    if ((op as { op?: unknown } | null)?.op !== "adjust" || hold === null || typeof hold !== "object" || hold.seconds === undefined || hold.until === undefined) return op;
+    const { until: _until, ...rest } = hold;
+    return { ...(op as object), hold: rest };
+  });
 }
 
 function serialise(value: unknown, seen: Set<object>): string | undefined {

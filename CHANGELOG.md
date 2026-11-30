@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Holds on `t.stock()`: `{ seats: { decrement: 2, hold: { id: orderId, for: "5m" } } }` takes units until the hold is confirmed (`{ confirm: orderId }`), released (`{ release: orderId }`) or ends, when the engine gives them back. New errors `hold_exists` and `hold_not_found`; `stock()` also answers `held`; new metric `stock.expired`. With several shards a hold lives on the shard of its id and moves with it in a split.
+- `scripts/onsale.mjs`: the on-sale drill of ADR 0002, against `tapedb dev` or a deployment (`bench/onsale/`). `test:e2e` runs a small one.
 - Published views: `sqlQuery({ role: "guest", published: { every: "1s" } })` is readable by anyone at `GET /engine/workspaces/<id>/views/<name>?<params>`, with no claim. The Worker runs it at most once per interval for each parameter set and serves the edge cache's copy between, with an ETag for 304s. `db.$view()` reads one and `db.$watchView()` follows one.
 - Relays for live queries: a shard that holds `live.relayAt` sockets (2,000 by default) sends new ones to relays (`live.relays`, 16), Durable Objects of the same class that need no new binding. Viewers on a relay who watch the same query with the same role share one subscription at the shard; presence and topics go over each viewer's own socket to the shard. `live: { relayAt: false }` turns it off. New metric `sockets.relayed`.
 - Fixed: in Node, a live query started after a shard split could wait about ten seconds for its first answer, and a split could leave a client's live queries on a socket the server had closed. Node keeps a socket closing for seconds after the server's close frame and drops what is sent into it; the client now opens a new socket as soon as it finds one closing.

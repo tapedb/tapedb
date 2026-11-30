@@ -121,8 +121,53 @@ export function stockHere(sql: SqlExecutor, namespace: NamespaceDefinition, id: 
  * A shard with too little, or with no part at all, throws a StockError; the
  * room borrows from the other shards and runs the write again.
  */
+/** The id of a hold's row in `$stock`. */
+export function stockHoldId(model: string, row: string, field: string, hold: string): string {
+  return `hold:${model}:${row}:${field}:${hold}`;
+}
+
+/**
+ * Confirms or releases a hold on this shard. Confirmed, its units are gone
+ * for good; released, they go back to this shard's part, the row's column
+ * when the row is here.
+ */
+function applyHoldAction(context: ApplyContext, op: ValidatedAdjustOp, action: "confirm" | "release", holdId: string): number {
+  const namespace = findNamespace(op.namespace)!;
+  const pools = findNamespace("$stock")!;
+  const id = stockHoldId(namespace.apiName, op.id, op.field, holdId);
+  const held = context.sql.one<{ amount: number }>(`SELECT amount FROM ${quoteIdentifier(pools.table)} WHERE "id" = ?`, id);
+  if (held === undefined) {
+    if (context.replay) return 0;
+    throw new TxError("hold_not_found", `No hold "${holdId}" on "${namespace.apiName}.${op.field}" of "${op.id}" here: it was confirmed, released or expired, or never taken in a transaction that lands where this one does.`);
+  }
+  applyOp(context, { kind: "delete", namespace: "$stock", id });
+  if (action === "release") returnStock(context, namespace, op, Number(held.amount));
+  return 1;
+}
+
+/** Adds units back to this shard's part of a quantity. */
+function returnStock(context: ApplyContext, namespace: NamespaceDefinition, op: ValidatedAdjustOp, amount: number): void {
+  if (!(amount > 0)) return;
+  const here = stockHere(context.sql, namespace, op.id, op.field);
+  if (here.row !== null) {
+    const patch: ValidatedValuesOp = { kind: "patch", namespace: op.namespace, id: op.id, values: { [op.column]: here.row + amount } };
+    context.beforeOp?.(patch);
+    applyOp(context, patch);
+  } else if (here.pool !== null) {
+    applyOp(context, { kind: "patch", namespace: "$stock", id: stockPoolId(namespace.apiName, op.id, op.field), values: { amount: here.pool + amount } });
+  } else {
+    applyOp(context, { kind: "insert", namespace: "$stock", id: stockPoolId(namespace.apiName, op.id, op.field), values: { model: namespace.apiName, row: op.id, field: op.field, amount } });
+  }
+}
+
 function applyStock(context: ApplyContext, op: ValidatedAdjustOp): number {
   const namespace = findNamespace(op.namespace)!;
+  if (op.hold?.action !== undefined) return applyHoldAction(context, op, op.hold.action, op.hold.id);
+  const holdRow = op.hold === undefined ? null : stockHoldId(namespace.apiName, op.id, op.field, op.hold.id);
+  if (holdRow !== null && context.sql.one(`SELECT 1 AS found FROM ${quoteIdentifier(findNamespace("$stock")!.table)} WHERE "id" = ?`, holdRow) !== undefined) {
+    if (context.replay) return 0;
+    throw new TxError("hold_exists", `There is already a hold "${op.hold!.id}" on "${namespace.apiName}.${op.field}" of "${op.id}".`);
+  }
   const here = stockHere(context.sql, namespace, op.id, op.field);
   const need = (short: number): StockError => short > 0
     ? new StockError("bound_exceeded", `"${namespace.apiName}.${op.field}" has ${(here.row ?? 0) + (here.pool ?? 0)} left on this shard; ${-op.by} is more than that.`, { namespace: op.namespace, id: op.id, field: op.field, short })
@@ -144,6 +189,11 @@ function applyStock(context: ApplyContext, op: ValidatedAdjustOp): number {
   if (here.pool !== null && (here.row === null || here.pool !== 0)) {
     applyOp(context, { kind: "patch", namespace: "$stock", id: stockPoolId(namespace.apiName, op.id, op.field), values: { amount: here.row === null ? next : 0 } });
     if (here.row === null) applied += 1;
+  }
+  // Held: the units leave this shard's part and wait in the hold's own row,
+  // which a split moves with the hold's id (split.ts), until it ends.
+  if (holdRow !== null) {
+    applyOp(context, { kind: "insert", namespace: "$stock", id: holdRow, values: { model: namespace.apiName, row: op.id, field: op.field, amount: -op.by, hold: op.hold!.id, until: op.hold!.until! } });
   }
   return applied;
 }

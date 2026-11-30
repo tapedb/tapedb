@@ -111,6 +111,14 @@ export interface TxAdjustOp extends TxOpBase {
   by: number;
   min?: number;
   max?: number;
+  /**
+   * For a `t.stock()` field. With `seconds` (or `until`, ms since the epoch)
+   * and a negative `by`, the units are taken and kept as a hold named `id`
+   * until it is confirmed, released, or expires; an expired hold gives them
+   * back. With `action` and `by: 0`, confirms (the units are gone for good)
+   * or releases (they come back) the hold.
+   */
+  hold?: { id: string; seconds?: number; until?: number; action?: "confirm" | "release" };
 }
 
 /** Deletes every row matching `where`. Resolved and logged like `patchMany`. */
@@ -181,6 +189,8 @@ export type TxErrorCode =
   | "not_found"
   | "conflict"
   | "bound_exceeded"
+  | "hold_exists"
+  | "hold_not_found"
   | "unique_violation"
   | "foreign_key_violation"
   | "permission_denied"

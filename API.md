@@ -445,7 +445,7 @@ What follows from the pools:
 - The row holds only its own shard's part. Read the quantity with
   `db.<model>.stock({ id, field? })` (`POST /engine/workspaces/<id>/stock`
   with `{ model, id, field }`), which adds up every shard's part and answers
-  `{ left, moving }`. `moving` is what was passing between shards when the
+  `{ left, moving, held }` (`held` is in holds, below, and not in `left`). `moving` is what was passing between shards when the
   answer was taken; `left` can be short by that much and is exact when it is
   0. It is one round trip: not cached and not live. A filter or a sort on
   the field sees the row's part, not the quantity.
@@ -471,6 +471,44 @@ What follows from the pools:
 - Deleting a row removes its pools on every shard. A row removed by
   `deleteMany` or a cascade leaves them; they hold nothing anyone can read,
   and an export leaves them out.
+
+#### Holds
+
+A decrement can be held: the units are taken now and come back by
+themselves unless the hold is confirmed in time. It is how a checkout keeps
+seats while the buyer pays.
+
+```ts
+await db.$transaction([
+  db.order.create({ data: { id: orderId, buyer, section: "A", status: "held" } }),
+  db.section.update({ where: { id: "A" }, data: { seats: { decrement: 2, hold: { id: orderId, for: "5m" } } } }),
+]);
+
+// Paid in time: the seats are sold.
+await db.$transaction([
+  db.order.update({ where: { id: orderId }, data: { status: "paid" } }),
+  db.section.update({ where: { id: "A" }, data: { seats: { confirm: orderId } } }),
+]);
+
+// Or given back now: { seats: { release: orderId } }.
+```
+
+`for` is seconds or a string such as `"90s"`, `"5m"` or `"1h"`, up to a day.
+A hold that is neither confirmed nor released by then is released by the
+engine, and its units are for sale again. Confirming or releasing a hold that
+has ended is refused with `hold_not_found` (409), and taking a second hold
+with the same id on the same field with `hold_exists`. Held units are not
+for sale and are not in `left`; `stock()` reports them as `held`. An export
+counts them as still there, since a backup has no holds.
+
+With several shards, a hold lives on the shard its id hashes to, and a split
+moves it with that id. Taking it and ending it therefore meet on one shard
+wherever each is sent from; name the hold after the row its transaction
+writes (the order, placed by its id) and taking the seats, and paying for
+them, are each one write on one shard. The end of a hold is fixed when it is
+taken and kept in the log, so a shard rebuilt from R2 ends it on time, and
+a retry of the same write takes the same hold. `GET /metrics` counts
+`stock.expired`.
 
 A `Query` is awaitable, and live through `subscribe(listener)`, which receives
 a `LiveState` (`{ data, isLoading, error }`) and returns an unsubscribe
@@ -1750,6 +1788,8 @@ usually handles:
 | `rate_limited` | 429 | a claim limit or `identity.allowRequest` refused a claim request, or a write budget (`limits.writes`) refused a write; `Retry-After` is set, and a write budget's error also carries `model`, `limit`, `windowSeconds` and `retryAfterMs` |
 | `unique_violation`, `foreign_key_violation` | 409 | a constraint refused the write |
 | `bound_exceeded` | 409 | an `increment` or `decrement` would take the field past its `min` or `max`, or a `t.stock()` field below zero; nothing in the transaction was written |
+| `hold_exists` | 409 | a hold with that id is already on that `t.stock()` field of that row |
+| `hold_not_found` | 409 | the hold being confirmed or released was confirmed, released or has ended, or was taken where this transaction does not land |
 | `conflict` | 409 | a `clientTxId` reused with different operations |
 | `retry_expired` | 410 | an unknown retry before the fixed receipt boundary of a legacy upgrade or restore; send it as a new write if it still applies |
 | `workspace_moving` | 409 | writes are frozen during a move; keep them queued and retry |

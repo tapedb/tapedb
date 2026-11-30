@@ -98,6 +98,8 @@ export interface ValidatedAdjustOp {
   by: number;
   min?: number;
   max?: number;
+  /** A hold on a `t.stock()` field: taken (with `until`), or confirmed or released (with `action`). */
+  hold?: { id: string; until?: number; action?: "confirm" | "release" };
 }
 
 export type ValidatedOp =
@@ -317,15 +319,19 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
         return raw;
       };
       const by = number("by", value.by, true)!;
-      if (by === 0) throw invalidOp('adjust "by" must not be zero.', context);
+      const rawHold = value.hold;
+      const isHoldAction = isPlainObject(rawHold) && rawHold.action !== undefined;
+      if (by === 0 && !isHoldAction) throw invalidOp('adjust "by" must not be zero.', context);
       const min = number("min", value.min, false);
       const max = number("max", value.max, false);
       if (min !== undefined && max !== undefined && min > max) throw invalidOp('adjust "min" is above "max".', context);
       if (attribute.stock) {
         if (!Number.isInteger(by)) throw invalidOp(`"${field}" is a stock field: it changes by whole numbers.`, context);
         if (max !== undefined || (min !== undefined && min !== 0)) throw invalidOp(`"${field}" is a stock field: it stops at zero and takes no other bound.`, context);
-        return { kind: "adjust", namespace: namespaceName, id, field, column: toSnakeCase(field), by };
+        const hold = rawHold === undefined ? undefined : validateHold(rawHold, by, context);
+        return { kind: "adjust", namespace: namespaceName, id, field, column: toSnakeCase(field), by, ...(hold === undefined ? {} : { hold }) };
       }
+      if (rawHold !== undefined) throw invalidOp(`"${field}" is not a stock field: only a t.stock() field takes a hold.`, context);
       return { kind: "adjust", namespace: namespaceName, id, field, column: toSnakeCase(field), by, ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) };
     }
     case "delete":
@@ -334,6 +340,55 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
     case "unlink":
       return validateLinkOp(opKind, value, namespaceName, id, context);
   }
+}
+
+/** Longest a hold may last: a day. */
+export const MAX_HOLD_SECONDS = 86_400;
+
+function validateHold(raw: unknown, by: number, context: ValidationContext): { id: string; until?: number; action?: "confirm" | "release" } {
+  if (!isPlainObject(raw)) throw invalidOp("adjust hold must be { id, seconds } or { id, action }.", context);
+  const id = raw.id;
+  if (typeof id !== "string" || id.length === 0 || id.length > 128) throw invalidOp("A hold's id is a string of 1 to 128 characters.", context);
+  if (raw.action !== undefined) {
+    if (raw.action !== "confirm" && raw.action !== "release") throw invalidOp('A hold\'s action is "confirm" or "release".', context);
+    if (by !== 0 || raw.seconds !== undefined || raw.until !== undefined) throw invalidOp("Confirming or releasing a hold takes by: 0 and no time.", context);
+    return { id, action: raw.action };
+  }
+  if (!(by < 0)) throw invalidOp("A hold takes units: by must be below zero.", context);
+  let until = raw.until;
+  if (until === undefined && raw.seconds !== undefined) {
+    if (typeof raw.seconds !== "number" || !Number.isInteger(raw.seconds) || raw.seconds < 1 || raw.seconds > MAX_HOLD_SECONDS) throw invalidOp(`A hold lasts a whole number of seconds from 1 to ${MAX_HOLD_SECONDS}.`, context);
+    // Rooms turn seconds into a time before the write is logged (stampHolds),
+    // so a replay keeps the hold's end; this is for a write that skipped that.
+    until = Date.now() + raw.seconds * 1000;
+  }
+  if (typeof until !== "number" || !Number.isFinite(until)) throw invalidOp("A hold needs seconds, or until in milliseconds since the epoch.", context);
+  // A replay meets holds that have ended since; a new one may not outlast a day.
+  if (until > Date.now() + (MAX_HOLD_SECONDS + 60) * 1000) throw invalidOp(`A hold lasts at most ${MAX_HOLD_SECONDS} seconds.`, context);
+  return { id, until };
+}
+
+/**
+ * Turns each hold's `seconds` into `until` on the envelope itself, before it
+ * is run and logged, so a replay of the log ends the hold when the first run
+ * did. Returns the earliest end, for the alarm that releases holds.
+ */
+export function stampHolds(envelope: unknown, now: number = Date.now()): number | null {
+  const ops = (envelope as { ops?: unknown } | null)?.ops;
+  if (!Array.isArray(ops)) return null;
+  let earliest: number | null = null;
+  for (const op of ops as Array<Record<string, unknown> | null>) {
+    if (op?.op !== "adjust" || !isPlainObject(op.hold)) continue;
+    const hold = op.hold as Record<string, unknown>;
+    if (hold.action !== undefined) continue;
+    if (hold.until === undefined && typeof hold.seconds === "number" && Number.isInteger(hold.seconds) && hold.seconds >= 1 && hold.seconds <= MAX_HOLD_SECONDS) {
+      // `seconds` stays: a retry of the same write is the same write (tx-hash.ts).
+      op.hold = { ...hold, until: now + hold.seconds * 1000 };
+    }
+    const until = (op.hold as { until?: unknown }).until;
+    if (typeof until === "number" && (earliest === null || until < earliest)) earliest = until;
+  }
+  return earliest;
 }
 
 function validateValues(

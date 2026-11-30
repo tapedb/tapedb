@@ -1,0 +1,45 @@
+# The on-sale drill
+
+ADR 0002's gate for large production: 100,000 seats in 500 sections, 250,000
+simulated buyers over ten minutes, on real Cloudflare. It passes when no seat
+sells twice, every expired hold is released, splits happen under load, and
+the p99 hold latency is published in `BENCHMARKS.md`.
+
+What a buyer does (`scripts/onsale.mjs`):
+
+1. Picks a section (popular sections are picked more) and 1 to 4 seats.
+2. In one transaction, creates its order and holds the seats under the
+   order's id (`seats: { decrement: n, hold: { id: orderId, for: "60s" } }`),
+   so both land on the order's shard. A sold-out section sends it to another,
+   up to three.
+3. Thinks, then pays (confirms the hold with the order) or walks away, and the
+   hold expires on its own.
+
+While buyers arrive the drill splits the busiest shards. At the end it waits
+for the holds to end and checks, from the workspace's own export and stock
+reads, that in every section the seats sold plus the seats left are the
+capacity, that nothing is still held, and that every order the drill saw paid
+is paid and no other is.
+
+## Run it on Cloudflare
+
+On your machine, in a new project:
+
+```sh
+npx @tapedb/tapedb init --dir onsale --no-start
+cp bench/onsale/tapedb.schema.ts onsale/tapedb.schema.ts
+cd onsale && npx tapedb migrate dev --name onsale
+npx tapedb deploy
+```
+
+Then, with the deployment's URL and its claim secret (the drill mints member
+and owner claims with it, so use a deployment made for the drill):
+
+```sh
+node scripts/onsale.mjs --url https://onsale.<you>.workers.dev --secret "$TAPEDB_CLAIM_SECRET" \
+  --sections 500 --seats 200 --buyers 250000 --minutes 10 --concurrency 2000 --splits 6
+```
+
+It writes `bench/results/onsale-<time>.json` and prints the lines for
+`BENCHMARKS.md`. Run against `tapedb dev` with `--url http://127.0.0.1:8787`
+and no secret to try it locally at a smaller size.
