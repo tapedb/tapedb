@@ -13,7 +13,7 @@
  */
 
 import { decodeQueryCursor } from "../engine/query-types";
-import { type ShardDirectory, controlShard, shardForKey, shardsOf } from "./directory";
+import { type ShardDirectory, bucketKeys, controlShard, shardForKey, shardsOf } from "./directory";
 
 /**
  * Models every shard keeps a whole copy of. Auth profiles are written only by
@@ -31,6 +31,8 @@ export const LOCAL_MODELS: ReadonlySet<string> = new Set(["$stock"]);
 
 export interface ReadModel {
   readonly partitionColumn: string;
+  /** `partitionBy(field, { buckets })`: one key's rows are spread over this many shard keys. */
+  readonly buckets?: number;
   readonly relations: Readonly<Record<string, { readonly kind: "belongsTo" | "hasMany"; readonly target: string; readonly foreignKey?: string }>>;
 }
 export type ReadGraph = Readonly<Record<string, ReadModel>>;
@@ -99,7 +101,9 @@ export function shardsForQuery(directory: ShardDirectory, graph: ReadGraph, docu
   for (const [namespace, node] of Object.entries(document)) {
     const column = graph[namespace]?.partitionColumn ?? "id";
     const pinned = node.$?.where?.[column];
-    if (typeof pinned === "string" || (typeof pinned === "number" && Number.isFinite(pinned))) shards.add(shardForKey(directory, String(pinned)));
+    if (typeof pinned === "string" || (typeof pinned === "number" && Number.isFinite(pinned))) {
+      for (const key of bucketKeys(String(pinned), graph[namespace]?.buckets)) shards.add(shardForKey(directory, key));
+    }
     else return shardsOf(directory);
   }
   return shards.size === 0 ? shardsOf(directory) : [...shards];

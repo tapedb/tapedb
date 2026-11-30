@@ -1446,7 +1446,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
           // Not `passed` while notes are taken and not yet arrived: a split
           // cut off here copies everything again when it resumes.
           save({ ...record!, passed: false });
-          const taken = takeDirty(sql, split.at, split.to);
+          const taken = takeDirty(sql, split.at, split.to, undefined, record!.placements ?? {});
           const receipts = takeReceipts(sql);
           await send(taken.rows, taken.deletes);
           if (receipts.length > 0) await target.acceptSplitRows({ source: this.storageId, session: record!.session, floor: highWater(), rows: [], receipts });

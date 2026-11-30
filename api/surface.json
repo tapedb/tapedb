@@ -849,7 +849,8 @@
       "Placement": {
         "kind": "interface",
         "shape": {
-          "by": "string"
+          "by": "string",
+          "buckets": "number | undefined"
         }
       },
       "QueryColumns": {
@@ -2203,7 +2204,7 @@
           "rules": "Access<F>",
           "placement": "Placement | undefined",
           "access": "(rules: Access<F>) => Model<F>",
-          "partitionBy": "(key: PartitionKey<F>) => Model<F>",
+          "partitionBy": "(key: PartitionKey<F>, options?: PartitionOptions) => Model<F>",
           "(declaration)": "<F extends Fields = Fields>"
         }
       },
@@ -2214,7 +2215,8 @@
           "scalars": "Record<string, { kind: ScalarKind; optional: boolean; hasDefault: boolean; defaultValue: unknown; dimensions?: number; stock?: boolean; }>",
           "relations": "Record<string, RelationInfo>",
           "filterable": "Set<string>",
-          "partitionColumn": "string"
+          "partitionColumn": "string",
+          "buckets": "number | undefined"
         }
       },
       "ModelMember (src/model/fields.ts)": {
@@ -2523,7 +2525,7 @@
       },
       "SplitPlacements (src/shards/split.ts)": {
         "kind": "type",
-        "shape": "Readonly<Record<string, string>>"
+        "shape": "Readonly<Record<string, string | { readonly column: string; readonly buckets: number }>>"
       },
       "SqlAcrossShards (src/model/queries.ts)": {
         "kind": "type",
@@ -2837,6 +2839,7 @@
       "WebSocketLike (src/client/socket.ts)": {
         "kind": "interface",
         "shape": {
+          "readyState": "number | undefined",
           "send": "(data: string) => void",
           "close": "(code?: number, reason?: string) => void",
           "onopen": "((event: unknown) => void) | null",

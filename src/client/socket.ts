@@ -13,6 +13,8 @@ import { MAX_SOCKET_MESSAGE_BYTES, MAX_SOCKET_PENDING_BYTES, MAX_SOCKET_MESSAGE_
 import type { ClientMessage, ServerMessage } from "./types";
 
 export interface WebSocketLike {
+  /** 0 connecting, 1 open, 2 closing, 3 closed, where the runtime says. */
+  readonly readyState?: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   onopen: ((event: unknown) => void) | null;
@@ -242,6 +244,14 @@ export class QuerySocket {
 
   send(message: ClientMessage): boolean {
     if (!this.ws) return false;
+    if (this.ws.readyState === 2 || this.ws.readyState === 3) {
+      // The server has closed this socket, and the runtime has not said so
+      // yet: Node keeps a socket closing for seconds after the server's close
+      // frame (a split's 4421), and a frame sent into it is lost. Open a new
+      // one now; it resubscribes everything when its session is ready.
+      this.abandon(this.ws);
+      return false;
+    }
     try {
       for (const frame of framesFor(message)) this.ws.send(frame);
       return true;
@@ -404,6 +414,19 @@ export class QuerySocket {
       }
       if (!this.manuallyClosed) this.scheduleReconnect();
     }
+  }
+
+  private abandon(ws: WebSocketLike): void {
+    this.ws = null;
+    this.connectPromise = null;
+    this.topicParts.clear();
+    try { ws.close(); } catch { /* already closing */ }
+    if (this.manuallyClosed || this.suspended) return;
+    this.attempt = 0;
+    this.clearRetryTimer();
+    void this.connect().catch(() => {
+      // The next close or failure schedules another attempt.
+    });
   }
 
   private scheduleReconnect(): void {

@@ -52,7 +52,7 @@ export interface AutoSplitConfig {
 
 export interface ShardsConfig {
   /** Each model's partition column, by model name. */
-  readonly placements: Readonly<Record<string, string>>;
+  readonly placements: Readonly<Record<string, string | { readonly column: string; readonly buckets: number }>>;
   /** Why this schema's rows cannot be split across shards; empty when they can. */
   readonly problems: readonly string[];
   readonly auto: AutoSplitConfig | null;

@@ -41,7 +41,7 @@ import type { TapeDBSchema } from "../schema";
 import type { BundledWorkspaceMigration } from "../engine/migrations-bundle";
 import type { Env } from "../types";
 import { sendToShard, stampRequest, workerRouter } from "../shards/router";
-import { colocationProblems } from "../shards/split";
+import { colocationProblems, type SplitPlacements } from "../shards/split";
 import type { ShardsConfig } from "../engine/config";
 import { mergeExports, stockFold, type StockFold } from "../shards/export-merge";
 import { RouteError, partsForOps, type Placements } from "../shards/route-tx";
@@ -524,11 +524,16 @@ async function historyFetch(env: Env, request: Request, directory: ShardDirector
   return json({ ok: true, data: entries.sort((a, b) => a.seq - b.seq || a.at - b.at) });
 }
 
+/** Each model's placement as a split records it: the column, with its buckets when it has them. */
+function splitPlacements(graph: ReadGraph): SplitPlacements {
+  return Object.fromEntries(Object.entries(graph).map(([model, info]) => [model, info.buckets !== undefined ? { column: info.partitionColumn, buckets: info.buckets } : info.partitionColumn]));
+}
+
 const AUTO_SPLIT_DEFAULTS = { atBytes: 4 * 1024 ** 3, atWritesPerSecond: 400, max: 64 } as const;
 
 /** `defineTapeDB({ shards })`, checked against the schema at definition time. */
 function resolveShards(options: DefineTapeDBOptions["shards"], graph: ReadGraph, queries: Record<string, unknown> | undefined): ShardsConfig {
-  const placements = Object.fromEntries(Object.entries(graph).map(([model, info]) => [model, info.partitionColumn]));
+  const placements = splitPlacements(graph);
   const problems = colocationProblems(graph);
   if (!options?.auto) return { placements, problems, auto: null };
   const asked = options.auto === true ? {} : options.auto;
@@ -632,7 +637,7 @@ async function splitFetch(env: Env, workspaceId: string, request: Request, graph
   if (body.at !== undefined && !Number.isInteger(body.at)) return apiError(400, "invalid_split", '"at" must be a whole number in the hash space.');
   const problems = colocationProblems(graph);
   if (problems.length > 0) return apiError(409, "split_unsupported", `This workspace cannot be split yet: ${problems.join("; ")}.`);
-  const placements = Object.fromEntries(Object.entries(graph).map(([model, info]) => [model, info.partitionColumn]));
+  const placements = splitPlacements(graph);
   let result: Awaited<ReturnType<WorkspaceRoom["splitShard"]>>;
   try {
     result = await workspaceStub(env, shard).splitShard({ placements, ...(body.at === undefined ? {} : { at: body.at as number }) });
@@ -751,12 +756,12 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
   const claimLimits = resolveClaimLimits(options.identity?.limits);
   // Each model's partition column, for routing transactions (ADR 0002). A
   // schema from before partitionBy has no graph entry for it: placed by id.
-  const graph = (schema as { graph?: Record<string, { partitionColumn?: string; scalars?: Record<string, { stock?: boolean }> }> }).graph ?? {};
+  const graph = (schema as { graph?: Record<string, { partitionColumn?: string; buckets?: number; scalars?: Record<string, { stock?: boolean }> }> }).graph ?? {};
   const placements: Placements = Object.fromEntries(Object.entries(graph).map(([key, info]) => {
     const stock = Object.entries(info.scalars ?? {}).filter(([, scalar]) => scalar.stock).map(([field]) => field);
-    return [key, { partitionColumn: info.partitionColumn ?? "id", ...(stock.length > 0 ? { stock } : {}) }];
+    return [key, { partitionColumn: info.partitionColumn ?? "id", ...(info.buckets !== undefined ? { buckets: info.buckets } : {}), ...(stock.length > 0 ? { stock } : {}) }];
   }));
-  const readGraph = Object.fromEntries(Object.entries(graph).map(([key, info]) => [key, { partitionColumn: info.partitionColumn ?? "id", relations: (info as { relations?: ReadGraph[string]["relations"] }).relations ?? {} }])) as ReadGraph;
+  const readGraph = Object.fromEntries(Object.entries(graph).map(([key, info]) => [key, { partitionColumn: info.partitionColumn ?? "id", ...(info.buckets !== undefined ? { buckets: info.buckets } : {}), relations: (info as { relations?: ReadGraph[string]["relations"] }).relations ?? {} }])) as ReadGraph;
 
   // One schema per Worker instance. Installed at module evaluation, before any
   // request or Durable Object is constructed.

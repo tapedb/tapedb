@@ -913,3 +913,36 @@ exact while sales run (it reads pools, then rows); the read of a quantity
 as a live query; a workspace with personal fields is covered by the same code path
 but has no test of its own. The on-sale drill of phase 5 (100,000 seats,
 250,000 buyers) is what will measure the rate this gives.
+
+**Phase 4, step 2: bucketed keys (2026-11-30).** `partitionBy(field, {
+buckets: n })` places a row by `<key>\u001f<hash(id) mod n>` instead of the
+key, so one key's rows sit on as many shards as it has buckets and the
+directory has. The client is unchanged: it still sends the key, and the
+Worker adds the bucket from the row's id (`routingKey`), so an update or a
+delete finds the row the insert placed. A read that pins the key asks the
+shards of all n bucket keys (`bucketKeys`) and merges them like any read
+across shards; a bulk write pinned to the key reaches the same shards as one
+transaction across them. Splits hash rows the same way (`rowHash`), so the
+copy, the dirty capture, the scrub after recovery and the balanced split
+point all see one hot key as n keys, and a split can divide it. A split
+record keeps `{ column, buckets }` for a bucketed model; records from before
+keep plain columns.
+
+Buckets need a plain field: a `belongsTo` key exists so the row sits with
+its parent, which buckets would undo. Tests: 120 messages in one room land
+on all four shards and read back as the newest 25 in order and a count of
+120; an update, a delete and a bulk write find their rows; a split of one
+shard divides one bucketed room between two shards with every row read back
+in order. The workerd drill writes 90 posts to one feed with 8 buckets on
+three shards and reads the newest ten back both once and live.
+
+Building the live check found a client bug: Node keeps a WebSocket in
+CLOSING for about ten seconds after the server's close frame (a split's
+4421) and silently drops frames sent into it, so a client whose socket a
+split closed sent its subscriptions nowhere until the close event arrived.
+The client now treats a closing socket as gone when it next sends, and
+opens a new one, which resubscribes.
+
+Not done: changing `buckets` on a model with rows (the rows would
+be found under the old placement only); a named SQL query routed by key does
+not know about buckets.

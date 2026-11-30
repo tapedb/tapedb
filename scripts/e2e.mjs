@@ -657,6 +657,7 @@ export default schema({
   account: model({ owner: t.string(), balance: t.number().default(0), entries: t.hasMany("entry") }),
   entry: model({ amount: t.number(), account: t.belongsTo("account", { onDelete: "cascade" }) }).partitionBy("account"),
   show: model({ name: t.string(), seats: t.stock() }),
+  post: model({ feed: t.string(), body: t.string(), at: t.number() }).partitionBy("feed", { buckets: 8 }),
   ticket: model({ buyer: t.string(), show: t.string() }),
 });
 `;
@@ -758,6 +759,22 @@ export default schema({
     assert.throws(() => db.show.update({ where: { id: "gig" }, data: { seats: 50 } }), /cannot be set/);
     await db.show.update({ where: { id: "gig" }, data: { seats: { increment: 5 } } });
     assert.equal((await db.show.stock({ id: "gig" })).left, 5);
+    // One busy feed, bucketed: written on every shard, read back in order, live.
+    const live = db.post.findMany({ where: { feed: "main" }, orderBy: { at: "desc" }, take: 10 });
+    let liveRows = null;
+    const stop = live.subscribe((state) => { if (state.data) liveRows = state.data.map((row) => row.at); });
+    await Promise.all(Array.from({ length: 90 }, (_, n) => db.post.create({ data: { feed: "main", body: `post ${n}`, at: n } })));
+    assert.equal(await db.post.count({ where: { feed: "main" } }), 90);
+    const newest = [89, 88, 87, 86, 85, 84, 83, 82, 81, 80];
+    assert.deepEqual((await db.post.findMany({ where: { feed: "main" }, orderBy: { at: "desc" }, take: 10 })).map((row) => row.at), newest);
+    // The live query follows the shards it reads and shows the same ten.
+    for (let waited = 0; JSON.stringify(liveRows) !== JSON.stringify(newest) && waited < 5000; waited += 100) await sleep(100);
+    stop();
+    assert.deepEqual(liveRows, newest);
+    const first = (await db.post.findMany({ where: { feed: "main", at: 0 } }))[0];
+    await db.post.update({ where: { id: first.id, feed: "main" }, data: { body: "edited" } });
+    assert.equal((await db.post.findUnique({ where: { id: first.id } })).body, "edited");
+
     // A split moves rows, not pools: the quantity is the same after it, and still sells.
     assert.match(shards("split"), /directory epoch 3/);
     assert.equal((await db.show.stock({ id: "gig" })).left, 5);
@@ -773,12 +790,13 @@ export default schema({
     const lines = text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
     assert.equal(lines[0].shards, 4);
     assert.equal(lines.filter((line) => line.type === "row" && line.model === "account").length, 370);
+    assert.equal(lines.filter((line) => line.type === "row" && line.model === "post").length, 90);
     assert.equal(lines.at(-1).consistent, true);
     // The quantity is carried whole in its row, and the shards' pools are not exported.
     assert.equal(lines.find((line) => line.type === "row" && line.model === "show").data.seats, 0);
     assert.equal(lines.some((line) => line.model === "$stock"), false);
     db.$close();
-    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), one export`);
+    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, one export`);
   } catch (error) {
     console.log(log.join("").split("\n").slice(-40).join("\n"));
     throw error;
