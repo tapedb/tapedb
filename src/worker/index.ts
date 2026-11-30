@@ -815,7 +815,7 @@ async function splitFetch(env: Env, workspaceId: string, request: Request, graph
     return apiError(status, result.code, result.message);
   }
   await workerRouter(env).fresh(workspaceId);
-  return json({ ok: true, shard: result.shard, moved: result.moved, fenceMs: result.fenceMs, epoch: result.directory.epoch, ranges: result.directory.ranges });
+  return json({ ok: true, shard: result.shard, moved: result.moved, fenceMs: result.fenceMs, ...(result.phases ? { phases: result.phases } : {}), epoch: result.directory.epoch, ranges: result.directory.ranges });
 }
 
 function workspaceStub(env: Env, workspaceId: string): DurableObjectStub<WorkspaceRoom> {

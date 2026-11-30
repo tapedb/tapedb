@@ -1256,10 +1256,10 @@
           "resumeVectorPurge": "() => Promise<VectorPurgeStatus | null>",
           "vectorInventory": "() => Promise<string[]>",
           "fetch": "(request: Request) => Promise<Response>",
-          "splitShard": "(input?: { at?: number; placements?: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
+          "splitShard": "(input?: { at?: number; placements?: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number; phases?: Record<string, number>; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
           "acceptSplitRows": "(batch: SplitBatch & { source: string; }) => Promise<number>",
           "flushShardLog": "() => Promise<boolean>",
-          "reloadShardDirectory": "() => Promise<number>",
+          "reloadShardDirectory": "(known?: ShardDirectory) => Promise<number>",
           "eraseSubjectOnShard": "(subject: string) => Promise<void>",
           "eraseAuthSubject": "(user: string) => Promise<void>",
           "syncAuthUsers": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
@@ -2592,7 +2592,8 @@
         "shape": {
           "amount": "number",
           "transferId": "string | undefined",
-          "known": "boolean"
+          "known": "boolean",
+          "busy": "boolean | undefined"
         }
       },
       "StockLedger (src/engine/workspace-room.ts)": {
