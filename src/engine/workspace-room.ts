@@ -398,8 +398,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
   private preparedWaiters: Array<() => void> = [];
   /** Ordinary writes in progress; a transaction waits for them before it prepares. */
   private activeWrites = 0;
-  /** Transactions this shard is deciding right now. */
-  private readonly deciding = new Set<string>();
+  /** Transactions this shard is deciding right now, with how many attempts of each are running. */
+  private readonly deciding = new Map<string, number>();
   private readonly prepareTimeoutMs: number;
   private readonly stockSettleMs: number;
   /** Committed writes by second, for the write rate an automatic split goes by. */
@@ -3108,7 +3108,19 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (committed) return { ok: true, result: { ...(JSON.parse(committed.result ?? "{}") as TxPartResult), applied: 0, deduped: true } };
     const aborted = { ok: false, status: 503, error: { code: "transaction_aborted", message: "A shard stopped waiting for this attempt and it was aborted; nothing was written. Send the transaction again." } } as const;
     if (known.some((row) => row.outcome === "aborted")) return aborted;
-    this.deciding.add(part.txId);
+    // While this runs, a prepared shard that asks hears "pending"; every way
+    // out, a refusal, a timeout or a throw included, ends that.
+    this.deciding.set(part.txId, (this.deciding.get(part.txId) ?? 0) + 1);
+    try {
+      return await this.decide(sql, part, aborted);
+    } finally {
+      const left = (this.deciding.get(part.txId) ?? 1) - 1;
+      if (left > 0) this.deciding.set(part.txId, left);
+      else this.deciding.delete(part.txId);
+    }
+  }
+
+  private async decide(sql: ReturnType<typeof durableObjectSqlExecutor>, part: TxPart, aborted: TxVote): Promise<TxVote> {
     stampHolds(part.envelope);
     let result: TxResult;
     for (let round = 0; ; round += 1) {
@@ -3128,7 +3140,6 @@ export class WorkspaceRoom extends DurableObject<Env> {
     } catch (error) {
       if (budget !== null) releaseWriteBudget(sql, budget);
       if (!(error instanceof StockError) || round >= STOCK_BORROW_ATTEMPTS) {
-        this.deciding.delete(part.txId);
         if (entered) { this.leaveWrite(); entered = false; }
         return this.txRefusal(error);
       }
@@ -3138,9 +3149,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
     }
     if (short === null) break;
     // Short of a t.stock() quantity: borrow, outside the write, and decide again.
-    if (!(await this.borrowStock(short.stock))) { this.deciding.delete(part.txId); return this.txRefusal(short); }
+    if (!(await this.borrowStock(short.stock))) return this.txRefusal(short);
     }
-    this.deciding.delete(part.txId);
     const holdsEnd = stampHolds(part.envelope);
     if (holdsEnd !== null) await this.ensureAlarmBy(holdsEnd);
     await this.afterWrite(sql, part.envelope, result!);
