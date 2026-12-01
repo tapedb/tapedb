@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.5 - 2026-12-01
 
 From the 0.6.4 drill on Cloudflare, which passed but had 840 buyers refused with `shard_splitting`, splits holding writes up to 2 s, and hold p99 at 6.7 s:
 
