@@ -286,7 +286,26 @@ those two (reports in `bench/results/onsale-cloud-2026-12-01-*.json`):
 | 0.6.6 | 0.4 to 2.6 s | 211 ms / 11.7 s / 91 s | 0 | Notices sent without waiting. Hold p99 back down from 29 s, still above 0.6.3's. 99,457 seats sold: the rest were refused as sold out. Telemetry: about 120 `stockGive` calls a second late in the sale, almost none finding a seat, from shards whose 5 s "sold out" memory ran out. |
 
 0.6.7 remembers "sold out" for 30 s, which every seat-returned notice
-clears, and makes a transfer delivered late send one too. Inside the fence the flush (0.2 to 0.9 s) and the directory
+clears, and makes a transfer delivered late send one too.
+
+**The stock traffic, measured the same way on every version.**
+`bench/onsale/stock-sim.test.ts` runs the real engine and Worker on 8 shards
+in one process: 2,000 seats in 40 sections, 5,000 buyers, 100 at once, holds
+of 1 s, 60% pay. It counts what does not depend on the machine. Mean of
+seeds 1 to 3, 2026-12-01:
+
+| Version | Calls between shards | Asks that found nothing | Refused while seats were free |
+| --- | --- | --- | --- |
+| 0.6.3 | 31,372 | 27,460 | 486 |
+| 0.6.7 | 24,605 | 15,370 | 464 |
+| 0.6.7, asking one shard at a time (unreleased) | 15,841 | 10,309 | 428 |
+
+"Refused while seats were free" counts a sold-out answer when, read right
+after it, the section had that many seats on some shard, not held and not in
+flight; part of it is seats that came back just after the answer. A variant
+that remembered which shards had none and asked only the others cut calls
+to 16,800 but refused 900 to 1,800 buyers with seats free, so it was not
+kept. Inside the fence the flush (0.2 to 0.9 s) and the directory
 store (0.2 to 0.7 s) are what is left, against the aim of 100 ms.
 
 The first run, on 0.6.2 with no split before the sale, failed: one shard

@@ -3014,13 +3014,30 @@ export class WorkspaceRoom extends DurableObject<Env> {
         }
       };
       // The shard that gave last time is the likeliest to have more: it is
-      // asked alone first. The rest are asked at once, not one after another,
-      // so a quantity nearly sold out on many shards costs one round, not one
-      // per shard; what they give beyond the need stays here for later sales.
+      // asked first. What a shard gives beyond the need stays here for later
+      // sales.
       const last = this.stockGivers.get(key);
       if (last !== undefined && peers.includes(last)) await take([await ask(last, need.short)]);
+      // In a different order on each shard, so they do not all ask the same one first.
       const rest = peers.filter((shard) => shard !== last);
-      if (need.short > 0 ? got < need.short : !known) await take(await Promise.all(rest.map((shard) => ask(shard, Math.max(need.short - got, 0)))));
+      for (let i = rest.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [rest[i], rest[j]] = [rest[j]!, rest[i]!];
+      }
+      // The rest one at a time, stopping once there is enough: asked all at
+      // once, every shard gets a call on every sweep, and near a sell-out
+      // those calls queue behind the buyers on shards that have nothing.
+      if (need.short > 0) {
+        for (const shard of rest) {
+          if (got >= need.short) break;
+          await take([await ask(shard, need.short - got)]);
+        }
+      } else if (!known) {
+        for (const shard of rest) {
+          await ask(shard, 0);
+          if (known) break;
+        }
+      }
       // An increment on a shard with no pool yet: the row exists somewhere, so open one.
       if (need.short === 0 && known) return (await this.stockAccept({ namespace: need.namespace, id: need.id, field: need.field, amount: 0, transferId: `open:${crypto.randomUUID()}` }));
       // Remembered as gone everywhere only when every shard could look.
