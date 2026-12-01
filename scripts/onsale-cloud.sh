@@ -17,11 +17,17 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-WORK="${ONSALE_DIR:-$HOME/tapedb-onsale}"
-NAME="${ONSALE_NAME:-tapedb-onsale}"
+# ONSALE_KEYED=1: the schema an app would write for an on-sale on many shards
+# (bench/onsale/tapedb.keyed.schema.ts: orders partitioned by section, holds
+# keyed by section), in a project and Worker of its own.
+SCHEMA="tapedb.schema.ts"
+if [ "${ONSALE_KEYED:-}" = "1" ]; then SCHEMA="tapedb.keyed.schema.ts"; fi
+WORK="${ONSALE_DIR:-$HOME/tapedb-onsale${ONSALE_KEYED:+-keyed}}"
+NAME="${ONSALE_NAME:-tapedb-onsale${ONSALE_KEYED:+-keyed}}"
 ARGS="${ONSALE_ARGS:---sections 500 --seats 200 --buyers 250000 --minutes 10 --concurrency 2000 --presplit 8 --splits 6}"
 # ONSALE_COLOCATE=1: each order on its section's shard, so no hold borrows seats (scripts/onsale.mjs --colocate).
 if [ "${ONSALE_COLOCATE:-}" = "1" ]; then ARGS="$ARGS --colocate"; fi
+if [ "${ONSALE_KEYED:-}" = "1" ]; then ARGS="$ARGS --keyed"; fi
 # Signing in to Cloudflare needs the terminal, so it comes before the log.
 if ! npx -y wrangler whoami 2>/dev/null | grep -q "associated with"; then npx -y wrangler login; fi
 
@@ -36,7 +42,7 @@ if [ ! -f "$WORK/wrangler.jsonc" ]; then
   echo "== making the project"
   mkdir -p "$WORK"
   # The drill's schema first: init keeps it and makes the first migration from it.
-  cp "$REPO/bench/onsale/tapedb.schema.ts" "$WORK/tapedb.schema.ts"
+  cp "$REPO/bench/onsale/$SCHEMA" "$WORK/tapedb.schema.ts"
   npx -y -p @tapedb/tapedb@latest tapedb init --dir "$WORK" --name "$NAME" --local --yes --no-start
 fi
 cd "$WORK"

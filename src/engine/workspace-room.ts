@@ -148,7 +148,7 @@ import {
 } from "./rate-limits";
 import { durableObjectSqlExecutor, profiledSqlExecutor, type SqlRow, type SqlValue, type SqlExecutor } from "./tx-sql";
 import { RowMovedError, StockError, TxError, type StockNeed, type TxErrorCode, type TxResult } from "./tx-types";
-import { stockHere, stockPoolId } from "./tx-apply";
+import { holdIdOf, stockHere, stockPoolId } from "./tx-apply";
 import { acceptVerifiedSocket } from "./ws-handshake";
 import { offeredProtocols, SOCKET_PROTOCOL } from "../socket-protocol";
 import {
@@ -3181,12 +3181,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (pools === undefined || this.recovering || this.erased) return;
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     for (let round = 0; round < 20; round += 1) {
-      const due = sql.all<{ model: string; row: string; field: string; hold: string }>(
+      const due = sql.all<{ id: string; model: string; row: string; field: string }>(
         // Not a hold a split has handed to another shard: that shard ends it.
-        `SELECT model, "row", field, hold FROM "${pools.table}" WHERE hold IS NOT NULL AND until <= ? AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?) ORDER BY until LIMIT 100`, Date.now(), pools.table
+        `SELECT "id", model, "row", field FROM "${pools.table}" WHERE hold IS NOT NULL AND until <= ? AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?) ORDER BY until LIMIT 100`, Date.now(), pools.table
       );
       if (due.length === 0) break;
-      const release = (hold: (typeof due)[number]) => ({ op: "adjust", namespace: hold.model, id: hold.row, field: hold.field, by: 0, hold: { id: hold.hold, action: "release" } });
+      // The hold's id is in its row's id; the `hold` column is where it is placed (its key).
+      const release = (hold: (typeof due)[number]) => ({ op: "adjust", namespace: hold.model, id: hold.row, field: hold.field, by: 0, hold: { id: holdIdOf(hold.id, hold.model, hold.row, hold.field), action: "release" } });
       // A quantity this brings back from none: the other shards hear of it.
       const refills = this.stockRefills(sql, { ops: due.map(release) });
       try {

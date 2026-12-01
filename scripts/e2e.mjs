@@ -658,7 +658,8 @@ async function onsaleDrill() {
   const dir = join(project, "onsale");
   mkdirSync(dir, { recursive: true });
   run(process.execPath, [cli, "init", "--dir", dir, "--no-install", "--no-start"], { cwd: project });
-  writeFileSync(join(dir, "tapedb.schema.ts"), readFileSync(join(root, "bench/onsale/tapedb.schema.ts"), "utf8"));
+  // ONSALE_KEYED=1: orders partitioned by section, holds keyed by section.
+  writeFileSync(join(dir, "tapedb.schema.ts"), readFileSync(join(root, `bench/onsale/${process.env.ONSALE_KEYED === "1" ? "tapedb.keyed.schema.ts" : "tapedb.schema.ts"}`), "utf8"));
   run(process.execPath, [cli, "migrate", "dev", "--dir", dir, "--name", "onsale", "--accept-data-loss"], { cwd: project });
   const port = await freePort();
   const log = [];
@@ -678,6 +679,7 @@ async function onsaleDrill() {
       buyers: Number(process.env.ONSALE_BUYERS ?? 3_000), minutes: Number(process.env.ONSALE_MINUTES ?? 1),
       concurrency: Number(process.env.ONSALE_CONCURRENCY ?? 200), hold: 8, pay: 0.6, splits: 2,
       colocate: process.env.ONSALE_COLOCATE === "1",
+      keyed: process.env.ONSALE_KEYED === "1",
       log: (line) => lines.push(line),
     });
     console.log(`  drill: on-sale on workerd: ${report.seats} seats, ${report.buyers} buyers in ${report.buyingSeconds} s, ${report.counts.held} holds (hold p50 ${report.hold.p50} ms, p99 ${report.hold.p99} ms), ${report.counts.seatsSold} seats sold, ${report.counts.expiredBeforePay} paid too late, ${report.splits.filter((split) => split.ok).length} splits under load, ${report.shards} shards; every seat accounted for`);

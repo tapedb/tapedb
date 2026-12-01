@@ -55,15 +55,16 @@ function splitAdjusts(model: ModelInfo, rowId: string, data: Record<string, unkn
   const adjusts: TxOp[] = [];
   for (const [key, value] of Object.entries(data)) {
     const counted = model.scalars[key]?.kind === "number" && typeof value === "object" && value !== null && !Array.isArray(value)
-      ? (value as { increment?: unknown; decrement?: unknown; min?: unknown; max?: unknown; hold?: unknown; confirm?: unknown; release?: unknown })
+      ? (value as { increment?: unknown; decrement?: unknown; min?: unknown; max?: unknown; hold?: unknown; confirm?: unknown; release?: unknown; key?: unknown })
       : null;
     if (counted !== null && (counted.confirm !== undefined || counted.release !== undefined)) {
       if (!model.scalars[key]?.stock) throw new Error(`"${model.key}.update": ${key} is not a stock field: only a t.stock() field has holds.`);
       const action = counted.confirm !== undefined ? "confirm" : "release";
       const hold = counted.confirm ?? counted.release;
-      if ((counted.confirm !== undefined && counted.release !== undefined) || Object.keys(counted).length !== 1) throw new Error(`"${model.key}.update": ${key}.${action} stands alone.`);
+      if ((counted.confirm !== undefined && counted.release !== undefined) || Object.keys(counted).some((name) => name !== action && name !== "key")) throw new Error(`"${model.key}.update": ${key}.${action} stands alone, with the hold's key if it has one.`);
       if (typeof hold !== "string" || hold.length === 0) throw new Error(`"${model.key}.update": ${key}.${action} is the hold's id.`);
-      adjusts.push({ op: "adjust", namespace: model.key, id: rowId, field: key, by: 0, hold: { id: hold, action } });
+      if (counted.key !== undefined && (typeof counted.key !== "string" || counted.key.length === 0)) throw new Error(`"${model.key}.update": ${key}.key is the key the hold was placed with.`);
+      adjusts.push({ op: "adjust", namespace: model.key, id: rowId, field: key, by: 0, hold: { id: hold, ...(counted.key === undefined ? {} : { key: counted.key as string }), action } });
       continue;
     }
     if (counted === null || (counted.increment === undefined && counted.decrement === undefined)) {
@@ -78,12 +79,13 @@ function splitAdjusts(model: ModelInfo, rowId: string, data: Record<string, unkn
     for (const bound of ["min", "max"] as const) {
       if (counted[bound] !== undefined && (typeof counted[bound] !== "number" || !Number.isFinite(counted[bound] as number))) throw new Error(`"${model.key}.update": ${key}.${bound} must be a number.`);
     }
-    let hold: { id: string; seconds: number } | undefined;
+    let hold: { id: string; key?: string; seconds: number } | undefined;
     if (counted.hold !== undefined) {
-      const asked = counted.hold as { id?: unknown; for?: unknown } | null;
+      const asked = counted.hold as { id?: unknown; for?: unknown; key?: unknown } | null;
       if (!model.scalars[key]?.stock || counted.decrement === undefined) throw new Error(`"${model.key}.update": ${key}.hold goes with a decrement of a t.stock() field.`);
       if (asked === null || typeof asked !== "object" || typeof asked.id !== "string" || asked.id.length === 0) throw new Error(`"${model.key}.update": ${key}.hold is { id, for }.`);
-      hold = { id: asked.id, seconds: Math.round(holdSeconds(asked.for, `"${model.key}.update": ${key}.hold.for`)) };
+      if (asked.key !== undefined && (typeof asked.key !== "string" || asked.key.length === 0)) throw new Error(`"${model.key}.update": ${key}.hold.key is a partition key to place the hold with.`);
+      hold = { id: asked.id, ...(asked.key === undefined ? {} : { key: asked.key as string }), seconds: Math.round(holdSeconds(asked.for, `"${model.key}.update": ${key}.hold.for`)) };
     }
     adjusts.push({
       op: "adjust", namespace: model.key, id: rowId, field: key,

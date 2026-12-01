@@ -418,12 +418,17 @@ export type NumberAdjust =
  * A change to a `t.stock()` field: `increment`, `decrement`, a decrement
  * held for a while (`hold: { id, for: "5m" }`), or ending a hold by its id
  * (`confirm` keeps the units taken, `release` gives them back).
+ *
+ * `key` places the hold with the rows of that partition key instead of by
+ * its id: keyed by the row it takes from (a section), it lives with that
+ * row's units and never asks another shard for them. Ending it takes the
+ * same key.
  */
 export type StockChange =
   | { increment: number; decrement?: never }
-  | { decrement: number; increment?: never; hold?: { id: string; for: number | string } }
-  | { confirm: string }
-  | { release: string };
+  | { decrement: number; increment?: never; hold?: { id: string; for: number | string; key?: string } }
+  | { confirm: string; key?: string }
+  | { release: string; key?: string };
 
 export type UpdateData<F, M extends Models = Models> = {
   [K in ScalarKeys<F>]?: F[K] extends StockField ? StockChange : InputOf<F[K]> | (F[K] extends Field<"number", boolean, boolean> ? (F[K] extends { personalSubject: string } ? never : NumberAdjust) : never);

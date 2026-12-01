@@ -8,7 +8,7 @@
  *   node scripts/onsale.mjs --url <tapedb url> [--secret <claim secret>]
  *     [--workspace <uuid>] [--sections 500] [--seats 200] [--buyers 250000]
  *     [--minutes 10] [--concurrency 2000] [--hold 60] [--pay 0.6]
- *     [--splits 6] [--presplit 0] [--colocate] [--out <file>]
+ *     [--splits 6] [--presplit 0] [--colocate] [--keyed] [--out <file>]
  *
  * Without --secret it asks the dev server for claims (`tapedb dev`). The
  * deployment must use bench/onsale/tapedb.schema.ts. Also importable:
@@ -76,6 +76,10 @@ export async function runOnsale(options) {
   // Each order's id picked so the order, and the hold placed by its id, land
   // on the shard of its section: no hold borrows seats from another shard.
   const colocate = options.colocate === true;
+  // The schema an app would write (bench/onsale/tapedb.keyed.schema.ts):
+  // orders partitioned by section, each hold keyed by its section.
+  const keyed = options.keyed === true;
+  const placed = (section) => (keyed ? { key: section } : {});
   const log = options.log ?? ((line) => console.log(line));
   const engine = `${url}/engine/workspaces/${workspace}`;
 
@@ -168,8 +172,8 @@ export async function runOnsale(options) {
       }
       const at = Date.now();
       const held = await transact([
-        { op: "insert", namespace: "order", id: orderId, values: { buyer: `buyer-${index}`, section, quantity, status: "held", at } },
-        { op: "adjust", namespace: "section", id: section, field: "seats", by: -quantity, hold: { id: orderId, seconds: holdSeconds } },
+        { op: "insert", namespace: "order", id: orderId, ...placed(section), values: { buyer: `buyer-${index}`, section, quantity, status: "held", at } },
+        { op: "adjust", namespace: "section", id: section, field: "seats", by: -quantity, hold: { id: orderId, seconds: holdSeconds, ...placed(section) } },
       ]);
       if (held.ok) {
         holdLatency.push(Date.now() - at);
@@ -181,8 +185,8 @@ export async function runOnsale(options) {
         await sleep(late ? holdSeconds * 1000 + 3_000 + Math.random() * 2_000 : Math.random() * holdSeconds * 500);
         const payAt = Date.now();
         const pay = await transact([
-          { op: "patch", namespace: "order", id: orderId, values: { status: "paid" } },
-          { op: "adjust", namespace: "section", id: section, field: "seats", by: 0, hold: { id: orderId, action: "confirm" } },
+          { op: "patch", namespace: "order", id: orderId, ...placed(section), values: { status: "paid" } },
+          { op: "adjust", namespace: "section", id: section, field: "seats", by: 0, hold: { id: orderId, action: "confirm", ...placed(section) } },
         ]);
         if (pay.ok) {
           payLatency.push(Date.now() - payAt);
@@ -318,6 +322,7 @@ export async function runOnsale(options) {
     holdsPerSecond: Math.round(counts.held / (buyingMs / 1000)),
     presplit,
     colocate,
+    keyed,
     splits: splitResults,
     shards: (await (await fetch(`${engine}/shards`, { headers: { authorization: `Bearer ${ownerToken}` } })).json().catch(() => null))?.ranges?.length ?? null,
     passed: problems.length === 0,
@@ -365,7 +370,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const number = (name, fallback) => (flag(name) === undefined ? fallback : Number(flag(name)));
   const url = flag("url");
   if (!url) {
-    console.error("usage: node scripts/onsale.mjs --url <tapedb url> [--secret <claim secret>] [--sections 500] [--seats 200] [--buyers 250000] [--minutes 10] [--concurrency 2000] [--hold 60] [--pay 0.6] [--splits 6] [--presplit 0] [--colocate]");
+    console.error("usage: node scripts/onsale.mjs --url <tapedb url> [--secret <claim secret>] [--sections 500] [--seats 200] [--buyers 250000] [--minutes 10] [--concurrency 2000] [--hold 60] [--pay 0.6] [--splits 6] [--presplit 0] [--colocate] [--keyed]");
     process.exit(2);
   }
   const options = {
@@ -374,6 +379,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     minutes: number("minutes", 10), concurrency: number("concurrency", 2_000), hold: number("hold", 60),
     pay: number("pay", 0.6), splits: number("splits", 6), presplit: number("presplit", 0),
     colocate: args.includes("--colocate"),
+    keyed: args.includes("--keyed"),
   };
   const out = flag("out", join(dirname(fileURLToPath(import.meta.url)), "..", "bench", "results", `onsale-${new Date().toISOString().replace(/[:.]/g, "-")}.json`));
   let report;

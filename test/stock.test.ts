@@ -547,6 +547,57 @@ describe("holds on t.stock()", () => {
     expect(await h.left(event)).toEqual({ left: 10, moving: 0, held: 0 });
   });
 
+  test("a hold keyed by its row lives with the row, takes its units without asking another shard, and ends with the same key", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "keyed");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 5 } }]);
+    const calls: string[] = [];
+    h.hooks.rpc = (_shard, method) => { if (method.startsWith("stock")) calls.push(method); };
+    // The order is on shard 2, its hold on the event's shard 0: two shards, no borrowing.
+    const order = idOn(2, "keyed-order");
+    const keyed = { op: "adjust", namespace: "event", id: event, field: "seats", by: -2, hold: { id: order, key: event, seconds: 600 } };
+    expect((await h.transact([{ op: "insert", namespace: "order", id: order, values: { buyer: "u", eventId: event } }, keyed])).status).toBe(200);
+    expect(calls.filter((call) => call === "stockGive")).toEqual([]);
+    expect(h.rooms.get(shardName(WS, 0))!.db.query("SELECT amount, hold FROM tapedb_stock WHERE id = ?").get(`hold:event:${event}:seats:${order}`)).toEqual({ amount: 2, hold: event });
+    expect(await h.left(event)).toEqual({ left: 3, moving: 0, held: 2 });
+    // Without the key the confirm goes where the order's id names: no hold there.
+    expect((await h.transact([end(event, order, "confirm")])).code).toBe("hold_not_found");
+    expect((await h.transact([{ op: "adjust", namespace: "event", id: event, field: "seats", by: 0, hold: { id: order, key: event, action: "confirm" } }])).status).toBe(200);
+    expect(await h.left(event)).toEqual({ left: 3, moving: 0, held: 0 });
+  });
+
+  test("a keyed hold that runs out gives its units back", async () => {
+    const h = await harness(four);
+    const event = idOn(1, "keyed-expiry");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 4 } }]);
+    const order = idOn(3, "keyed-expiry-order");
+    expect((await h.transact([{ op: "adjust", namespace: "event", id: event, field: "seats", by: -4, hold: { id: order, key: event, seconds: 1 } }])).status).toBe(200);
+    expect(await h.left(event)).toEqual({ left: 0, moving: 0, held: 4 });
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await h.rooms.get(shardName(WS, 1))!.room.alarm();
+    expect(await h.left(event)).toEqual({ left: 4, moving: 0, held: 0 });
+  });
+
+  test("a split moves a keyed hold with its key, and it ends on the shard it moved to", async () => {
+    const two: ShardDirectory = { workspaceId: WS, epoch: 1, ranges: [{ from: 0, shard: shardName(WS, 0) }, { from: HASH_SPACE / 2, shard: shardName(WS, 1) }] };
+    const h = await harness(two);
+    const within = (label: string, from: number, to: number) => {
+      for (let n = 0; ; n += 1) if (hashKey(`${label}-${n}`) >= from && hashKey(`${label}-${n}`) < to) return `${label}-${n}`;
+    };
+    const quarter = HASH_SPACE / 4;
+    // The event moves in the split; the order's id hashes to the half that stays.
+    const event = within("show", quarter, quarter * 2);
+    const order = within("order", 0, quarter);
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 10 } }]);
+    expect((await h.transact([{ op: "adjust", namespace: "event", id: event, field: "seats", by: -4, hold: { id: order, key: event, seconds: 600 } }])).status).toBe(200);
+    expect((await h.split({ at: quarter })).ok).toBe(true);
+    const moved = shardName(WS, 2);
+    expect(h.rooms.get(moved)!.db.query("SELECT amount FROM tapedb_stock WHERE hold = ?").get(event)).toEqual({ amount: 4 });
+    expect(await h.left(event)).toEqual({ left: 6, moving: 0, held: 4 });
+    expect((await h.transact([{ op: "adjust", namespace: "event", id: event, field: "seats", by: 0, hold: { id: order, key: event, action: "release" } }])).status).toBe(200);
+    expect(await h.left(event)).toEqual({ left: 10, moving: 0, held: 0 });
+  });
+
   test("a hold a split moved ends once: the old shard's copy, hidden until it is deleted, is not released there too", async () => {
     const two: ShardDirectory = { workspaceId: WS, epoch: 1, ranges: [{ from: 0, shard: shardName(WS, 0) }, { from: HASH_SPACE / 2, shard: shardName(WS, 1) }] };
     const h = await harness(two);
@@ -596,5 +647,10 @@ describe("t.stock() from the client", () => {
     expect(held.ops).toEqual([{ op: "adjust", namespace: "event", id: "show", field: "seats", hold: { id: "o1", seconds: 300 }, by: -2 }]);
     expect((plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { confirm: "o1" } } }) as { ops: unknown[] }).ops).toEqual([{ op: "adjust", namespace: "event", id: "show", field: "seats", by: 0, hold: { id: "o1", action: "confirm" } }]);
     expect(() => plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { decrement: 1, hold: { id: "o1", for: "3d" } } } })).toThrow("seconds");
+    // Placed with the event's rows by a key, and ended with the same key.
+    const keyed = plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { decrement: 2, hold: { id: "o1", for: "5m", key: "show" } } } }) as { ops: unknown[] };
+    expect(keyed.ops).toEqual([{ op: "adjust", namespace: "event", id: "show", field: "seats", hold: { id: "o1", key: "show", seconds: 300 }, by: -2 }]);
+    expect((plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { release: "o1", key: "show" } } }) as { ops: unknown[] }).ops).toEqual([{ op: "adjust", namespace: "event", id: "show", field: "seats", by: 0, hold: { id: "o1", key: "show", action: "release" } }]);
+    expect(() => plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { confirm: "o1", decrement: 1 } } as never })).toThrow("stands alone");
   });
 });

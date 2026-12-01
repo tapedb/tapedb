@@ -2565,7 +2565,7 @@
       },
       "StockChange (src/model/schema.ts)": {
         "kind": "type",
-        "shape": "| { increment: number; decrement?: never } | { decrement: number; increment?: never; hold?: { id: string; for: number | string } } | { confirm: string } | { release: string }"
+        "shape": "| { increment: number; decrement?: never } | { decrement: number; increment?: never; hold?: { id: string; for: number | string; key?: string } } | { confirm: string; key?: string } | { release: string; key?: string }"
       },
       "StockField (src/model/fields.ts)": {
         "kind": "class",
@@ -2643,7 +2643,7 @@
           "by": "number",
           "min": "number | undefined",
           "max": "number | undefined",
-          "hold": "{ id: string; seconds?: number; until?: number; action?: \"confirm\" | \"release\"; } | undefined",
+          "hold": "{ id: string; key?: string; seconds?: number; until?: number; action?: \"confirm\" | \"release\"; } | undefined",
           "namespace": "string",
           "id": "string",
           "key": "string | undefined",

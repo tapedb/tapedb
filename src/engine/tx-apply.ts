@@ -143,6 +143,11 @@ export function stockHoldId(model: string, row: string, field: string, hold: str
   return `hold:${model}:${row}:${field}:${hold}`;
 }
 
+/** A hold's id, from its row's id and the row's model, row and field. */
+export function holdIdOf(rowId: string, model: string, row: string, field: string): string {
+  return rowId.slice(`hold:${model}:${row}:${field}:`.length);
+}
+
 /**
  * Confirms or releases a hold on this shard. Confirmed, its units are gone
  * for good; released, they go back to this shard's part, the row's column
@@ -210,10 +215,12 @@ function applyStock(context: ApplyContext, op: ValidatedAdjustOp): number {
     applyOp(context, { kind: "patch", namespace: "$stock", id: stockPoolId(namespace.apiName, op.id, op.field), values: { amount: here.row === null ? next : 0 } });
     if (here.row === null) applied += 1;
   }
-  // Held: the units leave this shard's part and wait in the hold's own row,
-  // which a split moves with the hold's id (split.ts), until it ends.
+  // Held: the units leave this shard's part and wait in the hold's own row
+  // until it ends. The `hold` column is what places it: its key when it was
+  // given one, its id otherwise. The Worker routes by the same (route-tx.ts),
+  // and a split moves the row by it (split.ts).
   if (holdRow !== null) {
-    applyOp(context, { kind: "insert", namespace: "$stock", id: holdRow, values: { model: namespace.apiName, row: op.id, field: op.field, amount: -op.by, hold: op.hold!.id, until: op.hold!.until! } });
+    applyOp(context, { kind: "insert", namespace: "$stock", id: holdRow, values: { model: namespace.apiName, row: op.id, field: op.field, amount: -op.by, hold: op.hold!.key ?? op.hold!.id, until: op.hold!.until! } });
   }
   return applied;
 }
