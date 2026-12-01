@@ -8,7 +8,7 @@
  *   node scripts/onsale.mjs --url <tapedb url> [--secret <claim secret>]
  *     [--workspace <uuid>] [--sections 500] [--seats 200] [--buyers 250000]
  *     [--minutes 10] [--concurrency 2000] [--hold 60] [--pay 0.6]
- *     [--splits 6] [--out <file>]
+ *     [--splits 6] [--presplit 0] [--colocate] [--out <file>]
  *
  * Without --secret it asks the dev server for claims (`tapedb dev`). The
  * deployment must use bench/onsale/tapedb.schema.ts. Also importable:
@@ -73,6 +73,9 @@ export async function runOnsale(options) {
   const splits = options.splits ?? 6;
   // Splits before the first buyer, as an operator does for an on-sale they know is coming.
   const presplit = options.presplit ?? 0;
+  // Each order's id picked so the order, and the hold placed by its id, land
+  // on the shard of its section: no hold borrows seats from another shard.
+  const colocate = options.colocate === true;
   const log = options.log ?? ((line) => console.log(line));
   const engine = `${url}/engine/workspaces/${workspace}`;
 
@@ -148,11 +151,21 @@ export async function runOnsale(options) {
   let running = 0;
   let maxRunning = 0;
 
+  // The directory, for --colocate: read again every few seconds, as splits change it.
+  let directory = null;
+  const readDirectory = async () => { directory = (await (await fetch(`${engine}/shards`, { headers: { authorization: `Bearer ${ownerToken}` } })).json().catch(() => null)) ?? directory; };
+  if (colocate) await readDirectory();
+  const directoryTimer = colocate ? setInterval(() => { readDirectory().catch(() => undefined); }, 5_000) : null;
+
   const buyer = async (index) => {
     const quantity = 1 + Math.floor(Math.random() * 4);
-    const orderId = `ord-${index}-${randomUUID().slice(0, 8)}`;
+    let orderId = `ord-${index}-${randomUUID().slice(0, 8)}`;
     for (let tries = 0; tries < 3; tries += 1) {
       const section = sectionIds[pick()];
+      if (colocate && directory?.ranges) {
+        const home = shardForKey(directory, section);
+        do orderId = `ord-${index}-${randomUUID().slice(0, 8)}`; while (shardForKey(directory, orderId) !== home);
+      }
       const at = Date.now();
       const held = await transact([
         { op: "insert", namespace: "order", id: orderId, values: { buyer: `buyer-${index}`, section, quantity, status: "held", at } },
@@ -230,6 +243,7 @@ export async function runOnsale(options) {
   }
   await Promise.all(tasks);
   await splitter;
+  if (directoryTimer) clearInterval(directoryTimer);
   const buyingMs = Date.now() - started;
 
   // ---- The check -----------------------------------------------------------
@@ -303,6 +317,7 @@ export async function runOnsale(options) {
     pay: stats(payLatency),
     holdsPerSecond: Math.round(counts.held / (buyingMs / 1000)),
     presplit,
+    colocate,
     splits: splitResults,
     shards: (await (await fetch(`${engine}/shards`, { headers: { authorization: `Bearer ${ownerToken}` } })).json().catch(() => null))?.ranges?.length ?? null,
     passed: problems.length === 0,
@@ -311,6 +326,34 @@ export async function runOnsale(options) {
   log(`onsale: ${report.passed ? "passed" : "FAILED"}: ${counts.held} holds (${report.holdsPerSecond}/s), ${counts.paid} paid, ${soldTotal} seats sold, ${counts.expiredBeforePay} paid too late, ${counts.walkedAway} walked away, ${counts.soldOut} sold-out answers, ${counts.failed} failed; hold p50 ${report.hold.p50} ms p99 ${report.hold.p99} ms; ${splitCount} splits; ${report.shards} shards`);
   if (!report.passed) throw Object.assign(new Error(`On-sale drill failed:\n  ${report.problems.join("\n  ")}`), { report });
   return report;
+}
+
+/** The engine's shard hash (src/shards/directory.ts), for --colocate. */
+function hashKey(key) {
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(key)) {
+    hash ^= byte;
+    hash = Math.imul(hash, 0x01000193);
+  }
+  hash ^= hash >>> 16;
+  hash = Math.imul(hash, 0x85ebca6b);
+  hash ^= hash >>> 13;
+  hash = Math.imul(hash, 0xc2b2ae35);
+  hash ^= hash >>> 16;
+  return hash >>> 0;
+}
+
+function shardForKey(directory, key) {
+  const { ranges } = directory;
+  const hash = hashKey(key);
+  let low = 0;
+  let high = ranges.length - 1;
+  while (low < high) {
+    const middle = (low + high + 1) >>> 1;
+    if (ranges[middle].from <= hash) low = middle;
+    else high = middle - 1;
+  }
+  return ranges[low].shard;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
@@ -322,7 +365,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const number = (name, fallback) => (flag(name) === undefined ? fallback : Number(flag(name)));
   const url = flag("url");
   if (!url) {
-    console.error("usage: node scripts/onsale.mjs --url <tapedb url> [--secret <claim secret>] [--sections 500] [--seats 200] [--buyers 250000] [--minutes 10] [--concurrency 2000] [--hold 60] [--pay 0.6] [--splits 6] [--presplit 0]");
+    console.error("usage: node scripts/onsale.mjs --url <tapedb url> [--secret <claim secret>] [--sections 500] [--seats 200] [--buyers 250000] [--minutes 10] [--concurrency 2000] [--hold 60] [--pay 0.6] [--splits 6] [--presplit 0] [--colocate]");
     process.exit(2);
   }
   const options = {
@@ -330,6 +373,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     sections: number("sections", 500), seats: number("seats", 200), buyers: number("buyers", 250_000),
     minutes: number("minutes", 10), concurrency: number("concurrency", 2_000), hold: number("hold", 60),
     pay: number("pay", 0.6), splits: number("splits", 6), presplit: number("presplit", 0),
+    colocate: args.includes("--colocate"),
   };
   const out = flag("out", join(dirname(fileURLToPath(import.meta.url)), "..", "bench", "results", `onsale-${new Date().toISOString().replace(/[:.]/g, "-")}.json`));
   let report;
