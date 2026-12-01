@@ -199,6 +199,49 @@ describe("a transaction across shards", () => {
     expect(await last.room.txDecide({ ...part(3, idOn(3, "l")), attempt: "attempt-2" })).toMatchObject({ ok: true });
   });
 
+  test("a new attempt that finds an earlier one still prepared asks its decider first, and loses no committed part", async () => {
+    const h = await harness();
+    const claim: RoleClaim = { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER, iat: 0, exp: Math.floor(Date.now() / 1000) + 600 };
+    const part = (attempt: string, decider: number, id: string): TxPart => ({
+      txId: "twice", attempt, decider: shards[decider]!, claim, epoch: 1,
+      envelope: { txId: "t", clientTxId: "twice", ops: [h.insert(id)] },
+    });
+    const held = h.open(shards[0]!); await held.context.ready;
+    const decider = h.open(shards[3]!); await decider.context.ready;
+    await h.open(shards[2]!).context.ready;
+    // Attempt 1 is prepared on shard 0 and committed by shard 3; the commit never reaches shard 0.
+    expect(await held.room.txPrepare(part("attempt-1", 3, idOn(0, "a")))).toEqual({ ok: true });
+    expect(await decider.room.txDecide(part("attempt-1", 3, idOn(3, "a")))).toMatchObject({ ok: true });
+    // The client, never told, sends it again: attempt 2, decided elsewhere, which then aborts.
+    expect(await held.room.txPrepare(part("attempt-2", 2, idOn(0, "a")))).toEqual({ ok: true });
+    await held.room.txAbort("twice", "attempt-2");
+    await h.settle(shards[0]!);
+    // Shard 0's part of the committed attempt is there, and nothing is left held.
+    expect(h.all()).toEqual([idOn(0, "a"), idOn(3, "a")].sort());
+    expect(h.prepared(shards[0]!)).toBe(0);
+  });
+
+  test("a new attempt whose earlier one was never decided takes the part over with its own decider", async () => {
+    const h = await harness();
+    const claim: RoleClaim = { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER, iat: 0, exp: Math.floor(Date.now() / 1000) + 600 };
+    const part = (attempt: string, decider: number, id: string): TxPart => ({
+      txId: "moved-on", attempt, decider: shards[decider]!, claim, epoch: 1,
+      envelope: { txId: "t", clientTxId: "moved-on", ops: [h.insert(id)] },
+    });
+    const held = h.open(shards[0]!); await held.context.ready;
+    const first = h.open(shards[3]!); await first.context.ready;
+    const second = h.open(shards[2]!); await second.context.ready;
+    // Attempt 1's decider never decided; attempt 2 is prepared here and committed by another shard.
+    expect(await held.room.txPrepare(part("attempt-1", 3, idOn(0, "b")))).toEqual({ ok: true });
+    expect(await held.room.txPrepare(part("attempt-2", 2, idOn(0, "b")))).toEqual({ ok: true });
+    expect(await first.room.txOutcome("moved-on", "attempt-1")).toBe("aborted");
+    expect(await second.room.txDecide(part("attempt-2", 2, idOn(2, "b")))).toMatchObject({ ok: true });
+    // The commit is lost; shard 0 asks attempt 2's decider, not attempt 1's, and commits.
+    await h.settle(shards[0]!);
+    expect(h.all()).toEqual([idOn(0, "b"), idOn(2, "b")].sort());
+    expect(h.prepared(shards[0]!)).toBe(0);
+  });
+
   test("a decision that gave up waiting does not leave the transaction pending for good", async () => {
     const h = await harness();
     const claim: RoleClaim = { sub: "u", workspaceId: WS, role: WORKSPACE_ROLE_LEVELS.MEMBER, iat: 0, exp: Math.floor(Date.now() / 1000) + 600 };

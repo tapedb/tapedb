@@ -275,6 +275,19 @@ load held writes for 1.5 to 5 s, against ADR 0002's aim of 100 ms. Those
 two are the next work. The buyers ran from one laptop, so a share of the
 latency is the client's.
 
+**After the gate.** The same drill, run again after each change aimed at
+those two (reports in `bench/results/onsale-cloud-2026-12-01-*.json`):
+
+| Version | Writes held per split | Hold p50 / p99 / max | Failed buyers | What changed, what it showed |
+| --- | --- | --- | --- | --- |
+| 0.6.3 (gate) | 1.5 to 5.0 s | 165 ms / 4.7 s / 39 s | 0 | |
+| 0.6.4 | 0.7 to 2.7 s | 188 ms / 6.7 s / 57 s | 840 | The split serves again before the other shards hear of it. A split that failed in its last step kept writes held: the 840 were refused `shard_splitting`. |
+| 0.6.5 | 0.5 to 2.3 s | 266 ms / 28.8 s / 86 s | 22 | Only the segment flushed inside the fence; seats given back told to every shard. The fence came down; holds got much slower from the first expiries on, because each seat given back made the request wait for a call to every other shard. 22 buyers got `moved` nine times running during one split; not yet explained. |
+
+0.6.6 sends those notices without waiting, gathered into one call per shard
+every 50 ms. Inside the fence the flush (0.2 to 0.9 s) and the directory
+store (0.2 to 0.7 s) are what is left, against the aim of 100 ms.
+
 The first run, on 0.6.2 with no split before the sale, failed: one shard
 took 2,000 buyers at once and answered "overloaded" as 500s (143,982
 buyers failed), and sections sold up to 228 of 200 seats. The four bugs it

@@ -259,6 +259,8 @@ describe("t.stock() across shards", () => {
     const buyer = idOn(2, "eager");
     expect((await h.buy(event, buyer)).code).toBe("bound_exceeded");
     expect((await refund(idOn(1, "restock"))).status).toBe(200);
+    // The other shards hear within 50 ms, not before the refund answers.
+    await new Promise((resolve) => setTimeout(resolve, 150));
     expect((await h.buy(event, buyer)).status).toBe(200);
     expect(h.held(event).total).toBe(1);
   });
@@ -425,7 +427,8 @@ describe("holds on t.stock()", () => {
     // The hold runs out; shard 3's alarm gives the seats back.
     await new Promise((resolve) => setTimeout(resolve, 1_100));
     await h.rooms.get(shardName(WS, 3))!.room.alarm();
-    // At once, not when shard 1's memory of "none" fades.
+    // Notices are gathered for 50 ms, then sent; well before "none" fades at 5 s.
+    await new Promise((resolve) => setTimeout(resolve, 150));
     expect((await buy("after")).status).toBe(200);
   });
   const holdsOn = (h: Awaited<ReturnType<typeof harness>>) => [...h.rooms.values()].reduce((n, entry) => n + ((entry.db.query(`SELECT COALESCE(SUM(amount), 0) AS v FROM tapedb_stock WHERE hold IS NOT NULL`).get() as { v: number } | null)?.v ?? 0), 0);

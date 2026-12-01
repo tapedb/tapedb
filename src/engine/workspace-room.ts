@@ -388,6 +388,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
   private readonly stockBorrows = new Map<string, Promise<boolean>>();
   /** Until when a quantity is taken to be gone everywhere, after a sweep found none. */
   private readonly stockEmptyUntil = new Map<string, number>();
+  private readonly refillsToTell = new Set<string>();
+  private refillNotice: Promise<void> | null = null;
   /** The shard that last gave some of a quantity. */
   private readonly stockGivers = new Map<string, string>();
   /** A split this shard is running or left part-way (src/shards/split.ts); null when none. */
@@ -2470,7 +2472,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
         if (!(await this.borrowStock(short.stock))) throw short;
       }
       await this.afterWrite(sql, envelope, result!);
-      if (refills.length > 0 && !result!.deduped) await this.tellStockRefilled(refills);
+      if (refills.length > 0 && !result!.deduped) void this.tellStockRefilled(refills);
       if (holdsEnd !== null && !result!.deduped) await this.ensureAlarmBy(holdsEnd);
 
       return json({ ok: true, result: result! });
@@ -2768,10 +2770,22 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const unavailable = await this.txUnavailable(part.epoch);
     if (unavailable) return unavailable;
     if (this.preparedTx?.txId === part.txId) {
-      // A retry of the same transaction: this shard is already holding it.
-      this.preparedTx = { ...this.preparedTx, attempt: part.attempt };
-      this.storePrepared();
-      return { ok: true };
+      const earlier = this.preparedTx;
+      if (earlier.attempt === part.attempt) return { ok: true };
+      // An earlier attempt of this transaction is held here. Its decider may
+      // have committed it with the answer lost on the way, so it is asked
+      // before this part is given to the new attempt: a part taken over and
+      // then aborted with the new attempt would lose a committed write.
+      const outcome = await (earlier.decider === this.storageId ? this.txOutcome(earlier.txId, earlier.attempt) : this.shardStub(earlier.decider).txOutcome(earlier.txId, earlier.attempt)).catch(() => "pending" as const);
+      if (outcome === "committed") {
+        // Applied now. Nothing is held for the new attempt: its decider finds
+        // the transaction committed, and a commit sent here finds it done.
+        const committed = await this.txCommit(earlier.txId);
+        if (!committed.ok) return committed;
+        return { ok: true };
+      }
+      if (outcome !== "aborted") return { ok: false, status: 503, error: { code: "transaction_pending", message: "An earlier attempt of this transaction is still being decided. Retry shortly." } };
+      await this.txAbort(earlier.txId, earlier.attempt);
     }
     const sql = durableObjectSqlExecutor(this.ctx.storage);
     let held: PreparedTx;
@@ -2862,12 +2876,31 @@ export class WorkspaceRoom extends DurableObject<Env> {
     return keys;
   }
 
-  private async tellStockRefilled(keys: string[]): Promise<void> {
-    for (const key of keys) this.stockEmptyUntil.delete(key);
+  /**
+   * Tells the other shards that quantities they may have found sold out are
+   * here again. Never waited for: the notices of 50 ms are gathered and sent
+   * as one call per shard, so a sell-out where holds keep ending does not put
+   * a round of calls to every shard on each release.
+   */
+  private tellStockRefilled(keys: string[]): Promise<void> {
+    for (const key of keys) {
+      this.stockEmptyUntil.delete(key);
+      this.refillsToTell.add(key);
+    }
+    if (this.refillNotice === null) {
+      this.refillNotice = new Promise<void>((resolve) => setTimeout(resolve, REFILL_NOTICE_MS)).then(() => this.sendRefillNotices());
+    }
+    return Promise.resolve();
+  }
+
+  private async sendRefillNotices(): Promise<void> {
+    const keys = [...this.refillsToTell];
+    this.refillsToTell.clear();
+    this.refillNotice = null;
     const directory = this.shardDirectory;
-    if (directory === null) return;
+    if (directory === null || keys.length === 0) return;
     await Promise.all(shardsOf(directory).filter((shard) => shard !== this.storageId).map((shard) =>
-      this.shardStub(shard).stockRefilled(keys).catch((error) => console.error("workspace_stock_refill_notice_failed", { workspaceId: this.workspaceId, shard: this.storageId, to: shard, error: errorMessage(error) }))));
+      this.shardStub(shard).stockRefilled(keys, this.storageId).catch((error) => console.error("workspace_stock_refill_notice_failed", { workspaceId: this.workspaceId, shard: this.storageId, to: shard, error: errorMessage(error) }))));
   }
 
   /**
@@ -2905,8 +2938,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
   }
 
   /** Trusted RPC only: another shard holds some of these quantities again; ask before refusing. */
-  async stockRefilled(keys: string[]): Promise<void> {
-    for (const key of keys) this.stockEmptyUntil.delete(key);
+  async stockRefilled(keys: string[], from?: string): Promise<void> {
+    for (const key of keys) {
+      this.stockEmptyUntil.delete(key);
+      // That shard is asked alone first, so a few seats coming back do not
+      // send every shard's next buyer to every other shard.
+      if (from !== undefined && from !== this.storageId) this.stockGivers.set(key, from);
+    }
   }
 
   private stockClaim(): RoleClaim {
@@ -3139,7 +3177,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
         for (const hold of due) await this.stockWrite({ txId: crypto.randomUUID(), ops: [release(hold)] }).catch(() => undefined);
       }
       this.metrics.count("stock.expired", due.length);
-      if (refills.length > 0) await this.tellStockRefilled(refills);
+      if (refills.length > 0) void this.tellStockRefilled(refills);
       if (due.length < 100) break;
     }
     const next = sql.one<{ until: number | null }>(`SELECT MIN(until) AS until FROM "${pools.table}" WHERE hold IS NOT NULL AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, pools.table)?.until;
@@ -3207,7 +3245,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const refills = this.stockRefills(sql, part.envelope);
     try {
       const vote = await this.decide(sql, part, aborted);
-      if (vote.ok && refills.length > 0 && !vote.result?.deduped) await this.tellStockRefilled(refills);
+      if (vote.ok && refills.length > 0 && !vote.result?.deduped) void this.tellStockRefilled(refills);
       return vote;
     } finally {
       const left = (this.deciding.get(part.txId) ?? 1) - 1;
@@ -3276,7 +3314,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (this.preparedTx?.txId === txId) this.releasePrepared();
     { const holdsEnd = stampHolds(held.envelope); if (holdsEnd !== null) await this.ensureAlarmBy(holdsEnd); }
     await this.afterWrite(sql, held.envelope, result);
-    if (refills.length > 0 && !result.deduped) await this.tellStockRefilled(refills);
+    if (refills.length > 0 && !result.deduped) void this.tellStockRefilled(refills);
     return { ok: true, result: { txId: result.txId, seq: result.seq, applied: result.applied, ...(result.deduped ? { deduped: true } : {}) } };
   }
 
@@ -5524,6 +5562,8 @@ const STOCK_BORROW_ATTEMPTS = 3;
  * forget it at once; this bounds only a notice that was lost.
  */
 const STOCK_EMPTY_MS = 5_000;
+/** How long seat-returned notices are gathered before one call per shard carries them. */
+const REFILL_NOTICE_MS = 50;
 /** How long a transfer waits for the shard that asked to confirm it, before this shard delivers it. */
 const STOCK_SETTLE_MS = 5_000;
 

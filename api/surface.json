@@ -1266,7 +1266,7 @@
           "syncAuthUsersOnShard": "(profiles: Array<{ id: string; name: string; image: string | null; }>) => Promise<void>",
           "txPrepare": "(part: TxPart) => Promise<TxVote>",
           "stockDrop": "(rows: Array<{ model: string; row: string; }>) => Promise<void>",
-          "stockRefilled": "(keys: string[]) => Promise<void>",
+          "stockRefilled": "(keys: string[], from?: string) => Promise<void>",
           "stockGive": "(input: { namespace: string; id: string; field: string; need: number; to: string; }) => Promise<StockGift>",
           "stockAccept": "(input: { namespace: string; id: string; field: string; amount: number; transferId: string; }) => Promise<boolean>",
           "stockSettle": "(transferId: string) => Promise<void>",
