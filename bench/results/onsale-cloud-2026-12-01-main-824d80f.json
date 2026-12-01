@@ -1,0 +1,142 @@
+{
+  "at": "2026-12-01T13:08:17.749Z",
+  "url": "https://tapedb-onsale.brndndiaz.workers.dev",
+  "workspace": "6d2aa401-b7fd-4b6b-a6ef-7a3e02266833",
+  "sections": 500,
+  "seats": 100000,
+  "buyers": 250000,
+  "buyingSeconds": 691,
+  "concurrency": {
+    "limit": 2000,
+    "max": 2000
+  },
+  "holdSeconds": 60,
+  "counts": {
+    "held": 70281,
+    "paid": 42100,
+    "expiredBeforePay": 239,
+    "walkedAway": 27942,
+    "soldOut": 584966,
+    "failed": 0,
+    "retriesExhausted": 0,
+    "seatsSold": 99341
+  },
+  "codes": {},
+  "hold": {
+    "count": 70281,
+    "p50": 144,
+    "p95": 1528,
+    "p99": 4703,
+    "max": 30074
+  },
+  "pay": {
+    "count": 42100,
+    "p50": 59,
+    "p95": 188,
+    "p99": 349,
+    "max": 2752
+  },
+  "holdsPerSecond": 102,
+  "presplit": 8,
+  "splits": [
+    {
+      "at": 86361,
+      "shard": "6d2aa401-b7fd-4b6b-a6ef-7a3e02266833.s2",
+      "ok": true,
+      "ms": 4955,
+      "fenceMs": 1291,
+      "phases": {
+        "quiesceMs": 0,
+        "drainMs": 73,
+        "flushMs": 374,
+        "storeMs": 844,
+        "publishMs": 0
+      },
+      "moved": 1910,
+      "code": null
+    },
+    {
+      "at": 177625,
+      "shard": "6d2aa401-b7fd-4b6b-a6ef-7a3e02266833.s6",
+      "ok": true,
+      "ms": 5678,
+      "fenceMs": 1298,
+      "phases": {
+        "quiesceMs": 0,
+        "drainMs": 65,
+        "flushMs": 393,
+        "storeMs": 840,
+        "publishMs": 0
+      },
+      "moved": 2723,
+      "code": null
+    },
+    {
+      "at": 270293,
+      "shard": "6d2aa401-b7fd-4b6b-a6ef-7a3e02266833.s5",
+      "ok": true,
+      "ms": 7793,
+      "fenceMs": 1202,
+      "phases": {
+        "quiesceMs": 0,
+        "drainMs": 133,
+        "flushMs": 732,
+        "storeMs": 337,
+        "publishMs": 0
+      },
+      "moved": 3718,
+      "code": null
+    },
+    {
+      "at": 364788,
+      "shard": "6d2aa401-b7fd-4b6b-a6ef-7a3e02266833.s3",
+      "ok": true,
+      "ms": 19883,
+      "fenceMs": 1921,
+      "phases": {
+        "quiesceMs": 0,
+        "drainMs": 156,
+        "flushMs": 902,
+        "storeMs": 863,
+        "publishMs": 0
+      },
+      "moved": 4119,
+      "code": null
+    },
+    {
+      "at": 471840,
+      "shard": "6d2aa401-b7fd-4b6b-a6ef-7a3e02266833.s7",
+      "ok": true,
+      "ms": 12558,
+      "fenceMs": 1681,
+      "phases": {
+        "quiesceMs": 0,
+        "drainMs": 141,
+        "flushMs": 752,
+        "storeMs": 788,
+        "publishMs": 0
+      },
+      "moved": 4351,
+      "code": null
+    },
+    {
+      "at": 571705,
+      "shard": "6d2aa401-b7fd-4b6b-a6ef-7a3e02266833.s7",
+      "ok": true,
+      "ms": 6480,
+      "fenceMs": 801,
+      "phases": {
+        "quiesceMs": 0,
+        "drainMs": 59,
+        "flushMs": 404,
+        "storeMs": 338,
+        "publishMs": 0
+      },
+      "moved": 2277,
+      "code": null
+    }
+  ],
+  "shards": 15,
+  "passed": true,
+  "problems": []
+}
