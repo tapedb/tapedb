@@ -1258,7 +1258,7 @@
           "fetch": "(request: Request) => Promise<Response>",
           "splitShard": "(input?: { at?: number; placements?: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number; phases?: Record<string, number>; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
           "acceptSplitRows": "(batch: SplitBatch & { source: string; }) => Promise<number>",
-          "flushShardLog": "() => Promise<boolean>",
+          "flushShardLog": "(input?: { segmentsOnly?: boolean; }) => Promise<boolean>",
           "reloadShardDirectory": "(known?: ShardDirectory) => Promise<number>",
           "eraseSubjectOnShard": "(subject: string) => Promise<void>",
           "eraseAuthSubject": "(user: string) => Promise<void>",

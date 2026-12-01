@@ -218,7 +218,7 @@ export async function flushPending(
       );
     }
 
-    await commitManifest(bucket, workspaceId, (current) => ({
+    if (options.manifest !== false) await commitManifest(bucket, workspaceId, (current) => ({
       version: MANIFEST_VERSION,
       workspaceId,
       baseSeq: current?.baseSeq ?? 0,

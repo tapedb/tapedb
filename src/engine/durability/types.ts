@@ -41,6 +41,13 @@ export interface FlushOptions {
   maxRows?: number;
   /** Maximum NDJSON bytes in one segment. Defaults to 1 MiB. */
   maxBytes?: number;
+  /**
+   * False: put the segment and stop, leaving the manifest's `logSeq` behind
+   * until a later flush. A segment in R2 is durable without it, since
+   * recovery replays every segment it lists (recovery.ts); this saves the
+   * manifest's read and write where only durability is waited for.
+   */
+  manifest?: boolean;
 }
 
 export interface FlushResult {

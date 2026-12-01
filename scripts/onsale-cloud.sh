@@ -47,7 +47,12 @@ if [ "$GOT" != "$WANT" ]; then echo "!! installed $GOT, not $WANT; stopping"; ex
 
 echo "== deploying"
 DEPLOY_OUT="$(mktemp)"
-npx tapedb deploy --yes | tee "$DEPLOY_OUT"
+# Cloudflare's API answers 503 now and then; a deploy is tried three times.
+for attempt in 1 2 3; do
+  if npx tapedb deploy --yes | tee "$DEPLOY_OUT"; then break; fi
+  if [ "$attempt" = 3 ]; then echo "!! the deploy failed three times"; exit 1; fi
+  echo "== the deploy failed; trying again in 20 s"; sleep 20
+done
 URL="$(grep -Eo 'https://[a-z0-9.-]+\.workers\.dev' "$DEPLOY_OUT" | head -1 || true)"
 rm -f "$DEPLOY_OUT"
 if [ -z "$URL" ]; then echo "!! no workers.dev address in the deploy output"; exit 1; fi

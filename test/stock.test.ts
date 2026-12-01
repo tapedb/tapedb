@@ -411,6 +411,23 @@ describe("t.stock() across shards", () => {
 describe("holds on t.stock()", () => {
   const hold = (event: string, id: string, by: number, seconds: number) => ({ op: "adjust", namespace: "event", id: event, field: "seats", by: -by, hold: { id, seconds } });
   const end = (event: string, id: string, action: "confirm" | "release") => ({ op: "adjust", namespace: "event", id: event, field: "seats", by: 0, hold: { id, action } });
+
+  test("seats a hold gives back are for sale at once on a shard that had found none", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "gone");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 3 } }]);
+    // Every seat held, on shard 3, for a second.
+    const holder = idOn(3, "holder");
+    expect((await h.transact([{ op: "insert", namespace: "order", id: holder, values: { buyer: "u", eventId: event } }, hold(event, holder, 3, 1)])).status).toBe(200);
+    // A buyer on shard 1 finds none anywhere, and shard 1 remembers that.
+    const buy = (order: string) => h.transact([{ op: "insert", namespace: "order", id: idOn(1, order), values: { buyer: "u", eventId: event } }, { op: "adjust", namespace: "event", id: event, field: "seats", by: -1 }]);
+    expect((await buy("early")).code).toBe("bound_exceeded");
+    // The hold runs out; shard 3's alarm gives the seats back.
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await h.rooms.get(shardName(WS, 3))!.room.alarm();
+    // At once, not when shard 1's memory of "none" fades.
+    expect((await buy("after")).status).toBe(200);
+  });
   const holdsOn = (h: Awaited<ReturnType<typeof harness>>) => [...h.rooms.values()].reduce((n, entry) => n + ((entry.db.query(`SELECT COALESCE(SUM(amount), 0) AS v FROM tapedb_stock WHERE hold IS NOT NULL`).get() as { v: number } | null)?.v ?? 0), 0);
   const alarms = async (h: Awaited<ReturnType<typeof harness>>) => { for (const entry of h.rooms.values()) await entry.room.alarm(); };
 

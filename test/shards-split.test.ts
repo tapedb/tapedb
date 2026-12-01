@@ -189,6 +189,34 @@ describe("splitting a shard", () => {
     expect(h.rooms.get(WS)!.db.query("SELECT name FROM sqlite_master WHERE name LIKE '%tapedb_split_a%' OR name = '_tapedb_split_dirty'").all()).toEqual([]);
   });
 
+  test("a split whose last step fails takes writes again at once and goes on by itself soon", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 30; i++) await h.insert(`q${i}`, `key-${i}`, i);
+    // Storing the directory fails once with a storage error, inside the last step.
+    const put = h.data.put.bind(h.data);
+    let fail = true;
+    h.data.put = (async (key: string, ...rest: unknown[]) => {
+      if (fail && key.endsWith("shards.json")) { fail = false; throw new Error("put: Unspecified error (0)"); }
+      return (put as (k: string, ...r: unknown[]) => Promise<unknown>)(key, ...rest);
+    }) as typeof h.data.put;
+    const stopped = await h.split();
+    expect(stopped.status).toBe(503);
+    expect(await readStoredDirectory(h.data as never, WS)).toBeNull();
+    // Not held behind the split that stopped.
+    expect((await h.insert("right-after", "key-1", 1)).status).toBe(200);
+    // The alarm, due within a second, finishes it.
+    const context = h.rooms.get(WS)!.context as unknown as { alarmAt?: number | null; storage?: { getAlarm?: () => Promise<number | null> } };
+    const due = (await context.storage?.getAlarm?.()) ?? context.alarmAt ?? null;
+    expect(due).not.toBeNull();
+    expect(due! - Date.now()).toBeLessThanOrEqual(1_000);
+    await h.rooms.get(WS)!.room.alarm();
+    const stored = (await readStoredDirectory(h.data as never, WS))!.directory;
+    expect(stored.epoch).toBe(1);
+    const everything = [...h.rowsOn(WS), ...h.rowsOn(shardName(WS, 1))];
+    expect(everything).toHaveLength(31);
+  });
+
   test("rows written, changed and deleted while the copy runs arrive as they ended up", async () => {
     useStoredDirectorySource();
     const h = harness();
@@ -359,6 +387,28 @@ describe("splitting a shard", () => {
     expect(h.rowsOn(name)).toEqual(before);
     // The source's deletes are in its log too: it holds no moved row.
     for (const row of h.rowsOn(WS)) expect(hashKey(row.room)).toBeLessThan(HASH_SPACE / 2);
+  });
+
+  test("a flush that puts only the segment, as a split's last step does, is enough to recover from", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 10; i++) await h.insert(`s${i}`, `key-${i}`, i);
+    const room = h.rooms.get(WS)!.room as unknown as { flushShardLog(input?: { segmentsOnly?: boolean }): Promise<boolean> };
+    expect(await room.flushShardLog()).toBe(true);
+    const manifestKey = `ws/${WS}/manifest.json`;
+    const manifestBefore = await (await h.data.get(manifestKey))!.text();
+    // More rows, then a flush of the segment alone: the manifest stays behind.
+    for (let i = 10; i < 20; i++) await h.insert(`s${i}`, `key-${i}`, i);
+    expect(await room.flushShardLog({ segmentsOnly: true })).toBe(true);
+    expect(await (await h.data.get(manifestKey))!.text()).toBe(manifestBefore);
+    const before = h.rowsOn(WS);
+    expect(before).toHaveLength(20);
+    // Its storage is lost; it boots from R2 and replays every segment it lists.
+    h.rooms.delete(WS);
+    const reborn = h.open(WS);
+    await reborn.context.ready;
+    for (let i = 0; i < 20 && h.rowsOn(WS).length < before.length; i++) await reborn.room.alarm();
+    expect(h.rowsOn(WS)).toEqual(before);
   });
 
   test("only an owner splits; a bad shard or point is refused", async () => {
