@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.6 - 2026-12-01
 
 - Fixed: a transaction across shards could commit on some shards and not others when the client sent it again. A shard still holding an earlier attempt gave its part to the new attempt without asking whether the earlier one had committed; when the new attempt was then aborted, or the part asked the earlier attempt's decider about the new one, a committed part was thrown away (a balance debited without its credit, a transfer row missing). The shard now asks the earlier attempt's decider first: committed, it applies the part; aborted, it lets the new attempt take it; not yet known, it answers `transaction_pending`. Found by the history checker, which caught it about once in fifteen runs of ten seeds, depending on timing.
 
