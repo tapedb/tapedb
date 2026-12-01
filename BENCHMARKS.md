@@ -283,9 +283,10 @@ those two (reports in `bench/results/onsale-cloud-2026-12-01-*.json`):
 | 0.6.3 (gate) | 1.5 to 5.0 s | 165 ms / 4.7 s / 39 s | 0 | |
 | 0.6.4 | 0.7 to 2.7 s | 188 ms / 6.7 s / 57 s | 840 | The split serves again before the other shards hear of it. A split that failed in its last step kept writes held: the 840 were refused `shard_splitting`. |
 | 0.6.5 | 0.5 to 2.3 s | 266 ms / 28.8 s / 86 s | 22 | Only the segment flushed inside the fence; seats given back told to every shard. The fence came down; holds got much slower from the first expiries on, because each seat given back made the request wait for a call to every other shard. 22 buyers got `moved` nine times running during one split; not yet explained. |
+| 0.6.6 | 0.4 to 2.6 s | 211 ms / 11.7 s / 91 s | 0 | Notices sent without waiting. Hold p99 back down from 29 s, still above 0.6.3's. 99,457 seats sold: the rest were refused as sold out. Telemetry: about 120 `stockGive` calls a second late in the sale, almost none finding a seat, from shards whose 5 s "sold out" memory ran out. |
 
-0.6.6 sends those notices without waiting, gathered into one call per shard
-every 50 ms. Inside the fence the flush (0.2 to 0.9 s) and the directory
+0.6.7 remembers "sold out" for 30 s, which every seat-returned notice
+clears, and makes a transfer delivered late send one too. Inside the fence the flush (0.2 to 0.9 s) and the directory
 store (0.2 to 0.7 s) are what is left, against the aim of 100 ms.
 
 The first run, on 0.6.2 with no split before the sale, failed: one shard
