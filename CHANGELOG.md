@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a transaction across shards could commit on some shards and not others when the client sent it again. A shard still holding an earlier attempt gave its part to the new attempt without asking whether the earlier one had committed; when the new attempt was then aborted, or the part asked the earlier attempt's decider about the new one, a committed part was thrown away (a balance debited without its credit, a transfer row missing). The shard now asks the earlier attempt's decider first: committed, it applies the part; aborted, it lets the new attempt take it; not yet known, it answers `transaction_pending`. Found by the history checker, which caught it about once in fifteen runs of ten seeds, depending on timing.
+
+From the 0.6.5 drill on Cloudflare. Splits held writes for 0.5 to 2.3 s (was 1.5 to 5 s), but hold p99 rose to 29 s: from the first holds running out, every seat given back sent a call to every other shard, and the request that gave it back waited for all of them.
+
+- Seats given back are told to the other shards without waiting, gathered for 50 ms into one call per shard. A seat given back on one shard is for sale on the others within about 50 ms, not before the request that gave it back answers.
+- A shard told that seats came back asks the shard that has them first, alone, instead of every shard at once.
+
 ## 0.6.5 - 2026-12-01
 
 From the 0.6.4 drill on Cloudflare, which passed but had 840 buyers refused with `shard_splitting`, splits holding writes up to 2 s, and hold p99 at 6.7 s:
