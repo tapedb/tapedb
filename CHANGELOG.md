@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.7 - 2026-12-01
 
 From the 0.6.6 drill on Cloudflare, which passed with 0 failed and hold p99 11.7 s (29 s on 0.6.5), but sold 99,457 of 100,000 seats. Cloudflare's telemetry showed the load late in the sale: about 120 `stockGive` calls a second between shards, almost none of which found a seat, from shards asking all the others again each time their 5 s memory of "sold out" ran out.
 
