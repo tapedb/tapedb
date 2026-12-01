@@ -1268,7 +1268,7 @@
           "stockDrop": "(rows: Array<{ model: string; row: string; }>) => Promise<void>",
           "stockRefilled": "(keys: string[], from?: string) => Promise<void>",
           "stockGive": "(input: { namespace: string; id: string; field: string; need: number; to: string; }) => Promise<StockGift>",
-          "stockAccept": "(input: { namespace: string; id: string; field: string; amount: number; transferId: string; }) => Promise<boolean>",
+          "stockAccept": "(input: { namespace: string; id: string; field: string; amount: number; transferId: string; late?: boolean; }) => Promise<boolean>",
           "stockSettle": "(transferId: string) => Promise<void>",
           "globalIndexRows": "(input: { model: string; field: string; value: string | number; limit: number; epoch: number; }) => Promise<Array<{ row: string; rowKey: string; }> | null>",
           "stockLedger": "() => Promise<StockLedger>",

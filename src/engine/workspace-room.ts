@@ -3079,7 +3079,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * Trusted RPC only: adds an amount another shard gave to this shard's
    * pool. Once for a transfer, however often it is delivered.
    */
-  async stockAccept(input: { namespace: string; id: string; field: string; amount: number; transferId: string }): Promise<boolean> {
+  async stockAccept(input: { namespace: string; id: string; field: string; amount: number; transferId: string; late?: boolean }): Promise<boolean> {
     if (!(await this.bootAgain()) || this.recovering || this.erased) return false;
     const pools = findNamespace("$stock");
     if (pools === undefined) return false;
@@ -3097,6 +3097,9 @@ export class WorkspaceRoom extends DurableObject<Env> {
           ? { op: "adjust", namespace: "$stock", id: pool, field: "amount", by: input.amount }
           : { op: "insert", namespace: "$stock", id: pool, values: { model: input.namespace, row: input.id, field: input.field, amount: input.amount } }],
       });
+      // Delivered late, by the giver's alarm: while it was in flight the
+      // other shards may have found the quantity gone everywhere.
+      if (result !== null && input.late === true && input.amount > 0) void this.tellStockRefilled([pool]);
       return result !== null;
     } catch (error) {
       // Two deliveries of one transfer met: the receipt says which won.
@@ -3196,7 +3199,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     for (const transfer of waiting) {
       if (Date.now() - Number(transfer.created_at) < this.stockSettleMs) { left = true; continue; }
       try {
-        const accepted = await this.shardStub(transfer.to).stockAccept({ namespace: transfer.model, id: transfer.row, field: transfer.field, amount: Number(transfer.amount), transferId: transfer.id });
+        const accepted = await this.shardStub(transfer.to).stockAccept({ namespace: transfer.model, id: transfer.row, field: transfer.field, amount: Number(transfer.amount), transferId: transfer.id, late: true });
         if (accepted) await this.stockSettle(transfer.id);
         else left = true;
       } catch (error) {
@@ -5559,9 +5562,10 @@ const STOCK_BORROW_ATTEMPTS = 3;
  * How long a shard remembers that a quantity has none left on any shard.
  * Every way units come back (an increment, a hold released or run out, on
  * one shard or in a transaction across shards) tells the other shards, which
- * forget it at once; this bounds only a notice that was lost.
+ * forget it at once, and so does a transfer delivered late; this bounds only
+ * a notice that was lost.
  */
-const STOCK_EMPTY_MS = 5_000;
+const STOCK_EMPTY_MS = 30_000;
 /** How long seat-returned notices are gathered before one call per shard carries them. */
 const REFILL_NOTICE_MS = 50;
 /** How long a transfer waits for the shard that asked to confirm it, before this shard delivers it. */

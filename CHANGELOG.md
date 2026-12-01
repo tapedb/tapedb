@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+From the 0.6.6 drill on Cloudflare, which passed with 0 failed and hold p99 11.7 s (29 s on 0.6.5), but sold 99,457 of 100,000 seats. Cloudflare's telemetry showed the load late in the sale: about 120 `stockGive` calls a second between shards, almost none of which found a seat, from shards asking all the others again each time their 5 s memory of "sold out" ran out.
+
+- A shard remembers that a `t.stock()` quantity is gone everywhere for 30 s instead of 5 s. Every way units come back already tells the other shards, who forget it at once, so the 30 s only bounds a notice that was lost.
+- Units given from one shard to another and delivered late, by the giver's alarm, now tell the other shards too. While they were in flight a shard could find the quantity gone everywhere and refuse buyers while the units were on their way.
+
 ## 0.6.6 - 2026-12-01
 
 - Fixed: a transaction across shards could commit on some shards and not others when the client sent it again. A shard still holding an earlier attempt gave its part to the new attempt without asking whether the earlier one had committed; when the new attempt was then aborted, or the part asked the earlier attempt's decider about the new one, a committed part was thrown away (a balance debited without its credit, a transfer row missing). The shard now asks the earlier attempt's decider first: committed, it applies the part; aborted, it lets the new attempt take it; not yet known, it answers `transaction_pending`. Found by the history checker, which caught it about once in fifteen runs of ten seeds, depending on timing.

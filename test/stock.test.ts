@@ -414,6 +414,23 @@ describe("holds on t.stock()", () => {
   const hold = (event: string, id: string, by: number, seconds: number) => ({ op: "adjust", namespace: "event", id: event, field: "seats", by: -by, hold: { id, seconds } });
   const end = (event: string, id: string, action: "confirm" | "release") => ({ op: "adjust", namespace: "event", id: event, field: "seats", by: 0, hold: { id, action } });
 
+  test("seats in flight between shards are for sale once delivered, on a shard that had found none", async () => {
+    const h = await harness(four);
+    const event = idOn(0, "flight");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 2 } }]);
+    // Shard 0 gives both seats to shard 2; the transfer is never taken in, so they are in flight.
+    const giver = h.rooms.get(shardName(WS, 0))!.room as unknown as { stockGive(input: unknown): Promise<{ amount: number }> };
+    expect((await giver.stockGive({ namespace: "event", id: event, field: "seats", need: 2, to: shardName(WS, 2) })).amount).toBe(2);
+    // A buyer on shard 1 finds none anywhere, and shard 1 remembers that.
+    const buy = (order: string) => h.transact([{ op: "insert", namespace: "order", id: idOn(1, order), values: { buyer: "u", eventId: event } }, { op: "adjust", namespace: "event", id: event, field: "seats", by: -1 }]);
+    expect((await buy("early")).code).toBe("bound_exceeded");
+    // Shard 0's alarm delivers the transfer to shard 2.
+    await new Promise((resolve) => setTimeout(resolve, SETTLE + 20));
+    await h.rooms.get(shardName(WS, 0))!.room.alarm();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect((await buy("after")).status).toBe(200);
+  });
+
   test("seats a hold gives back are for sale at once on a shard that had found none", async () => {
     const h = await harness(four);
     const event = idOn(0, "gone");
