@@ -9,7 +9,9 @@
 # $ONSALE_NAME (default tapedb-onsale); running again reuses both. Its claim
 # secret is kept in $ONSALE_DIR/.onsale-secret (mode 600): anyone with it can act
 # as any member or owner of that deployment, so use the deployment for the
-# drill only. Each run installs @tapedb/tapedb@latest (or ONSALE_VERSION) into it.
+# drill only. Each run installs @tapedb/tapedb@latest (or ONSALE_VERSION) into it,
+# or, with ONSALE_FROM_CHECKOUT=1, the code of this checkout, built and packed
+# here: a change is tried on Cloudflare before anything is released.
 # Drill size: ONSALE_ARGS (default: the full gate). Everything is
 # logged to bench/results/onsale-cloud.log.
 set -euo pipefail
@@ -39,10 +41,18 @@ cd "$WORK"
 # The version under test: the newest on npm unless ONSALE_VERSION says otherwise,
 # asked of the registry rather than npm's cache (which lags a release by minutes),
 # and installed exactly. A drill on another version than the one asked for stops here.
-WANT="${ONSALE_VERSION:-$(npm view @tapedb/tapedb version --prefer-online)}"
-npm install --no-audit --no-fund --prefer-online "@tapedb/tapedb@$WANT" >/dev/null
+if [ "${ONSALE_FROM_CHECKOUT:-}" = "1" ]; then
+  echo "== building this checkout ($(git -C "$REPO" rev-parse --short HEAD))"
+  PACK="$(mktemp -d)"
+  (cd "$REPO" && bun install --frozen-lockfile >/dev/null && bun run build >/dev/null && npm pack --silent --pack-destination "$PACK" >/dev/null)
+  WANT="$(node -p "require('$REPO/package.json').version")"
+  npm install --no-audit --no-fund "$PACK"/tapedb-tapedb-*.tgz >/dev/null
+else
+  WANT="${ONSALE_VERSION:-$(npm view @tapedb/tapedb version --prefer-online)}"
+  npm install --no-audit --no-fund --prefer-online "@tapedb/tapedb@$WANT" >/dev/null
+fi
 GOT="$(node -p "require('./node_modules/@tapedb/tapedb/package.json').version" 2>/dev/null || echo '?')"
-echo "== tapedb $GOT"
+echo "== tapedb $GOT${ONSALE_FROM_CHECKOUT:+ from checkout $(git -C "$REPO" rev-parse --short HEAD)}"
 if [ "$GOT" != "$WANT" ]; then echo "!! installed $GOT, not $WANT; stopping"; exit 1; fi
 
 echo "== deploying"

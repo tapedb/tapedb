@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- A shard short of a `t.stock()` quantity asks the other shards one at a time, in a random order, and stops once it has enough, as 0.6.3 did, instead of all at once (since 0.6.4). Asked all at once, every shard got a call on every sweep, and near a sell-out those calls queued behind buyers on shards that had nothing; late-sale hold latency on Cloudflare was worse on every version since. Measured with `bench/onsale/stock-sim.test.ts`: calls between shards per on-sale down 36% from 0.6.7 and 50% from 0.6.3, with no more buyers refused while seats were free.
+- `bench/onsale/stock-sim.test.ts`: the on-sale's stock traffic on 8 shards in one process, counted: calls between shards, calls that found nothing, and buyers refused as sold out while seats were free. Runs in a checkout of any version, for comparing them before a change goes to Cloudflare.
+- `scripts/onsale-cloud.sh` with `ONSALE_FROM_CHECKOUT=1` builds and deploys the code of the checkout it runs in, so a change is tried on Cloudflare before it is released.
+
 ## 0.6.7 - 2026-12-01
 
 From the 0.6.6 drill on Cloudflare, which passed with 0 failed and hold p99 11.7 s (29 s on 0.6.5), but sold 99,457 of 100,000 seats. Cloudflare's telemetry showed the load late in the sale: about 120 `stockGive` calls a second between shards, almost none of which found a seat, from shards asking all the others again each time their 5 s memory of "sold out" ran out.
