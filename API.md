@@ -527,7 +527,33 @@ with the same id on the same field with `hold_exists`. Held units are not
 for sale and are not in `left`; `stock()` reports them as `held`. An export
 counts them as still there, since a backup has no holds.
 
-With several shards, a hold lives on the shard its id hashes to, and a split
+**A hold kept with its section.** A hold can carry a key, and then lives on
+the shard of that partition key instead of the shard its id hashes to. With
+the order partitioned by its section and the hold keyed by the section, the
+order, the section's seats and the hold are on one shard: buying and paying
+are each one write there, and no shard ever asks another for seats. Ending
+the hold takes the same key.
+
+```ts
+// order: model({ ... }).partitionBy("section")
+await db.$transaction([
+  db.order.create({ data: { id: orderId, buyer, section: "A", status: "held" } }),
+  db.section.update({ where: { id: "A" }, data: { seats: { decrement: 2, hold: { id: orderId, for: "5m", key: "A" } } } }),
+]);
+await db.$transaction([
+  db.order.update({ where: { id: orderId, section: "A" }, data: { status: "paid" } }),
+  db.section.update({ where: { id: "A" }, data: { seats: { confirm: orderId, key: "A" } } }),
+]);
+```
+
+Use it when sales spread over many rows, such as sections: on Cloudflare,
+the on-sale drill's hold p99 went from 4.7 s to 0.6 s this way
+(BENCHMARKS.md). Leave it out for one row so busy that its sales need many
+shards; its holds then spread with their ids. A key on the hold alone, with
+the order elsewhere, makes every hold a transaction across two shards, which
+was slower than either in `bench/onsale/stock-sim.test.ts`.
+
+Without a key, a hold lives on the shard its id hashes to, and a split
 moves it with that id. Taking it and ending it therefore meet on one shard
 wherever each is sent from; name the hold after the row its transaction
 writes (the order, placed by its id) and taking the seats, and paying for

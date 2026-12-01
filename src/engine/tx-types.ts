@@ -120,7 +120,8 @@ export interface TxAdjustOp extends TxOpBase {
    * back. With `action` and `by: 0`, confirms (the units are gone for good)
    * or releases (they come back) the hold.
    */
-  hold?: { id: string; seconds?: number; until?: number; action?: "confirm" | "release" };
+  /** `key` places the hold with the rows of that partition key (its section, say); ending it needs the same key. */
+  hold?: { id: string; key?: string; seconds?: number; until?: number; action?: "confirm" | "release" };
 }
 
 /** Deletes every row matching `where`. Resolved and logged like `patchMany`. */

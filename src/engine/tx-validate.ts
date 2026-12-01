@@ -100,7 +100,7 @@ export interface ValidatedAdjustOp {
   min?: number;
   max?: number;
   /** A hold on a `t.stock()` field: taken (with `until`), or confirmed or released (with `action`). */
-  hold?: { id: string; until?: number; action?: "confirm" | "release" };
+  hold?: { id: string; key?: string; until?: number; action?: "confirm" | "release" };
 }
 
 /** Claims or frees one unique value on the shard that owns it (tx-unique.ts). */
@@ -386,14 +386,18 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
 /** Longest a hold may last: a day. */
 export const MAX_HOLD_SECONDS = 86_400;
 
-function validateHold(raw: unknown, by: number, context: ValidationContext): { id: string; until?: number; action?: "confirm" | "release" } {
+function validateHold(raw: unknown, by: number, context: ValidationContext): { id: string; key?: string; until?: number; action?: "confirm" | "release" } {
   if (!isPlainObject(raw)) throw invalidOp("adjust hold must be { id, seconds } or { id, action }.", context);
   const id = raw.id;
   if (typeof id !== "string" || id.length === 0 || id.length > 128) throw invalidOp("A hold's id is a string of 1 to 128 characters.", context);
+  // Where the hold is placed: with the rows of this partition key (route-tx.ts).
+  const key = raw.key;
+  if (key !== undefined && (typeof key !== "string" || key.length === 0 || key.length > 512)) throw invalidOp("A hold's key is a string of 1 to 512 characters.", context);
+  const placed = key === undefined ? {} : { key };
   if (raw.action !== undefined) {
     if (raw.action !== "confirm" && raw.action !== "release") throw invalidOp('A hold\'s action is "confirm" or "release".', context);
     if (by !== 0 || raw.seconds !== undefined || raw.until !== undefined) throw invalidOp("Confirming or releasing a hold takes by: 0 and no time.", context);
-    return { id, action: raw.action };
+    return { id, ...placed, action: raw.action };
   }
   if (!(by < 0)) throw invalidOp("A hold takes units: by must be below zero.", context);
   let until = raw.until;
@@ -406,7 +410,7 @@ function validateHold(raw: unknown, by: number, context: ValidationContext): { i
   if (typeof until !== "number" || !Number.isFinite(until)) throw invalidOp("A hold needs seconds, or until in milliseconds since the epoch.", context);
   // A replay meets holds that have ended since; a new one may not outlast a day.
   if (until > Date.now() + (MAX_HOLD_SECONDS + 60) * 1000) throw invalidOp(`A hold lasts at most ${MAX_HOLD_SECONDS} seconds.`, context);
-  return { id, until };
+  return { id, ...placed, until };
 }
 
 /**

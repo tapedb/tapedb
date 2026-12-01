@@ -48,6 +48,8 @@ const CONCURRENCY = Number(process.env.SIM_CONCURRENCY ?? 100);
 const HOLD_SECONDS = 1;
 const RPC_DELAY_MS = Number(process.env.SIM_RPC_MS ?? 2);
 const SEED = Number(process.env.SIM_SEED ?? 1);
+/** SIM_KEYED=1: each hold keyed by its section (`hold.key`), so it lives with the section's seats. */
+const KEYED = process.env.SIM_KEYED === "1";
 
 const anyone = { read: role("member"), create: role("member"), update: role("member"), delete: role("member") } as const;
 
@@ -131,7 +133,7 @@ test.skipIf(process.env.STOCK_SIM !== "1")("stock traffic of an on-sale across s
       for (let retry = 0; retry < 8; retry += 1) {
         answer = await transact([
           { op: "insert", namespace: "order", id: order, values: { buyer: `b${n}`, section, n: seats, status: "held" } },
-          { op: "adjust", namespace: "section", id: section, field: "seats", by: -seats, hold: { id: order, seconds: HOLD_SECONDS } },
+          { op: "adjust", namespace: "section", id: section, field: "seats", by: -seats, hold: { id: order, seconds: HOLD_SECONDS, ...(KEYED ? { key: section } : {}) } },
         ], order);
         if (answer.status !== 503 && answer.status !== 421 && answer.code !== "transaction_pending" && answer.code !== "transaction_aborted") break;
         await new Promise((resolve) => setTimeout(resolve, 20 * (retry + 1)));
@@ -144,7 +146,7 @@ test.skipIf(process.env.STOCK_SIM !== "1")("stock traffic of an on-sale across s
             await new Promise((resolve) => setTimeout(resolve, random() * 300));
             const done = await transact([
               { op: "patch", namespace: "order", id: order, values: { status: "paid" } },
-              { op: "adjust", namespace: "section", id: section, field: "seats", by: 0, hold: { id: order, action: "confirm" } },
+              { op: "adjust", namespace: "section", id: section, field: "seats", by: 0, hold: { id: order, action: "confirm", ...(KEYED ? { key: section } : {}) } },
             ], `${order}-pay`);
             if (done.status === 200) paid += seats;
           })());

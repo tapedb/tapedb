@@ -63,10 +63,13 @@ export function partsForOps(directory: ShardDirectory, placements: Placements, o
     const op = (raw ?? {}) as WireOp;
     if (typeof op.namespace !== "string" || typeof op.op !== "string") throw new RouteError("invalid_op", "Every op needs an op and a namespace.", opIndex);
     if (op.op === "adjust" && typeof op.field === "string" && placements[op.namespace]?.stock?.includes(op.field)) {
-      // A hold lives on the shard its id names, so taking it and ending it
-      // meet there whatever else either transaction writes.
-      const hold = (op as { hold?: { id?: unknown } }).hold;
-      if (hold !== undefined && typeof hold?.id === "string") add(shardForKey(directory, hold.id), raw);
+      // A hold lives on the shard its key names, or its id when it has no
+      // key, so taking it and ending it meet there whatever else either
+      // transaction writes. A key puts it with other rows: a hold keyed by
+      // its section lives with the section and its seats, and takes them
+      // without asking another shard.
+      const hold = (op as { hold?: { id?: unknown; key?: unknown } }).hold;
+      if (hold !== undefined && typeof hold?.id === "string") add(shardForKey(directory, typeof hold.key === "string" && hold.key.length > 0 ? hold.key : hold.id), raw);
       else floating.push({ raw, opIndex });
       return;
     }
