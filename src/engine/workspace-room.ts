@@ -1560,7 +1560,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
         // This shard deletes what it gave away; first the new shard's copy
         // must be in R2, not only in that object's storage.
         const flushing = Date.now();
-        const flushed = await target.flushShardLog();
+        // Only the segment: once it is in R2 the rows are durable, since
+        // recovery replays every segment it lists. The manifest, already
+        // written by the flush before the fence, catches up afterwards.
+        const flushed = await target.flushShardLog({ segmentsOnly: true });
         phases.flushMs = Date.now() - flushing;
         if (!flushed) {
           save({ ...record!, state: "copying" });
@@ -1637,10 +1640,34 @@ export class WorkspaceRoom extends DurableObject<Env> {
       await this.scheduleNextDurabilityAlarm(Date.now());
       return { ok: true, directory, shard: record.target, moved: Math.max(moved, dropped), fenceMs, phases };
     } catch (error) {
+      // Writes must not stay held behind a split that stopped. Before the
+      // directory is published, nothing has moved: this shard takes writes
+      // again (the dirty capture still notes them for the copy) and tries the
+      // last step again shortly. Once published, it finishes from the alarm at once.
+      this.unholdAfterSplitError(sql);
       if (error instanceof SplitError) return { ok: false, code: error.code, message: error.message };
       throw error;
     } finally {
       this.splitting = false;
+    }
+  }
+
+  private unholdAfterSplitError(sql: ReturnType<typeof durableObjectSqlExecutor>): void {
+    let record: SplitRecord | null = null;
+    try { record = readSplit(sql); } catch { record = this.splitRecord; }
+    const retry = (ms: number) => void this.ensureAlarmBy(Date.now() + ms).catch(() => undefined);
+    if (record?.state === "fencing") {
+      try {
+        writeSplit(sql, { ...record, state: "copying" });
+        this.splitRecord = { ...record, state: "copying" };
+      } catch {
+        // Storage refused this too: the record is still "fencing" in memory, so
+        // writes stay held until the alarm, very soon, goes on with the split.
+        this.splitRecord = { ...record, state: "copying" };
+      }
+      retry(1_000);
+    } else if (record !== null && record.state !== "copying") {
+      retry(50);
     }
   }
 
@@ -1667,12 +1694,14 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * the new shard before the old one gives its rows up, so they are never
    * only in one object's storage. False when a segment could not be written.
    */
-  async flushShardLog(): Promise<boolean> {
+  async flushShardLog(input: { segmentsOnly?: boolean } = {}): Promise<boolean> {
     if (!(await this.bootAgain())) return false;
     const sql = durableObjectRecoverySqlExecutor(this.ctx.storage);
     for (let segments = 0; segments < 10_000; segments += 1) {
       if (!readFlushState(sql).hasPending) return true;
-      const result = await flushPending(this.roomEnv.DATA, sql, this.storageId, Date.now(), {}, this.config);
+      // `segmentsOnly`: durable is enough (a split's last step waits on it);
+      // the manifest catches up on this shard's next flush.
+      const result = await flushPending(this.roomEnv.DATA, sql, this.storageId, Date.now(), input.segmentsOnly ? { manifest: false } : {}, this.config);
       if (!result.flushed) return false;
     }
     return false;
@@ -2821,8 +2850,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const ops = (envelope as { ops?: unknown } | null)?.ops;
     if (!Array.isArray(ops)) return [];
     const keys: string[] = [];
-    for (const raw of ops as Array<{ op?: unknown; namespace?: unknown; id?: unknown; field?: unknown; by?: unknown } | null>) {
-      if (raw?.op !== "adjust" || typeof raw.namespace !== "string" || typeof raw.id !== "string" || typeof raw.field !== "string" || typeof raw.by !== "number" || !(raw.by > 0)) continue;
+    for (const raw of ops as Array<{ op?: unknown; namespace?: unknown; id?: unknown; field?: unknown; by?: unknown; hold?: { action?: unknown } } | null>) {
+      // Units come back by an increment, or by a hold that is released.
+      const returns = typeof raw?.by === "number" && (raw.by > 0 || raw.hold?.action === "release");
+      if (raw?.op !== "adjust" || typeof raw.namespace !== "string" || typeof raw.id !== "string" || typeof raw.field !== "string" || !returns) continue;
       const namespace = findNamespace(raw.namespace);
       if (namespace === undefined || !namespace.attributes[raw.field]?.stock) continue;
       const here = stockHere(sql, namespace, raw.id, raw.field);
@@ -3098,6 +3129,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
       );
       if (due.length === 0) break;
       const release = (hold: (typeof due)[number]) => ({ op: "adjust", namespace: hold.model, id: hold.row, field: hold.field, by: 0, hold: { id: hold.hold, action: "release" } });
+      // A quantity this brings back from none: the other shards hear of it.
+      const refills = this.stockRefills(sql, { ops: due.map(release) });
       try {
         if ((await this.stockWrite({ txId: crypto.randomUUID(), ops: due.map(release) })) === null) break;
       } catch (error) {
@@ -3106,6 +3139,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
         for (const hold of due) await this.stockWrite({ txId: crypto.randomUUID(), ops: [release(hold)] }).catch(() => undefined);
       }
       this.metrics.count("stock.expired", due.length);
+      if (refills.length > 0) await this.tellStockRefilled(refills);
       if (due.length < 100) break;
     }
     const next = sql.one<{ until: number | null }>(`SELECT MIN(until) AS until FROM "${pools.table}" WHERE hold IS NOT NULL AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, pools.table)?.until;
@@ -3170,8 +3204,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // While this runs, a prepared shard that asks hears "pending"; every way
     // out, a refusal, a timeout or a throw included, ends that.
     this.deciding.set(part.txId, (this.deciding.get(part.txId) ?? 0) + 1);
+    const refills = this.stockRefills(sql, part.envelope);
     try {
-      return await this.decide(sql, part, aborted);
+      const vote = await this.decide(sql, part, aborted);
+      if (vote.ok && refills.length > 0 && !vote.result?.deduped) await this.tellStockRefilled(refills);
+      return vote;
     } finally {
       const left = (this.deciding.get(part.txId) ?? 1) - 1;
       if (left > 0) this.deciding.set(part.txId, left);
@@ -3224,6 +3261,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // Nothing held: it was applied already, or never prepared here.
     if (held === null || held.txId !== txId) return { ok: true };
     const sql = durableObjectSqlExecutor(this.ctx.storage);
+    const refills = this.stockRefills(sql, held.envelope);
     let result: TxResult;
     try {
       result = await this.applyEnvelope(held.claim, held.envelope, (tx) => tx.exec(`DELETE FROM "_tapedb_tx_prepared"`));
@@ -3238,6 +3276,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (this.preparedTx?.txId === txId) this.releasePrepared();
     { const holdsEnd = stampHolds(held.envelope); if (holdsEnd !== null) await this.ensureAlarmBy(holdsEnd); }
     await this.afterWrite(sql, held.envelope, result);
+    if (refills.length > 0 && !result.deduped) await this.tellStockRefilled(refills);
     return { ok: true, result: { txId: result.txId, seq: result.seq, applied: result.applied, ...(result.deduped ? { deduped: true } : {}) } };
   }
 
@@ -5478,7 +5517,13 @@ const AUTO_SPLIT_WINDOW_S = 30;
 /** How often one write goes back to the other shards for more of a t.stock() quantity. */
 const STOCK_BORROW_ATTEMPTS = 3;
 /** How long a quantity that no shard had any of is taken to be gone, before asking again. */
-const STOCK_EMPTY_MS = 500;
+/**
+ * How long a shard remembers that a quantity has none left on any shard.
+ * Every way units come back (an increment, a hold released or run out, on
+ * one shard or in a transaction across shards) tells the other shards, which
+ * forget it at once; this bounds only a notice that was lost.
+ */
+const STOCK_EMPTY_MS = 5_000;
 /** How long a transfer waits for the shard that asked to confirm it, before this shard delivers it. */
 const STOCK_SETTLE_MS = 5_000;
 

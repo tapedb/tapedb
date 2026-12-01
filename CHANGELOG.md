@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+From the 0.6.4 drill on Cloudflare, which passed but had 840 buyers refused with `shard_splitting`, splits holding writes up to 2 s, and hold p99 at 6.7 s:
+
+- Fixed: a split whose last step failed (a Durable Object storage error while it stored its state) kept the shard holding writes until its alarm retried, so buyers were refused `shard_splitting` for seconds. The shard now takes writes again at once and the split goes on by itself shortly after.
+- A split holds writes for less. Inside the fence, the shard receiving the rows now only puts its last log segment in R2; the manifest, which recovery treats as a lower bound because it lists every segment in R2 anyway, is updated by the next ordinary flush. That is one R2 call where there were three.
+- `t.stock()` near a sell-out makes far fewer calls between shards. Every way seats come back (a hold released or run out, a transaction committed across shards, stock added) now tells the other shards, so a shard that found none anywhere remembers that for 5 s instead of 0.5 s and asks again only when told seats returned.
+- `scripts/onsale-cloud.sh` tries the deploy three times, as Cloudflare's API answers 503 now and then.
+
 ## 0.6.4 - 2026-11-30
 
 From the on-sale drill on Cloudflare, which passed on 0.6.3 with a split holding writes 1.5 to 5 s and hold p99 rising to 12 s as sections sold out:
