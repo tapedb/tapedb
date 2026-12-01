@@ -10,6 +10,10 @@
  *
  *   STOCK_SIM=1 bun test bench/onsale/stock-sim.test.ts
  *
+ * SIM_COLOCATE=1 picks each order's id so it lands on its section's shard:
+ * the hold (placed by the order's id) then never needs seats from another
+ * shard. It measures what borrowing costs.
+ *
  * Latency here is this process's, not Cloudflare's; the call counts are what
  * carry over (the 0.6.6 drill's telemetry showed shards asking each other
  * about 120 times a second for seats they almost never found).
@@ -22,7 +26,7 @@ import { WORKSPACE_ROLE_LEVELS } from "../../src/claims";
 import { signRoleClaim } from "../../src/mint";
 import { model, role, schema, t } from "../../src/schema";
 import { shardName } from "../../src/engine/r2-keys";
-import { HASH_SPACE, type ShardDirectory } from "../../src/shards/directory";
+import { HASH_SPACE, shardForKey, type ShardDirectory } from "../../src/shards/directory";
 import { useStoredDirectorySource } from "../../src/shards/router";
 import { storeDirectory } from "../../src/shards/stored";
 import { FakeR2Bucket } from "../../test/fixtures/test-support";
@@ -119,7 +123,8 @@ test.skipIf(process.env.STOCK_SIM !== "1")("stock traffic of an on-sale across s
   const buyer = async (n: number) => {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const section = sections[Math.floor(random() * sections.length)]!;
-      const order = `o-${n}-${attempt}`;
+      let order = `o-${n}-${attempt}`;
+      if (process.env.SIM_COLOCATE === "1") for (let k = 0; shardForKey(directory, order) !== shardForKey(directory, section); k += 1) order = `o-${n}-${attempt}-${k}`;
       const seats = 1 + Math.floor(random() * 2);
       const started = performance.now();
       let answer = { status: 0, code: null as string | null };

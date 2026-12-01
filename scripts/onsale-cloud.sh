@@ -20,6 +20,8 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${ONSALE_DIR:-$HOME/tapedb-onsale}"
 NAME="${ONSALE_NAME:-tapedb-onsale}"
 ARGS="${ONSALE_ARGS:---sections 500 --seats 200 --buyers 250000 --minutes 10 --concurrency 2000 --presplit 8 --splits 6}"
+# ONSALE_COLOCATE=1: each order on its section's shard, so no hold borrows seats (scripts/onsale.mjs --colocate).
+if [ "${ONSALE_COLOCATE:-}" = "1" ]; then ARGS="$ARGS --colocate"; fi
 # Signing in to Cloudflare needs the terminal, so it comes before the log.
 if ! npx -y wrangler whoami 2>/dev/null | grep -q "associated with"; then npx -y wrangler login; fi
 
