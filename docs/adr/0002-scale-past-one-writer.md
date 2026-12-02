@@ -1199,3 +1199,12 @@ takes its section's seats on one shard. The on-sale drill with that schema
 4.7 s for 0.6.3 with holds placed by their ids. Shards short of a quantity
 ask the others one at a time again (0.6.4 asked all at once, which made late
 sales slower on every version that did).
+
+**A shorter fence (2026-12-02, 0.6.9).** The directory is stored before
+writes are held; the new shard answers everything "retry shortly" until the
+old shard releases it, after the last rows went across. The new shard's log
+reaches R2 after writes resume, before the old shard deletes its copy. On
+Cloudflare a split held writes for 65 to 244 ms (0.6.8: 0.6 to 1.3 s): the
+last drain and the release call. The aim of 100 ms was met by two of six
+splits; the rest is the drain, which shrinks with fewer writes noted
+between the last catch-up and the fence.
