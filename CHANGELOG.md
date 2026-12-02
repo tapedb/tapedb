@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.8 - 2026-12-02
+
+Holds can be kept with their section (`hold.key`), and shards ask each other for stock one at a time again. On Cloudflare, the on-sale drill with the keyed schema had hold p99 782 ms (0.6.6: 11.7 s; 0.6.3: 4.7 s) and 0 to 1 failed buyers. 0.6.7 was tagged but never published to npm; its changes are in this release.
 
 - Holds take a key: `{ decrement: 2, hold: { id, for: "5m", key: section } }`, ended with `{ confirm: id, key: section }`. The hold lives on the shard of that partition key instead of the one its id hashes to, and a split moves it by the key. With orders partitioned by their section and holds keyed by it, a hold takes its section's seats on one shard and never asks another. Measured on Cloudflare with the on-sale drill: holds without borrowing (`--colocate`) had p99 606 ms against 4.7 s, and 1.0 to 1.3 s late in the sale against 11 to 12 s; Cloudflare's traces showed slow holds were chains of 14 to 50 calls asking other shards for seats, each waiting in that shard's queue. A key on the hold with the order on another shard makes each hold a transaction across two shards, which was worse in the stock simulator (API.md, Holds).
 - The on-sale drill: `--colocate` (order ids picked on their section's shard) and `--keyed` (the schema in `bench/onsale/tapedb.keyed.schema.ts`, orders partitioned by section, holds keyed by section; `ONSALE_KEYED=1 bash scripts/onsale-cloud.sh` deploys it as its own Worker).
@@ -8,7 +10,7 @@
 - `bench/onsale/stock-sim.test.ts`: the on-sale's stock traffic on 8 shards in one process, counted: calls between shards, calls that found nothing, and buyers refused as sold out while seats were free. Runs in a checkout of any version, for comparing them before a change goes to Cloudflare.
 - `scripts/onsale-cloud.sh` with `ONSALE_FROM_CHECKOUT=1` builds and deploys the code of the checkout it runs in, so a change is tried on Cloudflare before it is released.
 
-## 0.6.7 - 2026-12-01
+## 0.6.7 - 2026-12-01 (tagged, not published; in 0.6.8)
 
 From the 0.6.6 drill on Cloudflare, which passed with 0 failed and hold p99 11.7 s (29 s on 0.6.5), but sold 99,457 of 100,000 seats. Cloudflare's telemetry showed the load late in the sale: about 120 `stockGive` calls a second between shards, almost none of which found a seat, from shards asking all the others again each time their 5 s memory of "sold out" ran out.
 
