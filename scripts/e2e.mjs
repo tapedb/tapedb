@@ -918,8 +918,60 @@ export default schema({
     const sources = crowd.map((response) => response.headers.get("x-tapedb-view"));
     assert.equal(sources.filter((source) => source === "hit").length >= 40, true, JSON.stringify(sources));
     assert.equal((await fetch(`${url}/engine/workspaces/${randomUUID()}/views/spots?aisle=A`)).status, 404);
+    // Sixteen shards (ADR 0002, phase 1's check): the widest range split
+    // each time, then every check again across all of them.
+    const ranges = async () => (await (await fetch(`${url}/engine/workspaces/${workspace}/shards`, { headers: { authorization: `Bearer ${token}` } })).json()).ranges;
+    for (let count = new Set((await ranges()).map((range) => range.shard)).size; count < 16; count += 1) {
+      const list = await ranges();
+      let widest = list[0];
+      let width = -1;
+      list.forEach((range, index) => {
+        const span = (list[index + 1]?.from ?? 2 ** 32) - range.from;
+        if (span > width) { width = span; widest = range; }
+      });
+      assert.match(shards("split", "--shard", widest.shard), /Split done/);
+    }
+    assert.match(shards(), /16 shard\(s\)/);
+    // Every row once, in order, children with their parents.
+    assert.equal(await db.account.count(), 370);
+    assert.deepEqual((await db.account.findMany({ where: { owner: "drill" }, orderBy: { id: "asc" }, take: 300 })).map((row) => row.id), ids);
+    assert.equal(await db.entry.count(), 50);
+    assert.equal((await db.account.findMany({ where: { id: { in: ids.slice(0, 50) } }, include: { entries: true }, take: 50 })).every((row) => row.entries.length === 1), true);
+    assert.equal(await db.post.count({ where: { feed: "main" } }), 90);
+    assert.deepEqual((await db.post.findMany({ where: { feed: "main" }, orderBy: { at: "desc" }, take: 10 })).map((row) => row.at), newest);
+    // A transaction over rows on every shard commits on all of them; one that a shard refuses, on none.
+    const wide = Array.from({ length: 160 }, (_, n) => `wide-${n}`);
+    await db.$transaction(wide.map((id) => db.account.create({ data: { id, owner: "wide", balance: 3 } })));
+    assert.equal(await db.account.count({ where: { owner: "wide" } }), 160);
+    await assert.rejects(db.$transaction([...Array.from({ length: 160 }, (_, n) => db.account.create({ data: { id: `nope-${n}`, owner: "nope" } })), db.account.create({ data: { id: ids[3], owner: "nope" } })]));
+    assert.equal(await db.account.count({ where: { owner: "nope" } }), 0);
+    // The quantity still sells once per seat, from all sixteen.
+    await db.show.update({ where: { id: "gig" }, data: { seats: { increment: 32 } } });
+    const sixteenRush = await Promise.allSettled(Array.from({ length: 96 }, (_, n) => buy(3000 + n)));
+    let sold16 = sixteenRush.filter((result) => result.status === "fulfilled").length;
+    for (let n = 3100; sold16 < 32 && n < 3400; n += 1) {
+      try { await buy(n); sold16 += 1; } catch { await sleep(600); }
+    }
+    assert.equal(sold16, 32);
+    await sleep(600);
+    await assert.rejects(buy(3500));
+    assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 0, moving: 0, held: 0 });
+    assert.equal(await db.ticket.count(), 237);
+    // Unique across sixteen shards, and a global index read.
+    const emails16 = Array.from({ length: 8 }, (_, n) => `sixteen${n}@unique.test`);
+    const signups16 = await Promise.allSettled(Array.from({ length: 80 }, (_, n) => db.member.create({ data: { email: emails16[n % 8], name: `s${n}` } })));
+    assert.equal(signups16.filter((result) => result.status === "fulfilled").length, 8);
+    assert.equal((await db.member.findMany({ where: { email: { in: emails16 } } })).length, 8);
+    assert.deepEqual((await db.pass.findMany({ where: { eventId: "ev-1" }, orderBy: { n: "asc" } })).map((row) => row.n), Array.from({ length: 20 }, (_, n) => n * 3 + 1));
+    // One export, consistent across sixteen.
+    const text16 = await (await fetch(`${url}/engine/workspaces/${workspace}/export`, { headers: { authorization: `Bearer ${token}` } })).text();
+    const lines16 = text16.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    assert.equal(lines16[0].shards, 16);
+    assert.equal(lines16.filter((line) => line.type === "row" && line.model === "account").length, 530);
+    assert.equal(lines16.at(-1).consistent, true);
+
     db.$close();
-    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, a published view served from the cache, five of forty sign-ups with five emails kept unique across shards, reads through a global index, one export`);
+    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards and again over sixteen, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, a published view served from the cache, five of forty sign-ups with five emails kept unique across shards, reads through a global index, one export`);
   } catch (error) {
     console.log(log.join("").split("\n").slice(-40).join("\n"));
     throw error;
