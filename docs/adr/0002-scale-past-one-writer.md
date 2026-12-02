@@ -157,6 +157,17 @@ shard's rate. Three tools cover the cases that matter:
   shards. A decrement takes from a local pool and pools rebalance in the
   background, and the sum can never go below zero. This is general-admission
   tickets, inventory and rate budgets.
+
+  Measured on Cloudflare (2026-12-01, BENCHMARKS.md): pools serve one busy
+  quantity well, but many quantities each sold from every shard do not. In
+  the on-sale drill, 500 sections and orders on random shards, about 14 of
+  15 holds borrowed seats from another shard; late in the sale a slow hold
+  was a chain of 14 to 50 such calls, each queued behind buyers on the shard
+  it asked, and hold p99 reached 11 to 12 s. With each order and its hold
+  kept on the section's shard (`partitionBy("section")` and `hold.key`,
+  0.6.8), no hold borrows: p99 782 ms, 1.9 to 2.4 s late in the sale. So
+  many quantities go with their rows; pools are for one quantity too busy
+  for a shard.
 - **Bucketed keys.** `partitionBy("roomId", { buckets: 16 })` spreads one
   key's rows over sixteen shards. Writes go to one bucket each; reads merge
   the buckets in order. This is a busy chat room or an activity feed.
@@ -1179,3 +1190,12 @@ still open: the 16-shard end-to-end run, a prepared part reaching R2 only
 at the next flush, merging SQL aggregate totals across shards, and 2PC
 steps on the tape for workspaces with personal fields.
 
+**Holds with their rows (2026-12-02, 0.6.8).** A hold takes a key
+(`hold: { id, for, key }`) and lives on that key's shard instead of the one
+its id hashes to; a split moves it by the key, which its `hold` column
+records. With orders partitioned by section and holds keyed by it, a hold
+takes its section's seats on one shard. The on-sale drill with that schema
+(`--keyed`) passed on Cloudflare with hold p50 58 ms and p99 782 ms, against
+4.7 s for 0.6.3 with holds placed by their ids. Shards short of a quantity
+ask the others one at a time again (0.6.4 asked all at once, which made late
+sales slower on every version that did).

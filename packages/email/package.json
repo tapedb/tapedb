@@ -1,6 +1,6 @@
 {
   "name": "@tapedb/email",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "description": "Email sending for tapedb: one mailer over Cloudflare Email Service, with a local inbox in development.",
   "keywords": [
     "tapedb",
@@ -29,7 +29,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@tapedb/tapedb": "0.6.7"
+    "@tapedb/tapedb": "0.6.8"
   },
   "engines": {
     "node": ">=22.18"
