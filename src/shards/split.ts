@@ -450,6 +450,8 @@ export interface SplitBatch {
    * it. The source stores the directory before its last rows go across.
    */
   readonly hold?: boolean;
+  /** The source's last batch: the new shard serves from when it is stored. */
+  readonly release?: boolean;
   /**
    * The first batch of a full copy: the new shard empties its model tables
    * first. It is in no directory, so whatever it holds is left from a copy

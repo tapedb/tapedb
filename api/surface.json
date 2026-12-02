@@ -2542,6 +2542,7 @@
           "deletes": "readonly { table: string; id: string; }[] | undefined",
           "session": "string | undefined",
           "hold": "boolean | undefined",
+          "release": "boolean | undefined",
           "reset": "boolean | undefined"
         }
       },

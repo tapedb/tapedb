@@ -1501,20 +1501,22 @@ export class WorkspaceRoom extends DurableObject<Env> {
       let fenceMs = 0;
       // Where the time writes were held went, step by step.
       // Inside the fence, step by step; and the steps that run while writes go on.
-      const phases = { quiesceMs: 0, drainMs: 0, releaseMs: 0, storeMs: 0, publishMs: 0 };
-      const outside = { storeMs: 0, flushMs: 0 };
+      const phases = { quiesceMs: 0, drainMs: 0, storeMs: 0, publishMs: 0 };
+      const outside = { storeMs: 0, flushMs: 0, catchUpMs: 0 };
       // Writes are held from the moment the record says "fencing".
       let holdStarted = split.state === "fencing" ? Date.now() : 0;
       // Rows, with what belongs to them, to the new shard. The floor is read
       // per batch: while the shard takes writes its sequence still moves.
-      const send = async (rows: Array<{ table: string; row: SqlRow }>, deletes: Array<{ table: string; id: string }> = []) => {
-        if (rows.length === 0 && deletes.length === 0) return;
+      // `release` rides on the last call: the new shard serves as its last rows land.
+      const send = async (rows: Array<{ table: string; row: SqlRow }>, deletes: Array<{ table: string; id: string }> = [], extra: { receipts?: ReadonlyArray<{ id: string; ops_hash: SqlValue; at: SqlValue }>; release?: boolean } = {}) => {
+        const receipts = extra.receipts ?? [];
+        if (rows.length === 0 && deletes.length === 0 && receipts.length === 0 && !extra.release) return;
         const ids = rows.map(({ table, row }) => ({ table, id: String(row.id) }));
         noteMoving(sql, ids);
         // Read before the call: a row written during it is noted and sent again.
         const audit = this.config.audit ? auditOf(sql, ids) : [];
-        await target.acceptSplitRows({ source: this.storageId, session: record!.session, floor: highWater(), rows, deletes, vectorState: vectorStateOf(sql, ids) });
-        for (let at = 0; at < audit.length; at += SPLIT_BATCH_ROWS) await target.acceptSplitRows({ source: this.storageId, session: record!.session, floor: highWater(), rows: [], audit: audit.slice(at, at + SPLIT_BATCH_ROWS) });
+        await target.acceptSplitRows({ source: this.storageId, session: record!.session, floor: highWater(), rows, deletes, vectorState: vectorStateOf(sql, ids), ...(receipts.length > 0 ? { receipts: [...receipts] } : {}), release: extra.release === true && audit.length === 0 });
+        for (let at = 0; at < audit.length; at += SPLIT_BATCH_ROWS) await target.acceptSplitRows({ source: this.storageId, session: record!.session, floor: highWater(), rows: [], audit: audit.slice(at, at + SPLIT_BATCH_ROWS), release: extra.release === true && at + SPLIT_BATCH_ROWS >= audit.length });
       };
       const sendReceipts = async (next: (after: string) => Array<{ id: string; ops_hash: SqlValue; at: SqlValue }>) => {
         for (let after = ""; ;) {
@@ -1525,8 +1527,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
         }
       };
       // Sends what the triggers noted until at most `leave` notes remain.
-      const drain = async (leave: number) => {
-        for (let rounds = 0; dirtyCount(sql) > leave && rounds < 10_000; rounds += 1) {
+      const drain = async (leave: number, until = Number.POSITIVE_INFINITY) => {
+        for (let rounds = 0; dirtyCount(sql) > leave && rounds < 10_000 && Date.now() < until; rounds += 1) {
           // Not `passed` while notes are taken and not yet arrived: a split
           // cut off here copies everything again when it resumes.
           save({ ...record!, passed: false });
@@ -1592,6 +1594,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
             save({ ...record!, stored: true, epoch: next.epoch });
             outside.storeMs = Date.now() - storing;
           }
+          // Shipping the log and storing the directory took moments while
+          // writes went on; catch up once more, so the fence has little to send.
+          const catching = Date.now();
+          await drain(SPLIT_FENCE_LAST_ROWS, catching + SPLIT_CATCH_UP_MS);
+          outside.catchUpMs = Date.now() - catching;
           holdStarted = Date.now();
           save({ ...record!, state: "fencing" });
           if (!(await this.quiesceWrites(SPLIT_QUIESCE_MS))) {
@@ -1601,15 +1608,22 @@ export class WorkspaceRoom extends DurableObject<Env> {
         }
         const fencedAt = Date.now();
         phases.quiesceMs = fencedAt - (holdStarted || fencedAt);
-        await drain(0);
+        // The last rows, and the release with the last of them.
+        for (let rounds = 0; rounds < 10_000; rounds += 1) {
+          save({ ...record!, passed: false });
+          const taken = takeDirty(sql, split.at, split.to, undefined, record!.placements ?? {});
+          const receipts = takeReceipts(sql);
+          const last = dirtyCount(sql) === 0;
+          await send(taken.rows, taken.deletes, { receipts, release: last });
+          save({ ...record!, passed: true });
+          if (last) break;
+        }
         phases.drainMs = Date.now() - fencedAt;
         // The new shard's log reaches R2 after writes resume, before this
         // shard deletes what it gave away (dropping, below): until then this
         // shard keeps its hidden copy, so nothing waits on R2 here.
         // Everything has gone across: the new shard may serve.
-        const releasing = Date.now();
-        await target.releaseSplit({ source: this.storageId });
-        phases.releaseMs = Date.now() - releasing;
+        // The new shard was released with the last rows, above.
         let next = record!.next;
         if (!record!.stored || next === undefined) {
           // A split begun before 0.6.9: it stores the directory here, as it did then.
@@ -1758,6 +1772,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (!batch.reset && !inSplitSession(sql, batch.session)) throw new Error("split_session_lost: the new shard no longer holds this copy; it starts again.");
     const seq = acceptRows(sql, this.config, batch);
     if (batch.reset) this.splitReceivingCache = batch.hold === true;
+    // The source's last rows: this shard serves from now, with nothing between.
+    if (batch.release) {
+      releaseReceiving(sql);
+      this.splitReceivingCache = false;
+    }
     await this.scheduleNextDurabilityAlarm(Date.now());
     return seq;
   }
@@ -5709,6 +5728,10 @@ const AUTO_SPLIT_COOLDOWN_MS = 30_000;
 
 /** A split holds writes once this few rows written during the copy are still to send. */
 const SPLIT_FENCE_AT_ROWS = 200;
+/** The catch-up just before the fence goes down to this many noted rows, */
+const SPLIT_FENCE_LAST_ROWS = 20;
+/** for at most this long. */
+const SPLIT_CATCH_UP_MS = 2_000;
 /** How long a split waits for writes in progress before its last step. */
 const SPLIT_QUIESCE_MS = 5_000;
 
