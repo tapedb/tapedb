@@ -126,6 +126,19 @@ export interface SplitRecord {
   readonly at: number;
   /** The directory stored at `published`. */
   readonly epoch?: number;
+  /**
+   * The directory this split stores, kept from before it is stored: a split
+   * that stopped between the two finds it, and does not plan another.
+   */
+  readonly next?: ShardDirectory;
+  /**
+   * True once `next` is in R2. It is stored before writes are held, while the
+   * new shard still answers every request "retry shortly" until this shard
+   * releases it at the fence; so the fence holds writes only for the last
+   * rows to go across. A record written before 0.6.9 has neither, and stores
+   * the directory inside the fence as it did then.
+   */
+  readonly stored?: boolean;
 }
 
 
@@ -432,6 +445,12 @@ export interface SplitBatch {
   /** The copy this batch belongs to (SplitRecord.session). */
   readonly session?: string;
   /**
+   * With `reset`: the new shard answers every request "retry shortly" until
+   * the source releases it (`releaseReceiving`), even once a directory names
+   * it. The source stores the directory before its last rows go across.
+   */
+  readonly hold?: boolean;
+  /**
    * The first batch of a full copy: the new shard empties its model tables
    * first. It is in no directory, so whatever it holds is left from a copy
    * that was abandoned, and rows deleted on the source since would stay.
@@ -440,6 +459,18 @@ export interface SplitBatch {
 }
 
 export const SPLIT_SESSION_TABLE = "_tapedb_split_session";
+/** On a new shard: the copy it is still taking, and serves nothing until released. */
+export const SPLIT_RECEIVING_TABLE = "_tapedb_split_receiving";
+
+/** True while this new shard takes a copy it must not serve yet (SplitBatch.hold). */
+export function splitReceiving(sql: SqlExecutor): boolean {
+  return hasTable(sql, SPLIT_RECEIVING_TABLE) && sql.one<{ id: string }>(`SELECT id FROM "${SPLIT_RECEIVING_TABLE}" LIMIT 1`) !== null;
+}
+
+/** The source took its last rows across: this shard serves from now. */
+export function releaseReceiving(sql: SqlExecutor): void {
+  if (hasTable(sql, SPLIT_RECEIVING_TABLE)) sql.exec(`DELETE FROM "${SPLIT_RECEIVING_TABLE}"`);
+}
 
 /** True when this shard is taking the copy `session`. */
 export function inSplitSession(sql: SqlExecutor, session: string | undefined): boolean {
@@ -517,6 +548,9 @@ export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: Sp
       sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_SESSION_TABLE}" (id TEXT NOT NULL)`);
       sql.exec(`DELETE FROM "${SPLIT_SESSION_TABLE}"`);
       if (batch.session !== undefined) sql.exec(`INSERT INTO "${SPLIT_SESSION_TABLE}" (id) VALUES (?)`, batch.session);
+      sql.exec(`CREATE TABLE IF NOT EXISTS "${SPLIT_RECEIVING_TABLE}" (id TEXT NOT NULL)`);
+      sql.exec(`DELETE FROM "${SPLIT_RECEIVING_TABLE}"`);
+      if (batch.hold) sql.exec(`INSERT INTO "${SPLIT_RECEIVING_TABLE}" (id) VALUES (?)`, batch.session ?? "");
     }
     const columnsOf = new Map<string, Set<string>>();
     for (const { table, row } of batch.rows) {

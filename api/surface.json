@@ -1256,8 +1256,9 @@
           "resumeVectorPurge": "() => Promise<VectorPurgeStatus | null>",
           "vectorInventory": "() => Promise<string[]>",
           "fetch": "(request: Request) => Promise<Response>",
-          "splitShard": "(input?: { at?: number; placements?: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number; phases?: Record<string, number>; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
+          "splitShard": "(input?: { at?: number; placements?: SplitPlacements; }) => Promise<{ ok: true; directory: ShardDirectory; shard: string; moved: number; fenceMs: number; phases?: Record<string, number>; outside?: Record<string, number>; } | { ok: false; code: SplitErrorCode | StoreDirectoryErrorCode; message: string; }>",
           "acceptSplitRows": "(batch: SplitBatch & { source: string; }) => Promise<number>",
+          "releaseSplit": "(input: { source: string; }) => Promise<boolean>",
           "flushShardLog": "(input?: { segmentsOnly?: boolean; }) => Promise<boolean>",
           "reloadShardDirectory": "(known?: ShardDirectory) => Promise<number>",
           "eraseSubjectOnShard": "(subject: string) => Promise<void>",
@@ -2540,6 +2541,7 @@
           "vectorState": "readonly SqlRow[] | undefined",
           "deletes": "readonly { table: string; id: string; }[] | undefined",
           "session": "string | undefined",
+          "hold": "boolean | undefined",
           "reset": "boolean | undefined"
         }
       },
