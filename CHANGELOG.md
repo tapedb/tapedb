@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.6.11 - 2026-12-02
+
+Every split holds writes for under 100 ms at peak load on Cloudflare: 31 to 98 ms over 24 splits in four on-sale runs, against 122 to 314 ms for 0.6.10 in the same runs. The on-sale drill also passes with 16 shards before the doors open.
 
 - A split holds writes for less at peak load. It catches up once more just before the fence (down to 20 noted rows, for at most 2 s), since shipping the new shard's log and storing the directory take moments while writes go on; and the new shard is released by the batch that carries the last rows, one call instead of two. On Cloudflare the last drain had taken up to 626 ms at the busiest moment of a sale.
+- The end-to-end shards drill (`bun run test:e2e`) goes on to 16 shards, splitting the widest range each time, and checks ordered reads, transactions across shards, stock, unique indexes and an export at that size.
 
 ## 0.6.10 - 2026-12-02
 
