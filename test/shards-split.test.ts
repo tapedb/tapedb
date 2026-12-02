@@ -218,6 +218,43 @@ describe("splitting a shard", () => {
     expect(everything).toHaveLength(31);
   });
 
+  test("rows written while the directory is stored go across before writes are held; the last of them carry the release", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 30; i++) await h.insert(`c${i}`, `key-${i}`, i);
+    // Every batch the new shard takes: how many rows, whether it releases, and whether writes were held.
+    const batches: Array<{ rows: number; release: boolean; fenced: boolean }> = [];
+    let releaseCalls = 0;
+    h.hooks.beforeAccept = async () => {
+      const room = h.rooms.get(shardName(WS, 1))!.room as unknown as { acceptSplitRows(b: { rows: unknown[]; release?: boolean }): Promise<number>; releaseSplit(i: unknown): Promise<boolean>; watched?: boolean };
+      if (room.watched) return;
+      room.watched = true;
+      const accept = room.acceptSplitRows.bind(room);
+      room.acceptSplitRows = async (batch) => {
+        const source = h.rooms.get(WS)!.room as unknown as { splitRecord: { state: string } | null };
+        batches.push({ rows: batch.rows.length, release: batch.release === true, fenced: source.splitRecord?.state === "fencing" });
+        return accept(batch);
+      };
+      const release = room.releaseSplit.bind(room);
+      room.releaseSplit = async (input) => { releaseCalls += 1; return release(input); };
+    };
+    // While the directory is stored, 200 rows are written on keys of both halves.
+    const put = h.data.put.bind(h.data);
+    h.data.put = (async (key: string, ...rest: unknown[]) => {
+      const done = await (put as (k: string, ...r: unknown[]) => Promise<unknown>)(key, ...rest);
+      if (key.endsWith("shards.json")) for (let i = 0; i < 200; i++) await h.insert(`late${i}`, `key-${i % 12}`, i);
+      return done;
+    }) as typeof h.data.put;
+    expect((await h.split()).status).toBe(200);
+    const fenced = batches.filter((batch) => batch.fenced);
+    // Inside the fence: one call, at most the last few rows, and it releases.
+    expect(fenced).toHaveLength(1);
+    expect(fenced[0]!.rows).toBeLessThanOrEqual(20);
+    expect(fenced[0]!.release).toBe(true);
+    expect(releaseCalls).toBe(0);
+    expect([...h.rowsOn(WS), ...h.rowsOn(shardName(WS, 1))]).toHaveLength(230);
+  });
+
   test("the directory is stored before writes are held, and the new shard serves nothing until the old one releases it", async () => {
     useStoredDirectorySource();
     const h = harness();
