@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A split holds writes only for the last rows to go across. The new directory is stored in R2 before writes are held, while the new shard answers every request, transaction part and call for stock "retry shortly" until the old shard releases it at the fence; then the old shard hides what it gave away and serves again. On Cloudflare storing the directory took 0.2 to 0.6 s of the time writes were held. A split begun on an older version finishes the old way.
 - A split holds writes for less: the new shard's log goes to R2 after writes resume, before the old shard deletes the rows it gave away, instead of while writes are held. On Cloudflare that step took 0.3 to 0.6 s of the 0.6 to 1.3 s writes were held. Until the log is in R2 the old shard keeps its hidden copy; if it cannot be shipped, the split goes on by itself later.
 
 ## 0.6.8 - 2026-12-02

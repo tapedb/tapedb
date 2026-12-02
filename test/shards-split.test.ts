@@ -6,6 +6,7 @@
  */
 
 import { Database } from "bun:sqlite";
+import { SHARDS_HEADER } from "../src/shards/moved";
 import { afterEach, describe, expect, mock, test } from "bun:test";
 
 import { WORKSPACE_ROLE_LEVELS } from "../src/claims";
@@ -215,6 +216,54 @@ describe("splitting a shard", () => {
     expect(stored.epoch).toBe(1);
     const everything = [...h.rowsOn(WS), ...h.rowsOn(shardName(WS, 1))];
     expect(everything).toHaveLength(31);
+  });
+
+  test("the directory is stored before writes are held, and the new shard serves nothing until the old one releases it", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 30; i++) await h.insert(`e${i}`, `key-${i}`, i);
+    const seen: Array<{ fenced: boolean; status: number; code: string | null; busy: boolean }> = [];
+    const put = h.data.put.bind(h.data);
+    h.data.put = (async (key: string, ...rest: unknown[]) => {
+      const done = await (put as (k: string, ...r: unknown[]) => Promise<unknown>)(key, ...rest);
+      if (key.endsWith("shards.json")) {
+        // Stored: the old shard still takes writes; the new one, named now, answers "retry".
+        const source = h.rooms.get(WS)!.room as unknown as { splitRecord: { state: string } | null };
+        const target = h.rooms.get(shardName(WS, 1))!.room as unknown as { fetch(r: Request): Promise<Response>; stockGive(i: unknown): Promise<{ busy?: boolean }> };
+        const answer = await target.fetch(new Request("https://room/transact", { method: "POST", headers: { [SHARDS_HEADER]: "2:1", "content-type": "application/json" }, body: "{}" }));
+        const body = (await answer.json().catch(() => ({}))) as { error?: { code?: string } };
+        const gift = await target.stockGive({ namespace: "message", id: "x", field: "n", need: 1, to: WS });
+        seen.push({ fenced: source.splitRecord?.state === "fencing", status: answer.status, code: body.error?.code ?? null, busy: gift.busy === true });
+      }
+      return done;
+    }) as typeof h.data.put;
+    expect((await h.split()).status).toBe(200);
+    expect(seen).toEqual([{ fenced: false, status: 503, code: "shard_splitting", busy: true }]);
+    // Released: the new shard serves, and every row is on exactly one shard.
+    expect((await h.insert("after-release", "key-3", 3)).status).toBe(200);
+    expect([...h.rowsOn(WS), ...h.rowsOn(shardName(WS, 1))]).toHaveLength(31);
+  });
+
+  test("a split that stopped right after storing its directory goes on with it, and plans no other", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 30; i++) await h.insert(`r${i}`, `key-${i}`, i);
+    // The directory reaches R2, then the call fails as if the shard stopped there.
+    const put = h.data.put.bind(h.data);
+    let fail = true;
+    h.data.put = (async (key: string, ...rest: unknown[]) => {
+      const done = await (put as (k: string, ...r: unknown[]) => Promise<unknown>)(key, ...rest);
+      if (fail && key.endsWith("shards.json")) { fail = false; throw new Error("put: network connection lost"); }
+      return done;
+    }) as typeof h.data.put;
+    expect((await h.split()).status).toBe(503);
+    expect((await readStoredDirectory(h.data as never, WS))!.directory.epoch).toBe(1);
+    await h.rooms.get(WS)!.room.alarm();
+    const directory = (await readStoredDirectory(h.data as never, WS))!.directory;
+    expect(directory.epoch).toBe(1);
+    expect(directory.ranges.map((range) => range.shard)).toEqual([WS, shardName(WS, 1)]);
+    expect((await h.insert("after", "key-5", 5)).status).toBe(200);
+    expect([...h.rowsOn(WS), ...h.rowsOn(shardName(WS, 1))]).toHaveLength(31);
   });
 
   test("the new shard's log reaches R2 after writes resume, and the old shard deletes its copy only once it has", async () => {
