@@ -289,6 +289,25 @@ those two (reports in `bench/results/onsale-cloud-2026-12-01-*.json`):
 | 0.6.8, `--keyed` | 0.6 to 1.3 s | 58 ms / 782 ms / 3 s | 1 | The schema an app would write (`bench/onsale/tapedb.keyed.schema.ts`): orders partitioned by section, holds keyed by section. Late-sale p99 per 15 s 1.9 to 2.4 s. The one failure was an HTTP 502 the Worker never logged, from Cloudflare's edge; the drill gives up on a 502, the client's outbox sends the write again. |
 | main f6ecf70, `--keyed` | 65 to 244 ms | 41 ms / 1039 ms / 5 s | 0 | The directory stored before writes are held, and the new shard's log shipped after: writes are held for the last drain (42 to 199 ms) and the release of the new shard (23 to 136 ms). Two of six splits under 100 ms. Late-sale p99 per 15 s 2.2 to 2.6 s, as on 0.6.8. |
 
+**Compared on Cloudflare itself (2026-12-02).** The drill run from Cloudflare
+(`bench/onsale/cloud/loadgen.js`: 400 Durable Objects as buyers, so no
+laptop's network in the numbers, which are lower than the runs above for
+that reason), against the keyed schema, the versions alternated:
+
+| Run | Writes held per split | Split done in | Hold p50 / p99 | Failed |
+| --- | --- | --- | --- | --- |
+| 0.6.8 | 782 to 1,092 ms | 4 to 14 s | 53 / 325 ms | 0 |
+| main 07be08a | 140 to 286 ms, one 980 | 10 to 220 s | 42 / 264 ms | 0 |
+| 0.6.8 | 516 to 725 ms | 3 to 7 s | 36 / 165 ms | 0 |
+| main 07be08a | 59 to 98 ms | 6 to 242 s | 28 / 361 ms | 0 |
+| 0.6.10 (af85ce6) | 183 to 449 ms | 5 to 20 s | 59 / 341 ms | 0 |
+
+Hold p99 for one version varies from run to run by more than it differs
+between these versions. Writes held per split does not: 0.6.10 holds them
+for a third to a fifth as long. 07be08a's first split took minutes to end
+under load, a bug fixed in 0.6.10 (#193). Reports: `runs/` in the
+`tapedb-loadgen` R2 bucket.
+
 0.6.7 remembers "sold out" for 30 s, which every seat-returned notice
 clears, and makes a transfer delivered late send one too.
 

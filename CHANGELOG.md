@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.10 - 2026-12-02
+
+What 0.6.9 was to be, with its bug fixed. Splits hold writes for 59 to 449 ms on Cloudflare (0.6.8: 516 to 1,092 ms in the same runs) and finish in seconds.
 
 - Fixed: after a split, the old shard waited minutes under load before deleting the rows it gave away (220 to 240 s for a split on Cloudflare, against 3 to 13 s on 0.6.8). It waits for the new shard's log to reach R2, and the new shard, already serving, kept adding to it; the wait ended only at a quiet moment. It now waits only for the log up to when it asked. 0.6.9 has this bug and was not published to npm.
 
