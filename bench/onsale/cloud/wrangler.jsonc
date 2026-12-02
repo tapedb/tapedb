@@ -1,0 +1,25 @@
+// The on-sale drill's load generator (loadgen.js), deployed by Workers Builds
+// from main when this folder changes. Runs start from R2: put a spec at
+// queue/next.json in the tapedb-loadgen bucket; the cron trigger picks it up
+// within a minute. TAPEDB_CLAIM_SECRET is a secret set on the Worker, the
+// same as the drill deployment's (tapedb-drill).
+{
+  "name": "tapedb-loadgen",
+  "main": "loadgen.js",
+  "compatibility_date": "2026-12-01",
+  // Buyers reach the drill deployment's workers.dev address over the public
+  // internet, as clients do, not as a Worker calling a Worker of the same account.
+  "compatibility_flags": ["global_fetch_strictly_public"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "CONDUCTOR", "class_name": "Conductor" },
+      { "name": "CROWD", "class_name": "Crowd" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Conductor", "Crowd"] }],
+  "r2_buckets": [{ "binding": "LOADGEN", "bucket_name": "tapedb-loadgen" }],
+  "triggers": { "crons": ["* * * * *"] },
+  // A crowd plays about 2,500 requests in one invocation of its alarm.
+  "limits": { "cpu_ms": 300000, "subrequests": 50000 },
+  "observability": { "enabled": true }
+}
