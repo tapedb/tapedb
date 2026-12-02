@@ -217,6 +217,34 @@ describe("splitting a shard", () => {
     expect(everything).toHaveLength(31);
   });
 
+  test("the new shard's log reaches R2 after writes resume, and the old shard deletes its copy only once it has", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 30; i++) await h.insert(`d${i}`, `key-${i}`, i);
+    // The new shard's segment-only flush, the one before the deletes, fails until let through.
+    let shipping = false;
+    h.hooks.beforeAccept = async () => {
+      const room = h.rooms.get(shardName(WS, 1))!.room as unknown as { flushShardLog(input?: { segmentsOnly?: boolean }): Promise<boolean>; patched?: boolean };
+      if (room.patched) return;
+      const flush = room.flushShardLog.bind(room);
+      room.flushShardLog = async (input) => (input?.segmentsOnly && !shipping ? false : flush(input));
+      room.patched = true;
+    };
+    const stopped = await h.split();
+    expect(stopped.status).toBe(503);
+    // Published: the directory names the new shard, and writes are taken.
+    expect((await readStoredDirectory(h.data as never, WS))!.directory.epoch).toBe(1);
+    expect((await h.insert("after", "key-2", 2)).status).toBe(200);
+    // The moved rows are still on the old shard, hidden, not deleted.
+    const hidden = () => (h.rooms.get(WS)!.db.query(`SELECT COUNT(*) AS n FROM "_tapedb_split_hidden"`).get() as { n: number }).n;
+    expect(hidden()).toBeGreaterThan(0);
+    // Once the log ships, the alarm finishes the split and the copy goes.
+    shipping = true;
+    await h.rooms.get(WS)!.room.alarm();
+    expect(hidden()).toBe(0);
+    expect([...h.rowsOn(WS), ...h.rowsOn(shardName(WS, 1))]).toHaveLength(31);
+  });
+
   test("rows written, changed and deleted while the copy runs arrive as they ended up", async () => {
     useStoredDirectorySource();
     const h = harness();

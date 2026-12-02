@@ -1559,18 +1559,9 @@ export class WorkspaceRoom extends DurableObject<Env> {
         phases.quiesceMs = fencedAt - (holdStarted || fencedAt);
         await drain(0);
         phases.drainMs = Date.now() - fencedAt;
-        // This shard deletes what it gave away; first the new shard's copy
-        // must be in R2, not only in that object's storage.
-        const flushing = Date.now();
-        // Only the segment: once it is in R2 the rows are durable, since
-        // recovery replays every segment it lists. The manifest, already
-        // written by the flush before the fence, catches up afterwards.
-        const flushed = await target.flushShardLog({ segmentsOnly: true });
-        phases.flushMs = Date.now() - flushing;
-        if (!flushed) {
-          save({ ...record!, state: "copying" });
-          return { ok: false, code: "shard_splitting", message: "The new shard could not ship its log to R2, so nothing was published; ask again to go on." };
-        }
+        // The new shard's log reaches R2 after writes resume, before this
+        // shard deletes what it gave away (dropping, below): until then this
+        // shard keeps its hidden copy, so nothing waits on R2 here.
         const plan = planSplit(current, this.storageId, split.at);
         if (plan.target !== split.target || plan.from !== split.from || plan.to !== split.to) {
           return { ok: false, code: "split_conflict", message: "The shard directory changed while this split copied rows; nothing was published. Ask again to start over." };
@@ -1613,6 +1604,26 @@ export class WorkspaceRoom extends DurableObject<Env> {
         this.metrics.observe("splitFence", fenceMs);
         const others = shardsOf(directory).filter((shard) => shard !== this.storageId);
         await Promise.allSettled(others.map((shard) => this.shardStub(shard).reloadShardDirectory(directory)));
+      }
+
+      // The new shard's copy must be in R2, not only in that object's
+      // storage, before this shard deletes its own. Only the segment: once it
+      // is in R2 the rows are durable, since recovery replays every segment
+      // it lists; the manifest catches up at the next flush. Asked again
+      // after a split resumed here, it ships whatever is still pending.
+      if (split.target && split.target !== this.storageId) {
+        const flushing = Date.now();
+        let flushed = false;
+        for (let attempt = 0; attempt < 4 && !flushed; attempt += 1) {
+          if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+          flushed = await target.flushShardLog({ segmentsOnly: true }).catch(() => false);
+        }
+        phases.flushMs = Date.now() - flushing;
+        if (!flushed) {
+          // Published, so it cannot go back: it goes on from here later.
+          void this.ensureAlarmBy(Date.now() + 5_000).catch(() => undefined);
+          return { ok: false, code: "shard_splitting", message: "The new shard could not ship its log to R2 yet; the moved rows stay here, hidden, until it has. The split goes on by itself." };
+        }
       }
 
       // Dropping: the rows given away are hidden from every read, and go a
