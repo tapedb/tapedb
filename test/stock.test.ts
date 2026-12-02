@@ -377,7 +377,9 @@ describe("t.stock() across shards", () => {
     const event = idOn(0, "show");
     await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 20 } }]);
     for (const index of [1, 2, 3]) expect((await h.buy(event, idOn(index, "x"))).status).toBe(200);
-    expect(h.held(event).pools.filter((n) => n > 0).length).toBe(3);
+    // Shards ask each other in a random order, so which ones are left holding seats varies; more than one always is.
+    expect(h.held(event).total).toBe(17);
+    expect(h.held(event).pools.filter((n) => n > 0).length).toBeGreaterThan(1);
     expect((await h.transact([{ op: "delete", namespace: "event", id: event }])).status).toBe(200);
     expect(h.held(event).total).toBe(0);
     for (const shard of h.rooms.keys()) expect(h.rooms.get(shard)!.db.query(`SELECT COUNT(*) AS n FROM tapedb_stock WHERE "row" = ?`).get(event)).toEqual({ n: 0 });
