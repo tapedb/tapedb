@@ -266,6 +266,25 @@ describe("splitting a shard", () => {
     expect([...h.rowsOn(WS), ...h.rowsOn(shardName(WS, 1))]).toHaveLength(31);
   });
 
+  test("shipping a shard's log stops at what was there when asked, while writes keep coming", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 5; i++) await h.insert(`f${i}`, `key-${i}`, i);
+    // Every segment put lets one more write in, as a shard serving under load does.
+    const put = h.data.put.bind(h.data);
+    let segments = 0;
+    let written = 0;
+    h.data.put = (async (key: string, ...rest: unknown[]) => {
+      const done = await (put as (k: string, ...r: unknown[]) => Promise<unknown>)(key, ...rest);
+      if (key.includes("/log/") && written < 50) { segments += 1; written += 1; await h.insert(`more${written}`, `key-${written}`, written); }
+      return done;
+    }) as typeof h.data.put;
+    const room = (await h.room(WS)) as unknown as { flushShardLog(input?: { segmentsOnly?: boolean }): Promise<boolean> };
+    expect(await room.flushShardLog({ segmentsOnly: true })).toBe(true);
+    // One segment, maybe two: not one for every write that came in meanwhile.
+    expect(segments).toBeLessThanOrEqual(2);
+  });
+
   test("the new shard's log reaches R2 after writes resume, and the old shard deletes its copy only once it has", async () => {
     useStoredDirectorySource();
     const h = harness();

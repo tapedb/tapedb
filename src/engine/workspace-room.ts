@@ -1790,8 +1790,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
   async flushShardLog(input: { segmentsOnly?: boolean } = {}): Promise<boolean> {
     if (!(await this.bootAgain())) return false;
     const sql = durableObjectRecoverySqlExecutor(this.ctx.storage);
+    // What is in the log now. A shard that serves meanwhile keeps adding to
+    // it; waiting for it to run dry would wait for a quiet moment, minutes
+    // under load. Only what was there when asked must reach R2.
+    const through = sql.exec<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM "_tx_log"`).toArray()[0]?.seq ?? 0;
     for (let segments = 0; segments < 10_000; segments += 1) {
-      if (!readFlushState(sql).hasPending) return true;
+      const state = readFlushState(sql);
+      if (!state.hasPending || state.lastSeq >= through) return true;
       // `segmentsOnly`: durable is enough (a split's last step waits on it);
       // the manifest catches up on this shard's next flush.
       const result = await flushPending(this.roomEnv.DATA, sql, this.storageId, Date.now(), input.segmentsOnly ? { manifest: false } : {}, this.config);
