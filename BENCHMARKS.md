@@ -308,6 +308,27 @@ for a third to a fifth as long. 07be08a's first split took minutes to end
 under load, a bug fixed in 0.6.10 (#193). Reports: `runs/` in the
 `tapedb-loadgen` R2 bucket.
 
+**0.6.11 against 0.6.10 (2026-12-02).** The same drill, alternated, then
+again with 16 shards before the doors open (`presplit` 15; 22 shards by the
+end of the sale):
+
+| Run | Shards at start | Writes held per split | Split done in | Hold p50 / p99 | Failed |
+| --- | --- | --- | --- | --- | --- |
+| main c3d643d | 9 | 31 to 98 ms | 5 to 10 s | 54 / 293 ms | 0 |
+| 0.6.10 | 9 | 192 to 310 ms | 6.7 to 12 s | 61 / 440 ms | 0 |
+| main c3d643d | 9 | 64 to 91 ms | 6.7 to 12.3 s | 50 / 263 ms | 0 |
+| 0.6.10 | 9 | 122 to 314 ms | 5.5 to 10.5 s | 61 / 465 ms | 0 |
+| main 53b52da | 16 | 48 to 62 ms | 2.9 to 3.9 s | 37 / 113 ms | 0 |
+| 0.6.10 | 16 | 133 to 190 ms | 3.0 to 4.8 s | 35 / 88 ms | 0 |
+| main 53b52da | 16 | 52 to 66 ms | 3.6 to 5.5 s | 37 / 94 ms | 0 |
+
+Every one of the 24 splits on 0.6.11's code held writes under 100 ms; none
+of 0.6.10's 18 did. Hold p99 is lower with 9 shards and the same with 16,
+within the run-to-run spread. One run (the third) had a single hold of
+17.6 s two minutes into the sale, far from any split; the other six runs'
+slowest holds were 1.3 to 4.6 s. Reports: `runs/g1-*` to `runs/g7-*` in
+the `tapedb-loadgen` R2 bucket.
+
 0.6.7 remembers "sold out" for 30 s, which every seat-returned notice
 clears, and makes a transfer delivered late send one too.
 

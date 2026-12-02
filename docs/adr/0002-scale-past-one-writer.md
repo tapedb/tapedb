@@ -1208,3 +1208,13 @@ Cloudflare a split held writes for 65 to 244 ms (0.6.8: 0.6 to 1.3 s): the
 last drain and the release call. The aim of 100 ms was met by two of six
 splits; the rest is the drain, which shrinks with fewer writes noted
 between the last catch-up and the fence.
+
+**Met: under 100 ms (2026-12-02, 0.6.11).** The old shard catches up once
+more right before the fence, down to 20 noted rows for at most 2 s, since
+shipping the new shard's log and storing the directory take moments while
+writes go on; and the batch carrying the last rows releases the new shard,
+so the fence is one call. On Cloudflare every split held writes for 31 to
+98 ms, 24 splits over four on-sale runs, with 9 and with 16 shards at the
+start (0.6.10: 122 to 314 ms). The drill passed with 16 shards before the
+doors open and 22 by the end, 0 failed buyers, and the end-to-end drill
+checks a workspace at 16 shards.
