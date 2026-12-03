@@ -42,19 +42,23 @@ import type { SqlExecutor, SqlRow, SqlValue } from "./tx-sql";
 import { fromStoredValue } from "./value-to-api";
 import { WEBHOOK_SIGNATURE_HEADER, webhookSignature } from "./webhook-sign";
 
-/** The write operations a webhook can subscribe to. */
-export type WebhookEvent = "create" | "update" | "delete";
+/**
+ * What a webhook can subscribe to: a row created, updated or deleted, or a
+ * `t.stock()` hold that ran out before it was confirmed or released (the
+ * engine gave its units back).
+ */
+export type WebhookEvent = "create" | "update" | "delete" | "hold.expired";
 
 /** Every event, in the order a write produces them. */
-export const WEBHOOK_EVENTS: readonly WebhookEvent[] = ["create", "update", "delete"];
+export const WEBHOOK_EVENTS: readonly WebhookEvent[] = ["create", "update", "delete", "hold.expired"];
 
 /** One endpoint `defineTapeDB({ webhooks })` delivers to. */
 export interface WebhookOptions {
   /** Where the POST goes: an http or https URL. */
   url: string;
-  /** Which operations are delivered: any of create, update, delete. */
+  /** Which events are delivered: any of create, update, delete, hold.expired. */
   events: readonly WebhookEvent[];
-  /** Only these models, by API name; every model when omitted. */
+  /** Only these models, by API name; every model of the app when omitted. */
   models?: readonly string[];
   /**
    * HMAC-SHA256 key for `X-Tapedb-Signature`. Store it in the Worker's
@@ -78,8 +82,15 @@ export interface WebhookEventPayload {
   /**
    * The row after the write, with personal fields left out; for a delete, the
    * values it had (its id always). `null` when the row could not be read.
+   * For `hold.expired`, the row the hold took from, as it is after the units
+   * came back to this shard.
    */
   row: Record<string, unknown> | null;
+  /**
+   * For `hold.expired`: the hold's id, the stock field, how many units it
+   * gave back, and the key it was placed with when it had one.
+   */
+  hold?: { id: string; field: string; amount: number; key?: string };
 }
 
 /** Change rows captured inside a transaction, before they become events. */
@@ -122,7 +133,7 @@ export interface ConfiguredWebhook {
   secret: string;
 }
 
-const ACTION_FOR: Record<WebhookEvent, "INSERT" | "UPDATE" | "DELETE"> = {
+const ACTION_FOR: Partial<Record<WebhookEvent, "INSERT" | "UPDATE" | "DELETE">> = {
   create: "INSERT",
   update: "UPDATE",
   delete: "DELETE",
@@ -154,12 +165,12 @@ export function resolveWebhooks(
       invalid(`${where}.secret must be a non-empty string.`);
     }
     if (!Array.isArray(option.events) || option.events.length === 0) {
-      invalid(`${where}.events must list at least one of create, update, delete.`);
+      invalid(`${where}.events must list at least one of create, update, delete, hold.expired.`);
     }
     const events = new Set<WebhookEvent>();
     for (const event of option.events) {
       if (!WEBHOOK_EVENTS.includes(event)) {
-        invalid(`${where}.events has ${JSON.stringify(event)}; use create, update or delete.`);
+        invalid(`${where}.events has ${JSON.stringify(event)}; use create, update, delete or hold.expired.`);
       }
       events.add(event);
     }
@@ -275,10 +286,12 @@ export function installWebhookCapture(sql: SqlExecutor, hooks: readonly Configur
   if (hooks.length === 0) return;
   createTables(sql);
   const actions = new Set<"INSERT" | "UPDATE" | "DELETE">();
-  for (const hook of hooks) for (const event of hook.events) actions.add(ACTION_FOR[event]);
+  // A hold's expiry is recorded by the expiry itself (tx-apply.ts), not by a trigger.
+  for (const hook of hooks) for (const event of hook.events) if (ACTION_FOR[event] !== undefined) actions.add(ACTION_FOR[event]);
   const watched = watchedModels(hooks);
   for (const model of Object.values(NAMESPACES)) {
-    if (watched !== null && !watched.has(model.apiName)) continue;
+    // "Every model" is the app's: the engine's own ($stock, $unique, ...) only when named.
+    if (watched === null ? model.apiName.startsWith("$") : !watched.has(model.apiName)) continue;
     for (const action of actions) sql.exec(captureTrigger(model, action));
   }
 }
@@ -379,7 +392,10 @@ export function drainWebhookChanges(
   // update that ends in a delete is a delete.
   const merged = new Map<string, ChangeRow>();
   for (const change of changes) {
-    const key = `${change.table_name}\u001f${change.row_id}`;
+    // Each expired hold is its own event, beside the row's own change.
+    const key = change.action === "hold_expired"
+      ? `${change.table_name}\u001f${change.row_id}\u001fhold\u001f${change.before ?? ""}`
+      : `${change.table_name}\u001f${change.row_id}`;
     const prior = merged.get(key);
     if (prior === undefined) {
       merged.set(key, change);
@@ -397,15 +413,22 @@ export function drainWebhookChanges(
       const model = namespaceForTable(String(change.table_name));
       if (model === undefined) continue;
       const op: WebhookEvent =
-        change.action === "insert" ? "create" : change.action === "update" ? "update" : "delete";
+        change.action === "hold_expired" ? "hold.expired" : change.action === "insert" ? "create" : change.action === "update" ? "update" : "delete";
       const matching = hooks.filter(
-        (hook) => (hook.models === null || hook.models.has(model.apiName)) && hook.events.has(op)
+        (hook) => (hook.models === null ? !model.apiName.startsWith("$") : hook.models.has(model.apiName)) && hook.events.has(op)
       );
       if (matching.length === 0) continue;
 
       const seq = Number(change.seq);
       let row: Record<string, unknown> | null;
-      if (op === "delete") {
+      let hold: WebhookEventPayload["hold"];
+      if (op === "hold.expired") {
+        hold = parseHold(change.before);
+        if (hold === undefined) continue;
+        // The row may be on another shard, or gone: its id is what it was.
+        const stored = sql.one<SqlRow>(`SELECT * FROM "${model.table}" WHERE id = ?`, change.row_id);
+        row = stored === undefined ? { id: String(change.row_id) } : projectRow(model, stored, String(change.row_id));
+      } else if (op === "delete") {
         row = deletedRow(model, change.before, String(change.row_id));
       } else {
         const stored = sql.one<SqlRow>(`SELECT * FROM "${model.table}" WHERE id = ?`, change.row_id);
@@ -424,6 +447,7 @@ export function drainWebhookChanges(
         op,
         at: Number(change.at),
         row,
+        ...(hold === undefined ? {} : { hold }),
       } satisfies WebhookEventPayload);
 
       for (const hook of matching) {
@@ -450,6 +474,17 @@ export function drainWebhookChanges(
     return queued;
   });
   return emitted;
+}
+
+function parseHold(raw: string | null): WebhookEventPayload["hold"] {
+  if (raw === null) return undefined;
+  try {
+    const value = JSON.parse(raw) as { id?: unknown; field?: unknown; amount?: unknown; key?: unknown };
+    if (typeof value.id !== "string" || typeof value.field !== "string" || typeof value.amount !== "number") return undefined;
+    return { id: value.id, field: value.field, amount: value.amount, ...(typeof value.key === "string" ? { key: value.key } : {}) };
+  } catch {
+    return undefined;
+  }
 }
 
 // ---- Delivery ------------------------------------------------------------------

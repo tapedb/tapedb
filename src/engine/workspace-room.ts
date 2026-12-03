@@ -2539,7 +2539,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // Unique values another shard keeps are written only by a transaction
     // the Worker builds across shards, which reaches this shard by RPC.
     if (isEngineOnlyEnvelope(envelope)) {
-      return json({ ok: false, error: { code: "invalid_op", message: "A unique op or an index list is the engine's own; a client cannot send one." } }, 400);
+      return json({ ok: false, error: { code: "invalid_op", message: "A unique op, an index list or a hold's expiry is the engine's own; a client cannot send one." } }, 400);
     }
 
     try {
@@ -2982,7 +2982,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const keys: string[] = [];
     for (const raw of ops as Array<{ op?: unknown; namespace?: unknown; id?: unknown; field?: unknown; by?: unknown; hold?: { action?: unknown } } | null>) {
       // Units come back by an increment, or by a hold that is released.
-      const returns = typeof raw?.by === "number" && (raw.by > 0 || raw.hold?.action === "release");
+      const returns = typeof raw?.by === "number" && (raw.by > 0 || raw.hold?.action === "release" || raw.hold?.action === "expire");
       if (raw?.op !== "adjust" || typeof raw.namespace !== "string" || typeof raw.id !== "string" || typeof raw.field !== "string" || !returns) continue;
       const namespace = findNamespace(raw.namespace);
       if (namespace === undefined || !namespace.attributes[raw.field]?.stock) continue;
@@ -3307,7 +3307,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
       );
       if (due.length === 0) break;
       // The hold's id is in its row's id; the `hold` column is where it is placed (its key).
-      const release = (hold: (typeof due)[number]) => ({ op: "adjust", namespace: hold.model, id: hold.row, field: hold.field, by: 0, hold: { id: holdIdOf(hold.id, hold.model, hold.row, hold.field), action: "release" } });
+      // An expiry, not a release: it ends the hold only if its time is still
+      // up when it runs, so a hold extended since this read stays.
+      const at = Date.now();
+      const release = (hold: (typeof due)[number]) => ({ op: "adjust", namespace: hold.model, id: hold.row, field: hold.field, by: 0, hold: { id: holdIdOf(hold.id, hold.model, hold.row, hold.field), action: "expire", at } });
       // A quantity this brings back from none: the other shards hear of it.
       const refills = this.stockRefills(sql, { ops: due.map(release) });
       try {
@@ -5755,7 +5758,11 @@ function txBusy(): Response {
 export function isEngineOnlyEnvelope(envelope: unknown): boolean {
   if (typeof envelope !== "object" || envelope === null) return false;
   const { index, ops, wholeOpsHash } = envelope as { index?: unknown; ops?: unknown; wholeOpsHash?: unknown };
-  return index !== undefined || wholeOpsHash !== undefined || (Array.isArray(ops) && ops.some((op) => (op as { op?: unknown } | null)?.op === "unique"));
+  return index !== undefined || wholeOpsHash !== undefined || (Array.isArray(ops) && ops.some((op) => {
+    const raw = op as { op?: unknown; hold?: { action?: unknown } } | null;
+    // An expiry ends a hold whatever the hold's writer meant: only the alarm sends one.
+    return raw?.op === "unique" || raw?.hold?.action === "expire";
+  }));
 }
 
 function statusForTxError(code: TxErrorCode): number {

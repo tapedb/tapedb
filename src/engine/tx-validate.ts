@@ -100,7 +100,7 @@ export interface ValidatedAdjustOp {
   min?: number;
   max?: number;
   /** A hold on a `t.stock()` field: taken (with `until`), or confirmed or released (with `action`). */
-  hold?: { id: string; key?: string; until?: number; action?: "confirm" | "release" };
+  hold?: { id: string; key?: string; until?: number; at?: number; action?: HoldAction };
 }
 
 /** Claims or frees one unique value on the shard that owns it (tx-unique.ts). */
@@ -386,7 +386,15 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
 /** Longest a hold may last: a day. */
 export const MAX_HOLD_SECONDS = 86_400;
 
-function validateHold(raw: unknown, by: number, context: ValidationContext): { id: string; key?: string; until?: number; action?: "confirm" | "release" } {
+/**
+ * What a transaction can do to a hold it names. `extend` gives it a new end;
+ * `expire` is the engine's own, from the alarm that ends holds whose time is
+ * up: it releases the hold only if its end is at or before `at`, so a hold
+ * extended meanwhile stays.
+ */
+export type HoldAction = "confirm" | "release" | "extend" | "expire";
+
+function validateHold(raw: unknown, by: number, context: ValidationContext): { id: string; key?: string; until?: number; at?: number; action?: HoldAction } {
   if (!isPlainObject(raw)) throw invalidOp("adjust hold must be { id, seconds } or { id, action }.", context);
   const id = raw.id;
   if (typeof id !== "string" || id.length === 0 || id.length > 128) throw invalidOp("A hold's id is a string of 1 to 128 characters.", context);
@@ -394,12 +402,25 @@ function validateHold(raw: unknown, by: number, context: ValidationContext): { i
   const key = raw.key;
   if (key !== undefined && (typeof key !== "string" || key.length === 0 || key.length > 512)) throw invalidOp("A hold's key is a string of 1 to 512 characters.", context);
   const placed = key === undefined ? {} : { key };
+  if (raw.action === "expire") {
+    if (by !== 0 || typeof raw.at !== "number" || !Number.isFinite(raw.at)) throw invalidOp("An expiry takes by: 0 and the time it ran.", context);
+    return { id, ...placed, action: "expire", at: raw.at };
+  }
+  if (raw.action === "extend") {
+    if (by !== 0) throw invalidOp("Extending a hold takes by: 0.", context);
+    return { id, ...placed, action: "extend", until: holdEnd(raw, context) };
+  }
   if (raw.action !== undefined) {
-    if (raw.action !== "confirm" && raw.action !== "release") throw invalidOp('A hold\'s action is "confirm" or "release".', context);
+    if (raw.action !== "confirm" && raw.action !== "release") throw invalidOp('A hold\'s action is "confirm", "release" or "extend".', context);
     if (by !== 0 || raw.seconds !== undefined || raw.until !== undefined) throw invalidOp("Confirming or releasing a hold takes by: 0 and no time.", context);
     return { id, ...placed, action: raw.action };
   }
   if (!(by < 0)) throw invalidOp("A hold takes units: by must be below zero.", context);
+  return { id, ...placed, until: holdEnd(raw, context) };
+}
+
+/** When a hold taken or extended ends: its `until`, or `seconds` from now. */
+function holdEnd(raw: Record<string, unknown>, context: ValidationContext): number {
   let until = raw.until;
   if (until === undefined && raw.seconds !== undefined) {
     if (typeof raw.seconds !== "number" || !Number.isInteger(raw.seconds) || raw.seconds < 1 || raw.seconds > MAX_HOLD_SECONDS) throw invalidOp(`A hold lasts a whole number of seconds from 1 to ${MAX_HOLD_SECONDS}.`, context);
@@ -410,7 +431,7 @@ function validateHold(raw: unknown, by: number, context: ValidationContext): { i
   if (typeof until !== "number" || !Number.isFinite(until)) throw invalidOp("A hold needs seconds, or until in milliseconds since the epoch.", context);
   // A replay meets holds that have ended since; a new one may not outlast a day.
   if (until > Date.now() + (MAX_HOLD_SECONDS + 60) * 1000) throw invalidOp(`A hold lasts at most ${MAX_HOLD_SECONDS} seconds.`, context);
-  return { id, ...placed, until };
+  return until;
 }
 
 /**
@@ -425,7 +446,7 @@ export function stampHolds(envelope: unknown, now: number = Date.now()): number 
   for (const op of ops as Array<Record<string, unknown> | null>) {
     if (op?.op !== "adjust" || !isPlainObject(op.hold)) continue;
     const hold = op.hold as Record<string, unknown>;
-    if (hold.action !== undefined) continue;
+    if (hold.action !== undefined && hold.action !== "extend") continue;
     if (hold.until === undefined && typeof hold.seconds === "number" && Number.isInteger(hold.seconds) && hold.seconds >= 1 && hold.seconds <= MAX_HOLD_SECONDS) {
       // `seconds` stays: a retry of the same write is the same write (tx-hash.ts).
       op.hold = { ...hold, until: now + hold.seconds * 1000 };

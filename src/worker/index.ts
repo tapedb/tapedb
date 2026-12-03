@@ -459,7 +459,7 @@ async function transactFetch(env: Env, workspaceId: string, request: Request, pl
     } catch {
       return apiError(400, "invalid_body", "Request body must be JSON.");
     }
-    if (isEngineOnlyEnvelope(envelope)) return apiError(400, "invalid_op", "A unique op or an index list is the engine's own; a client cannot send one.");
+    if (isEngineOnlyEnvelope(envelope)) return apiError(400, "invalid_op", "A unique op, an index list or a hold's expiry is the engine's own; a client cannot send one.");
     const spread = typeof envelope.clientTxId === "string" ? envelope.clientTxId : crypto.randomUUID();
 
     // Unique values another shard keeps (tx-unique.ts): a shard that meets

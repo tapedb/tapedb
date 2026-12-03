@@ -16,6 +16,8 @@ import type { SqlExecutor, SqlValue } from "./tx-sql";
 import { RowMovedError, StockError, TxError } from "./tx-types";
 import { applyUnique, settleUnique, type UniqueRun } from "./tx-unique";
 import { SPLIT_HIDDEN_TABLE } from "./query-compile";
+import { WEBHOOK_CHANGES_TABLE } from "./webhooks";
+import type { HoldAction } from "./tx-validate";
 import {
   isLinkOp,
   requiredColumns,
@@ -149,24 +151,54 @@ export function holdIdOf(rowId: string, model: string, row: string, field: strin
 }
 
 /**
- * Confirms or releases a hold on this shard. Confirmed, its units are gone
- * for good; released, they go back to this shard's part, the row's column
- * when the row is here.
+ * Confirms, releases, extends or expires a hold on this shard. Confirmed,
+ * its units are gone for good; released or expired, they go back to this
+ * shard's part, the row's column when the row is here; extended, it ends
+ * later. An expiry, the engine's own, ends only a hold whose time was up
+ * when the alarm ran (`at`), so one extended meanwhile stays.
  */
-function applyHoldAction(context: ApplyContext, op: ValidatedAdjustOp, action: "confirm" | "release", holdId: string): number {
+function applyHoldAction(context: ApplyContext, op: ValidatedAdjustOp, action: HoldAction, holdId: string): number {
   const namespace = findNamespace(op.namespace)!;
   const pools = findNamespace("$stock")!;
   const id = stockHoldId(namespace.apiName, op.id, op.field, holdId);
   // A hold a split has handed to another shard, and not yet deleted here, is
   // not here: ending it here as well would give its units back twice.
-  const held = context.sql.one<{ amount: number }>(`SELECT amount FROM ${quoteIdentifier(pools.table)} WHERE "id" = ? AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, id, pools.table);
-  if (held === undefined) {
+  const held = context.sql.one<{ amount: number; hold: string | null; until: number | null }>(`SELECT amount, hold, until FROM ${quoteIdentifier(pools.table)} WHERE "id" = ? AND "id" NOT IN (SELECT "id" FROM "${SPLIT_HIDDEN_TABLE}" WHERE "table_name" = ?)`, id, pools.table);
+  if (action === "expire") {
+    if (held === undefined || held.until === null || Number(held.until) > op.hold!.at!) return 0;
+    applyOp(context, { kind: "delete", namespace: "$stock", id });
+    returnStock(context, namespace, op, Number(held.amount));
+    if (!context.replay) captureHoldExpired(context, namespace, op, holdId, held.hold, Number(held.amount));
+    return 1;
+  }
+  // An end that has passed is an end, whether or not the alarm has run yet:
+  // a hold cannot be brought back by extending it.
+  const ended = held === undefined || (action === "extend" && held.until !== null && Number(held.until) <= context.now);
+  if (ended) {
     if (context.replay) return 0;
     throw new TxError("hold_not_found", `No hold "${holdId}" on "${namespace.apiName}.${op.field}" of "${op.id}" here: it was confirmed, released or expired, or never taken in a transaction that lands where this one does.`);
   }
+  if (action === "extend") {
+    applyOp(context, { kind: "patch", namespace: "$stock", id, values: { until: op.hold!.until! } });
+    return 1;
+  }
   applyOp(context, { kind: "delete", namespace: "$stock", id });
-  if (action === "release") returnStock(context, namespace, op, Number(held.amount));
+  if (action === "release") returnStock(context, namespace, op, Number(held!.amount));
   return 1;
+}
+
+/**
+ * Records a hold's expiry for webhooks and extensions, in the expiry's own
+ * transaction, as the capture triggers record a row's change. Nothing is
+ * recorded where no endpoint is configured (no capture table).
+ */
+function captureHoldExpired(context: ApplyContext, namespace: NamespaceDefinition, op: ValidatedAdjustOp, holdId: string, placed: string | null, amount: number): void {
+  if (context.sql.one(`SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?`, WEBHOOK_CHANGES_TABLE) === undefined) return;
+  const hold = { id: holdId, field: op.field, amount, ...(placed !== null && placed !== holdId ? { key: placed } : {}) };
+  context.sql.exec(
+    `INSERT INTO "${WEBHOOK_CHANGES_TABLE}" (seq, table_name, row_id, action, before, at) VALUES (?, ?, ?, 'hold_expired', ?, ?)`,
+    context.seq, namespace.table, op.id, JSON.stringify(hold), context.now
+  );
 }
 
 /** Adds units back to this shard's part of a quantity. */

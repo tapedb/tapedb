@@ -55,8 +55,17 @@ function splitAdjusts(model: ModelInfo, rowId: string, data: Record<string, unkn
   const adjusts: TxOp[] = [];
   for (const [key, value] of Object.entries(data)) {
     const counted = model.scalars[key]?.kind === "number" && typeof value === "object" && value !== null && !Array.isArray(value)
-      ? (value as { increment?: unknown; decrement?: unknown; min?: unknown; max?: unknown; hold?: unknown; confirm?: unknown; release?: unknown; key?: unknown })
+      ? (value as { increment?: unknown; decrement?: unknown; min?: unknown; max?: unknown; hold?: unknown; confirm?: unknown; release?: unknown; extend?: unknown; for?: unknown; key?: unknown })
       : null;
+    if (counted !== null && counted.extend !== undefined) {
+      if (!model.scalars[key]?.stock) throw new Error(`"${model.key}.update": ${key} is not a stock field: only a t.stock() field has holds.`);
+      if (Object.keys(counted).some((name) => name !== "extend" && name !== "for" && name !== "key")) throw new Error(`"${model.key}.update": ${key}.extend takes the hold's id, for, and the hold's key if it has one.`);
+      if (typeof counted.extend !== "string" || counted.extend.length === 0) throw new Error(`"${model.key}.update": ${key}.extend is the hold's id.`);
+      if (counted.key !== undefined && (typeof counted.key !== "string" || counted.key.length === 0)) throw new Error(`"${model.key}.update": ${key}.key is the key the hold was placed with.`);
+      const seconds = Math.round(holdSeconds(counted.for, `"${model.key}.update": ${key}.for`));
+      adjusts.push({ op: "adjust", namespace: model.key, id: rowId, field: key, by: 0, hold: { id: counted.extend, ...(counted.key === undefined ? {} : { key: counted.key as string }), action: "extend", seconds } });
+      continue;
+    }
     if (counted !== null && (counted.confirm !== undefined || counted.release !== undefined)) {
       if (!model.scalars[key]?.stock) throw new Error(`"${model.key}.update": ${key} is not a stock field: only a t.stock() field has holds.`);
       const action = counted.confirm !== undefined ? "confirm" : "release";

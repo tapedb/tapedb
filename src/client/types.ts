@@ -334,7 +334,8 @@ export interface TxAdjustOp extends TxOpBase {
    * or releases (they come back) the hold.
    */
   /** `key` places the hold with the rows of that partition key (its section, say); ending it needs the same key. */
-  hold?: { id: string; key?: string; seconds?: number; until?: number; action?: "confirm" | "release" };
+  /** `extend` with `seconds` (or `until`) gives a hold that has not ended a new end. */
+  hold?: { id: string; key?: string; seconds?: number; until?: number; action?: "confirm" | "release" | "extend" };
 }
 
 export interface TxLinkOp extends TxOpBase {
