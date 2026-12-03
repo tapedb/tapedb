@@ -1,6 +1,6 @@
 {
   "name": "@tapedb/cli",
-  "version": "0.6.11",
+  "version": "0.6.12",
   "description": "The tapedb command line: npx @tapedb/cli init, dev, deploy.",
   "keywords": [
     "tapedb",
@@ -24,7 +24,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@tapedb/tapedb": "0.6.11"
+    "@tapedb/tapedb": "0.6.12"
   },
   "engines": {
     "node": ">=22.18"

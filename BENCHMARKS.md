@@ -329,6 +329,25 @@ within the run-to-run spread. One run (the third) had a single hold of
 slowest holds were 1.3 to 4.6 s. Reports: `runs/g1-*` to `runs/g7-*` in
 the `tapedb-loadgen` R2 bucket.
 
+**0.6.12 against 0.6.11 (2026-12-03).** Holds now end by an expiry op and
+transactions run their checks first; the drill sends no checks, so this is
+to see that nothing else moved. The same drill, 9 shards at the start,
+alternated:
+
+| Run | Writes held per split | Split done in | Hold p50 / p99 | Failed |
+| --- | --- | --- | --- | --- |
+| 0.6.12 (0714b65) | 10 to 17 ms | 6.6 to 9.7 s | 16 / 309 ms | 0 |
+| 0.6.11 | 37 to 93 ms | 5.3 to 9.9 s | 53 / 405 ms | 0 |
+| 0.6.12 (0714b65) | 59 to 113 ms | 7.0 to 16.3 s | 58 / 439 ms | 0 |
+| 0.6.11 | 54 to 97 ms | 5.2 to 31 s | 41 / 341 ms | 0 |
+| 0.6.12 (0714b65) | 55 to 78 ms | 4.2 to 6.7 s | 41 / 244 ms | 0 |
+
+The same spread on both: one 0.6.12 split held writes for 113 ms and one
+0.6.11 split took 31 s to finish. The last step of a split is one call to
+the new shard, whose time depends on where Cloudflare places the two; the
+first run's 10 to 17 ms is the two close together. Reports: `runs/h1-*` to
+`runs/h5-*`.
+
 0.6.7 remembers "sold out" for 30 s, which every seat-returned notice
 clears, and makes a transfer delivered late send one too.
 

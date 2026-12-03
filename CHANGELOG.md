@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.12 - 2026-12-03
+
+What an on-sale needs beyond seats that sell once: holds that can be extended, an event when one runs out, and writes that check the rows first. On Cloudflare the on-sale drill ran as it did on 0.6.11 (three runs against two, alternated: 0 failed, every check passed, hold p99 244 to 439 ms against 341 to 405 ms).
 
 - **Holds can be extended**: `{ seats: { extend: orderId, for: "5m", key? } }` gives a hold that has not ended a new end, `for` from now, up to a day. A hold whose time is up cannot be extended (`hold_not_found`), even before the engine has given its units back. The new end is in the log. The engine's expiry no longer releases a hold whose end moved after the alarm looked at it.
 - **`hold.expired` events**: a webhook or an extension's `changes` that lists `"hold.expired"` gets one event per hold that ran out, with the hold's id, field, amount and key, recorded in the expiry's own transaction and delivered like every other event. For telling a live seat map the seats are free.
