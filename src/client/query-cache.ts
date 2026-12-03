@@ -121,7 +121,8 @@ export function applyOptimisticOps(
       op.op === "delete" ||
       op.op === "patchMany" ||
       op.op === "deleteMany" ||
-      op.op === "adjust"
+      op.op === "adjust" ||
+      op.op === "check"
     ) {
       continue;
     }
@@ -145,6 +146,9 @@ export function applyOptimisticOp(
   pendingValues?: ReadonlyMap<string, Record<string, unknown>>
 ): QueryResult {
   switch (op.op) {
+    // A check changes nothing; the engine's answer says whether it held.
+    case "check":
+      return data;
     // Which rows a bulk write matches is the engine's answer. The cache
     // changes the rows it holds that certainly match; rows whose match it
     // cannot judge (a relation filter, a field it does not hold) wait for the

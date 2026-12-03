@@ -364,7 +364,8 @@ function isTxOp(value: unknown): value is TxOp {
     isRecord(value) &&
     typeof value.op === "string" &&
     typeof value.namespace === "string" &&
-    typeof value.id === "string"
+    // A check that counts rows names none.
+    (typeof value.id === "string" || value.op === "check")
   );
 }
 

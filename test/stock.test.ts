@@ -580,6 +580,81 @@ describe("holds on t.stock()", () => {
     expect(await h.left(event)).toEqual({ left: 4, moving: 0, held: 0 });
   });
 
+  const extend = (event: string, id: string, until: number, key?: string) => ({ op: "adjust", namespace: "event", id: event, field: "seats", by: 0, hold: { id, ...(key === undefined ? {} : { key }), action: "extend", until } });
+  const holdUntil = (event: string, id: string, by: number, until: number, key?: string) => ({ op: "adjust", namespace: "event", id: event, field: "seats", by: -by, hold: { id, ...(key === undefined ? {} : { key }), until } });
+
+  test("an extended hold outlasts its first end and runs out at its new one", async () => {
+    const h = await harness();
+    await h.transact([{ op: "insert", namespace: "event", id: "show", values: { name: "Show", seats: 5 } }]);
+    expect((await h.transact([holdUntil("show", "h1", 2, Date.now() + 300)])).status).toBe(200);
+    expect((await h.transact([extend("show", "h1", Date.now() + 900)])).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await alarms(h);
+    expect(await h.left("show")).toEqual({ left: 3, moving: 0, held: 2 });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    await alarms(h);
+    expect(await h.left("show")).toEqual({ left: 5, moving: 0, held: 0 });
+    expect(h.held("show").total).toBe(5);
+  });
+
+  test("a hold whose time is up cannot be extended, even before the alarm gives it back", async () => {
+    const h = await harness();
+    await h.transact([{ op: "insert", namespace: "event", id: "show", values: { name: "Show", seats: 5 } }]);
+    expect((await h.transact([holdUntil("show", "h1", 2, Date.now() + 100)])).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect((await h.transact([extend("show", "h1", Date.now() + 60_000)])).code).toBe("hold_not_found");
+    expect((await h.transact([extend("show", "nobody", Date.now() + 60_000)])).code).toBe("hold_not_found");
+    await alarms(h);
+    expect(await h.left("show")).toEqual({ left: 5, moving: 0, held: 0 });
+    // Not past a day, and not a decrement.
+    expect((await h.transact([holdUntil("show", "h2", 1, Date.now() + 60_000)])).status).toBe(200);
+    expect((await h.transact([extend("show", "h2", Date.now() + 2 * 86_400_000)])).code).toBe("invalid_op");
+    expect((await h.transact([{ ...extend("show", "h2", Date.now() + 60_000), by: -1 }])).code).toBe("invalid_op");
+  });
+
+  test("an extension's end is on the tape: a shard rebuilt from it keeps the new end", async () => {
+    const h = await harness();
+    await h.transact([{ op: "insert", namespace: "event", id: "show", values: { name: "Show", seats: 5 } }]);
+    await h.transact([hold("show", "h1", 2, 60)]);
+    // In seconds, as the client sends it: the room turns them into an end before it logs the write.
+    const asked = Date.now();
+    expect((await h.transact([{ op: "adjust", namespace: "event", id: "show", field: "seats", by: 0, hold: { id: "h1", action: "extend", seconds: 3_600 } }])).status).toBe(200);
+    const shard = [...h.rooms.keys()][0]!;
+    const later = (h.rooms.get(shard)!.db.query("SELECT until FROM tapedb_stock WHERE hold = 'h1'").get() as { until: number }).until;
+    expect(later).toBeGreaterThanOrEqual(asked + 3_600_000);
+    expect(later).toBeLessThan(asked + 3_605_000);
+    await h.open(shard).room.alarm();
+    h.rooms.delete(shard);
+    const reborn = h.open(shard);
+    await reborn.context.ready;
+    for (let i = 0; i < 6; i += 1) await reborn.room.alarm();
+    expect((reborn.db.query("SELECT until FROM tapedb_stock WHERE hold = 'h1'").get() as { until: number }).until).toBe(later);
+  });
+
+  test("across shards, a keyed hold is extended where it lives, with its key", async () => {
+    const h = await harness(four);
+    const event = idOn(1, "keyed-extend");
+    await h.transact([{ op: "insert", namespace: "event", id: event, values: { name: "Show", seats: 4 } }]);
+    const order = idOn(3, "keyed-extend-order");
+    expect((await h.transact([holdUntil(event, order, 4, Date.now() + 300, event)])).status).toBe(200);
+    // Without the key it is looked for on the order's shard, where it is not.
+    expect((await h.transact([extend(event, order, Date.now() + 60_000)])).code).toBe("hold_not_found");
+    expect((await h.transact([extend(event, order, Date.now() + 60_000, event)])).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await alarms(h);
+    expect(await h.left(event)).toEqual({ left: 0, moving: 0, held: 4 });
+  });
+
+  test("an expiry is the engine's own: a client cannot send one", async () => {
+    const h = await harness();
+    await h.transact([{ op: "insert", namespace: "event", id: "show", values: { name: "Show", seats: 5 } }]);
+    await h.transact([hold("show", "h1", 2, 600)]);
+    const sent = await h.transact([{ op: "adjust", namespace: "event", id: "show", field: "seats", by: 0, hold: { id: "h1", action: "expire", at: Date.now() + 3_600_000 } }]);
+    expect(sent.status).toBe(400);
+    expect(sent.code).toBe("invalid_op");
+    expect(await h.left("show")).toEqual({ left: 3, moving: 0, held: 2 });
+  });
+
   test("a split moves a keyed hold with its key, and it ends on the shard it moved to", async () => {
     const two: ShardDirectory = { workspaceId: WS, epoch: 1, ranges: [{ from: 0, shard: shardName(WS, 0) }, { from: HASH_SPACE / 2, shard: shardName(WS, 1) }] };
     const h = await harness(two);
@@ -654,5 +729,9 @@ describe("t.stock() from the client", () => {
     expect(keyed.ops).toEqual([{ op: "adjust", namespace: "event", id: "show", field: "seats", hold: { id: "o1", key: "show", seconds: 300 }, by: -2 }]);
     expect((plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { release: "o1", key: "show" } } }) as { ops: unknown[] }).ops).toEqual([{ op: "adjust", namespace: "event", id: "show", field: "seats", by: 0, hold: { id: "o1", key: "show", action: "release" } }]);
     expect(() => plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { confirm: "o1", decrement: 1 } } as never })).toThrow("stands alone");
+    // Extended: a new end, for from now, with the key it was placed with.
+    expect((plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { extend: "o1", for: "10m", key: "show" } } }) as { ops: unknown[] }).ops).toEqual([{ op: "adjust", namespace: "event", id: "show", field: "seats", by: 0, hold: { id: "o1", key: "show", action: "extend", seconds: 600 } }]);
+    expect(() => plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { extend: "o1" } } as never })).toThrow("seconds");
+    expect(() => plan(graph, graph.event!, "update", { where: { id: "show" }, data: { seats: { extend: "o1", for: "2m", decrement: 1 } } as never })).toThrow("extend takes");
   });
 });

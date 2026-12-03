@@ -2,6 +2,7 @@ import type { RoleClaim } from "../claims";
 import { NAMESPACES, findNamespace } from "./registry";
 import type { SqlExecutor, SqlRow } from "./tx-sql";
 import { validateEnvelope, isLinkOp } from "./tx-validate";
+import { runChecks } from "./tx-check";
 import { authorizeOps, assertRowPermissions } from "./tx-permissions";
 import { appendLogEntry } from "./tx-pipeline";
 import type { DeploymentConfig } from "./config";
@@ -26,6 +27,8 @@ export function installPersonalCapture(sql: SqlExecutor): void {
 export async function runPersonalTransaction(sql: SqlExecutor, personal: PersonalRuntime, workspace: string, claim: RoleClaim, envelope: unknown, config: DeploymentConfig): Promise<TxResult> {
   if (claim.workspaceId !== workspace) throw new TxError("permission_denied", "The claim belongs to another workspace.");
   const tx = validateEnvelope(envelope); authorizeOps(claim, tx.ops);
+  // A bulk op's count is keyed by its index in the envelope, checks included.
+  const byEnvelope = (matched: Record<number, number>) => Object.fromEntries(Object.entries(matched).map(([index, count]) => [tx.opIndex[Number(index)]!, count]));
   const unique: UniqueRun | undefined = config.unique === undefined ? undefined : { scope: config.unique, declared: declaredIndex((envelope as { index?: unknown }).index), produced: [] };
   if (unique !== undefined) forgetUniqueNotes(sql);
   // Keyed: the raw ops carry plaintext personal values.
@@ -40,13 +43,16 @@ export async function runPersonalTransaction(sql: SqlExecutor, personal: Persona
     if (floor > 0 && tx.issuedAt !== undefined && tx.issuedAt <= floor) throw new TxError("retry_expired", "This write predates the workspace's retained receipts.");
   }
   const viewSql = personal.sql(sql);
+  // The conditions the writes run on, against the rows before any of them.
+  await personal.read(() => runChecks(viewSql, claim, tx.txId, tx.checks));
+  if (tx.ops.length === 0) return { txId: tx.txId, seq: sql.one<{ seq: number }>(`SELECT high_water_seq AS seq FROM "_tx_state" WHERE id = 1`)?.seq ?? 0, applied: 0 };
   const staged = await personal.read(() => sql.transactionSync(() => stageBulkOps(viewSql, claim, tx.ops)));
   const chunks = (index: number) => (function* () {
-    for (const ids of stagedIds(sql, staged.keys.get(index)!)) yield bulkChunk(tx.txId, tx.ops[index] as never, tx.rawOps[index], ids);
+    for (const ids of stagedIds(sql, staged.keys.get(index)!)) yield bulkChunk(tx.txId, tx.ops[index] as never, tx.rawOps[tx.opIndex[index]!], ids);
   })();
   try {
     const nothing = tx.ops.every((op, index) => isBulk(op) && staged.matched[index] === 0);
-    if (nothing && tx.clientTxId === undefined) return { txId: tx.txId, seq: sql.one<{ seq: number }>(`SELECT high_water_seq AS seq FROM "_tx_state" WHERE id = 1`)?.seq ?? 0, applied: 0, matched: staged.matched };
+    if (nothing && tx.clientTxId === undefined) return { txId: tx.txId, seq: sql.one<{ seq: number }>(`SELECT high_water_seq AS seq FROM "_tx_state" WHERE id = 1`)?.seq ?? 0, applied: 0, matched: byEnvelope(staged.matched) };
     const now = Date.now();
     const seq = appendLogEntry(sql, { clientTxId: tx.clientTxId ?? null, ops: "[]", opsHash: hash, at: now, userId: claim.sub, role: claim.role }, config);
     sql.exec(`DELETE FROM "_personal_changes"`);
@@ -101,6 +107,6 @@ export async function runPersonalTransaction(sql: SqlExecutor, personal: Persona
     log.push({ op: "state:end" }); log.close();
     sql.exec(`DELETE FROM "_personal_changes"`);
     finishUnique(unique);
-    return { txId: tx.txId, seq, applied, ...(tx.ops.some(isBulk) ? { matched: staged.matched } : {}) };
+    return { txId: tx.txId, seq, applied, ...(tx.ops.some(isBulk) ? { matched: byEnvelope(staged.matched) } : {}) };
   } finally { releaseStaged(sql, staged); }
 }

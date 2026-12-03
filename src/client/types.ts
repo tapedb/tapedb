@@ -272,7 +272,8 @@ export type TxOpKind =
   | "adjust"
   | "link"
   | "unlink"
-  | "delete";
+  | "delete"
+  | "check";
 
 interface TxOpBase {
   op: TxOpKind;
@@ -334,7 +335,8 @@ export interface TxAdjustOp extends TxOpBase {
    * or releases (they come back) the hold.
    */
   /** `key` places the hold with the rows of that partition key (its section, say); ending it needs the same key. */
-  hold?: { id: string; key?: string; seconds?: number; until?: number; action?: "confirm" | "release" };
+  /** `extend` with `seconds` (or `until`) gives a hold that has not ended a new end. */
+  hold?: { id: string; key?: string; seconds?: number; until?: number; action?: "confirm" | "release" | "extend" };
 }
 
 export interface TxLinkOp extends TxOpBase {
@@ -372,7 +374,25 @@ export interface TxDeleteManyOp {
   key?: string;
 }
 
+/**
+ * A condition the transaction runs on, read before its writes while the
+ * shard takes no other write: with `id`, that row exists and matches
+ * `where`; without, the rows matching `where` number at least `count.min`
+ * and at most `count.max`. Unmet, the transaction is refused with
+ * `check_failed` and writes nothing.
+ */
+export interface TxCheckOp {
+  op: "check";
+  namespace: string;
+  id?: string;
+  where?: Record<string, unknown>;
+  count?: { min?: number; max?: number };
+  /** The partition key the rows are under; a count on a workspace with several shards needs it. */
+  key?: string;
+}
+
 export type TxOp =
+  | TxCheckOp
   | TxPatchManyOp
   | TxDeleteManyOp
   | TxInsertOp

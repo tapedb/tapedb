@@ -39,6 +39,7 @@ const OP_KINDS = new Set<TxOpKind>([
   "merge",
   "adjust",
   "unique",
+  "check",
   "link",
   "unlink",
   "delete",
@@ -100,7 +101,7 @@ export interface ValidatedAdjustOp {
   min?: number;
   max?: number;
   /** A hold on a `t.stock()` field: taken (with `until`), or confirmed or released (with `action`). */
-  hold?: { id: string; key?: string; until?: number; action?: "confirm" | "release" };
+  hold?: { id: string; key?: string; until?: number; at?: number; action?: HoldAction };
 }
 
 /** Claims or frees one unique value on the shard that owns it (tx-unique.ts). */
@@ -117,6 +118,21 @@ export interface ValidatedUniqueOp {
   value: string | number;
 }
 
+/** A condition the transaction runs on (tx-check.ts). Not applied and not logged. */
+export interface ValidatedCheckOp {
+  kind: "check";
+  namespace: string;
+  /** Its index in the envelope, for the error that names it. */
+  opIndex: number;
+  id?: string;
+  where?: Record<string, unknown>;
+  min?: number;
+  max?: number;
+}
+
+/** Most rows a count may ask about: `min` and `max` up to this. */
+export const MAX_CHECK_COUNT = 1_000;
+
 export type ValidatedOp =
   | ValidatedBulkOp
   | ValidatedUniqueOp
@@ -131,6 +147,13 @@ export interface ValidatedTx {
   /** When the client first issued this transaction (ms). Retries carry the original time. */
   issuedAt?: number;
   ops: ValidatedOp[];
+  /**
+   * The checks, apart from `ops`: they are read before the writes and never
+   * applied or logged. `opIndex` maps each of `ops` back to its index in the
+   * envelope, for what is keyed by it (a bulk op's `matched`).
+   */
+  checks: ValidatedCheckOp[];
+  opIndex: number[];
   /** Original ops array, used for the stable log hash. */
   rawOps: unknown[];
   /**
@@ -193,7 +216,10 @@ export function validateEnvelope(value: unknown): ValidatedTx {
     );
   }
 
-  const ops = rawOps.map((op, opIndex) => validateOp(op, { txId, opIndex }));
+  const all = rawOps.map((op, opIndex) => isPlainObject(op) && op.op === "check" ? validateCheck(op, { txId, opIndex }) : validateOp(op, { txId, opIndex }));
+  const opIndex = all.flatMap((op, index) => (op.kind === "check" ? [] : [index]));
+  const ops = all.filter((op): op is ValidatedOp => op.kind !== "check");
+  const checks = all.filter((op): op is ValidatedCheckOp => op.kind === "check");
   const wholeOpsHash = value.wholeOpsHash;
   if (wholeOpsHash !== undefined && (typeof wholeOpsHash !== "string" || !/^[0-9a-f]{8,64}$/.test(wholeOpsHash))) {
     throw new TxError("invalid_envelope", "wholeOpsHash is the engine's own.", { txId });
@@ -204,10 +230,40 @@ export function validateEnvelope(value: unknown): ValidatedTx {
     ...(clientTxId === undefined ? {} : { clientTxId }),
     ...(issuedAt === undefined ? {} : { issuedAt }),
     ops,
+    checks,
+    opIndex,
     rawOps,
     ...(wholeOpsHash === undefined ? {} : { wholeOpsHash }),
-    logOps: rawOps.map((op, index) => loggableOp(op, ops[index]!)),
+    logOps: opIndex.map((index, at) => loggableOp(rawOps[index], ops[at]!)),
   };
+}
+
+function validateCheck(value: Record<string, unknown>, context: ValidationContext): ValidatedCheckOp {
+  const namespace = value.namespace;
+  if (typeof namespace !== "string" || findNamespace(namespace) === undefined || namespace.startsWith("$")) {
+    throw new TxError("unknown_namespace", `Unknown namespace "${String(namespace)}".`, { txId: context.txId, opIndex: context.opIndex });
+  }
+  const { id, where, count, key } = value as { id?: unknown; where?: unknown; count?: unknown; key?: unknown };
+  if (where !== undefined && !isPlainObject(where)) throw invalidOp("A check's where is an object, as a query's.", context);
+  if (key !== undefined && (typeof key !== "string" || key.length === 0)) throw invalidOp("A check's key is the partition key of the rows it reads.", context);
+  const base = { kind: "check" as const, namespace, opIndex: context.opIndex, ...(where === undefined ? {} : { where: where as Record<string, unknown> }) };
+  if (id !== undefined) {
+    if (typeof id !== "string" || id.length === 0) throw invalidOp("A check's id is the row's id.", context);
+    if (count !== undefined) throw invalidOp("A check names one row by id, or counts rows with count; not both.", context);
+    return { ...base, id };
+  }
+  if (!isPlainObject(count)) throw invalidOp("A check without an id counts rows: count is { min?, max? }.", context);
+  const bound = (name: "min" | "max"): number | undefined => {
+    const raw = count[name];
+    if (raw === undefined) return undefined;
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > MAX_CHECK_COUNT) throw invalidOp(`A check's count.${name} is a whole number from 0 to ${MAX_CHECK_COUNT}.`, context);
+    return raw;
+  };
+  const min = bound("min");
+  const max = bound("max");
+  if (min === undefined && max === undefined) throw invalidOp("A check's count needs min, max or both.", context);
+  if (min !== undefined && max !== undefined && min > max) throw invalidOp("A check's count.min is above count.max.", context);
+  return { ...base, ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) };
 }
 
 /** The vector attributes of a namespace, cached: most schemas have none. */
@@ -331,6 +387,9 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
   }
 
   switch (opKind) {
+    case "check":
+      // Taken apart by validateEnvelope before it gets here.
+      throw invalidOp("A check is validated with its envelope.", context);
     case "insert":
     case "patch":
     case "update":
@@ -386,7 +445,15 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
 /** Longest a hold may last: a day. */
 export const MAX_HOLD_SECONDS = 86_400;
 
-function validateHold(raw: unknown, by: number, context: ValidationContext): { id: string; key?: string; until?: number; action?: "confirm" | "release" } {
+/**
+ * What a transaction can do to a hold it names. `extend` gives it a new end;
+ * `expire` is the engine's own, from the alarm that ends holds whose time is
+ * up: it releases the hold only if its end is at or before `at`, so a hold
+ * extended meanwhile stays.
+ */
+export type HoldAction = "confirm" | "release" | "extend" | "expire";
+
+function validateHold(raw: unknown, by: number, context: ValidationContext): { id: string; key?: string; until?: number; at?: number; action?: HoldAction } {
   if (!isPlainObject(raw)) throw invalidOp("adjust hold must be { id, seconds } or { id, action }.", context);
   const id = raw.id;
   if (typeof id !== "string" || id.length === 0 || id.length > 128) throw invalidOp("A hold's id is a string of 1 to 128 characters.", context);
@@ -394,12 +461,25 @@ function validateHold(raw: unknown, by: number, context: ValidationContext): { i
   const key = raw.key;
   if (key !== undefined && (typeof key !== "string" || key.length === 0 || key.length > 512)) throw invalidOp("A hold's key is a string of 1 to 512 characters.", context);
   const placed = key === undefined ? {} : { key };
+  if (raw.action === "expire") {
+    if (by !== 0 || typeof raw.at !== "number" || !Number.isFinite(raw.at)) throw invalidOp("An expiry takes by: 0 and the time it ran.", context);
+    return { id, ...placed, action: "expire", at: raw.at };
+  }
+  if (raw.action === "extend") {
+    if (by !== 0) throw invalidOp("Extending a hold takes by: 0.", context);
+    return { id, ...placed, action: "extend", until: holdEnd(raw, context) };
+  }
   if (raw.action !== undefined) {
-    if (raw.action !== "confirm" && raw.action !== "release") throw invalidOp('A hold\'s action is "confirm" or "release".', context);
+    if (raw.action !== "confirm" && raw.action !== "release") throw invalidOp('A hold\'s action is "confirm", "release" or "extend".', context);
     if (by !== 0 || raw.seconds !== undefined || raw.until !== undefined) throw invalidOp("Confirming or releasing a hold takes by: 0 and no time.", context);
     return { id, ...placed, action: raw.action };
   }
   if (!(by < 0)) throw invalidOp("A hold takes units: by must be below zero.", context);
+  return { id, ...placed, until: holdEnd(raw, context) };
+}
+
+/** When a hold taken or extended ends: its `until`, or `seconds` from now. */
+function holdEnd(raw: Record<string, unknown>, context: ValidationContext): number {
   let until = raw.until;
   if (until === undefined && raw.seconds !== undefined) {
     if (typeof raw.seconds !== "number" || !Number.isInteger(raw.seconds) || raw.seconds < 1 || raw.seconds > MAX_HOLD_SECONDS) throw invalidOp(`A hold lasts a whole number of seconds from 1 to ${MAX_HOLD_SECONDS}.`, context);
@@ -410,7 +490,7 @@ function validateHold(raw: unknown, by: number, context: ValidationContext): { i
   if (typeof until !== "number" || !Number.isFinite(until)) throw invalidOp("A hold needs seconds, or until in milliseconds since the epoch.", context);
   // A replay meets holds that have ended since; a new one may not outlast a day.
   if (until > Date.now() + (MAX_HOLD_SECONDS + 60) * 1000) throw invalidOp(`A hold lasts at most ${MAX_HOLD_SECONDS} seconds.`, context);
-  return { id, ...placed, until };
+  return until;
 }
 
 /**
@@ -425,7 +505,7 @@ export function stampHolds(envelope: unknown, now: number = Date.now()): number 
   for (const op of ops as Array<Record<string, unknown> | null>) {
     if (op?.op !== "adjust" || !isPlainObject(op.hold)) continue;
     const hold = op.hold as Record<string, unknown>;
-    if (hold.action !== undefined) continue;
+    if (hold.action !== undefined && hold.action !== "extend") continue;
     if (hold.until === undefined && typeof hold.seconds === "number" && Number.isInteger(hold.seconds) && hold.seconds >= 1 && hold.seconds <= MAX_HOLD_SECONDS) {
       // `seconds` stays: a retry of the same write is the same write (tx-hash.ts).
       op.hold = { ...hold, until: now + hold.seconds * 1000 };

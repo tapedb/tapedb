@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Holds can be extended**: `{ seats: { extend: orderId, for: "5m", key? } }` gives a hold that has not ended a new end, `for` from now, up to a day. A hold whose time is up cannot be extended (`hold_not_found`), even before the engine has given its units back. The new end is in the log. The engine's expiry no longer releases a hold whose end moved after the alarm looked at it.
+- **`hold.expired` events**: a webhook or an extension's `changes` that lists `"hold.expired"` gets one event per hold that ran out, with the hold's id, field, amount and key, recorded in the expiry's own transaction and delivered like every other event. For telling a live seat map the seats are free.
+- **Checks: writes that read first.** A `check` op is a condition the transaction runs on, read against the rows before any of its writes while the shard takes no other write: a row exists and matches a `where` (`db.<model>.check({ where: { id, ... } })`), or the rows matching a `where` number between `min` and `max` (`check({ where, count })`). Unmet, the whole transaction is refused with `check_failed` (409). For rules an app used to keep in one object's memory: no single-seat gaps, a channel's limit, a seat still free for a best-available pick. Works across shards as part of the transaction; a count there needs its partition key.
+- **`update` and `delete` check the rest of their `where`.** `where: { id, status: "held" }` writes only a row still held, and is refused with `check_failed` otherwise. Before, every field but the id and the partition key was ignored, and the write went ahead.
+- Webhooks without `models` get the app's models only. They also got the engine's own `$stock` rows (pools and holds), which said nothing an app could use.
+
 ## 0.6.11 - 2026-12-02
 
 Every split holds writes for under 100 ms at peak load on Cloudflare: 31 to 98 ms over 24 splits in four on-sale runs, against 122 to 314 ms for 0.6.10 in the same runs. The on-sale drill also passes with 16 shards before the doors open.
