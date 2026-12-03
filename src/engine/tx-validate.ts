@@ -39,6 +39,7 @@ const OP_KINDS = new Set<TxOpKind>([
   "merge",
   "adjust",
   "unique",
+  "check",
   "link",
   "unlink",
   "delete",
@@ -117,6 +118,21 @@ export interface ValidatedUniqueOp {
   value: string | number;
 }
 
+/** A condition the transaction runs on (tx-check.ts). Not applied and not logged. */
+export interface ValidatedCheckOp {
+  kind: "check";
+  namespace: string;
+  /** Its index in the envelope, for the error that names it. */
+  opIndex: number;
+  id?: string;
+  where?: Record<string, unknown>;
+  min?: number;
+  max?: number;
+}
+
+/** Most rows a count may ask about: `min` and `max` up to this. */
+export const MAX_CHECK_COUNT = 1_000;
+
 export type ValidatedOp =
   | ValidatedBulkOp
   | ValidatedUniqueOp
@@ -131,6 +147,13 @@ export interface ValidatedTx {
   /** When the client first issued this transaction (ms). Retries carry the original time. */
   issuedAt?: number;
   ops: ValidatedOp[];
+  /**
+   * The checks, apart from `ops`: they are read before the writes and never
+   * applied or logged. `opIndex` maps each of `ops` back to its index in the
+   * envelope, for what is keyed by it (a bulk op's `matched`).
+   */
+  checks: ValidatedCheckOp[];
+  opIndex: number[];
   /** Original ops array, used for the stable log hash. */
   rawOps: unknown[];
   /**
@@ -193,7 +216,10 @@ export function validateEnvelope(value: unknown): ValidatedTx {
     );
   }
 
-  const ops = rawOps.map((op, opIndex) => validateOp(op, { txId, opIndex }));
+  const all = rawOps.map((op, opIndex) => isPlainObject(op) && op.op === "check" ? validateCheck(op, { txId, opIndex }) : validateOp(op, { txId, opIndex }));
+  const opIndex = all.flatMap((op, index) => (op.kind === "check" ? [] : [index]));
+  const ops = all.filter((op): op is ValidatedOp => op.kind !== "check");
+  const checks = all.filter((op): op is ValidatedCheckOp => op.kind === "check");
   const wholeOpsHash = value.wholeOpsHash;
   if (wholeOpsHash !== undefined && (typeof wholeOpsHash !== "string" || !/^[0-9a-f]{8,64}$/.test(wholeOpsHash))) {
     throw new TxError("invalid_envelope", "wholeOpsHash is the engine's own.", { txId });
@@ -204,10 +230,40 @@ export function validateEnvelope(value: unknown): ValidatedTx {
     ...(clientTxId === undefined ? {} : { clientTxId }),
     ...(issuedAt === undefined ? {} : { issuedAt }),
     ops,
+    checks,
+    opIndex,
     rawOps,
     ...(wholeOpsHash === undefined ? {} : { wholeOpsHash }),
-    logOps: rawOps.map((op, index) => loggableOp(op, ops[index]!)),
+    logOps: opIndex.map((index, at) => loggableOp(rawOps[index], ops[at]!)),
   };
+}
+
+function validateCheck(value: Record<string, unknown>, context: ValidationContext): ValidatedCheckOp {
+  const namespace = value.namespace;
+  if (typeof namespace !== "string" || findNamespace(namespace) === undefined || namespace.startsWith("$")) {
+    throw new TxError("unknown_namespace", `Unknown namespace "${String(namespace)}".`, { txId: context.txId, opIndex: context.opIndex });
+  }
+  const { id, where, count, key } = value as { id?: unknown; where?: unknown; count?: unknown; key?: unknown };
+  if (where !== undefined && !isPlainObject(where)) throw invalidOp("A check's where is an object, as a query's.", context);
+  if (key !== undefined && (typeof key !== "string" || key.length === 0)) throw invalidOp("A check's key is the partition key of the rows it reads.", context);
+  const base = { kind: "check" as const, namespace, opIndex: context.opIndex, ...(where === undefined ? {} : { where: where as Record<string, unknown> }) };
+  if (id !== undefined) {
+    if (typeof id !== "string" || id.length === 0) throw invalidOp("A check's id is the row's id.", context);
+    if (count !== undefined) throw invalidOp("A check names one row by id, or counts rows with count; not both.", context);
+    return { ...base, id };
+  }
+  if (!isPlainObject(count)) throw invalidOp("A check without an id counts rows: count is { min?, max? }.", context);
+  const bound = (name: "min" | "max"): number | undefined => {
+    const raw = count[name];
+    if (raw === undefined) return undefined;
+    if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > MAX_CHECK_COUNT) throw invalidOp(`A check's count.${name} is a whole number from 0 to ${MAX_CHECK_COUNT}.`, context);
+    return raw;
+  };
+  const min = bound("min");
+  const max = bound("max");
+  if (min === undefined && max === undefined) throw invalidOp("A check's count needs min, max or both.", context);
+  if (min !== undefined && max !== undefined && min > max) throw invalidOp("A check's count.min is above count.max.", context);
+  return { ...base, ...(min === undefined ? {} : { min }), ...(max === undefined ? {} : { max }) };
 }
 
 /** The vector attributes of a namespace, cached: most schemas have none. */
@@ -331,6 +387,9 @@ function validateOp(value: unknown, context: ValidationContext): ValidatedOp {
   }
 
   switch (opKind) {
+    case "check":
+      // Taken apart by validateEnvelope before it gets here.
+      throw invalidOp("A check is validated with its envelope.", context);
     case "insert":
     case "patch":
     case "update":

@@ -7,6 +7,7 @@
  * rolls back the log, the high-water mark and every row mutation together.
  */
 
+import { runChecks } from "./tx-check";
 import type { DeploymentConfig } from "./config";
 import type { RoleClaim } from "../claims";
 import { applyOps } from "./tx-apply";
@@ -95,6 +96,14 @@ export function runTransaction(
       }
     }
 
+    // The conditions the writes run on, against the rows before any of them.
+    runChecks(sql, claim, tx.txId, tx.checks);
+    if (tx.ops.length === 0) {
+      // Only checks: a read, met. Nothing to log.
+      const state = sql.one<TxStateRow>(`SELECT high_water_seq FROM "_tx_state" WHERE "id" = 1`);
+      return { txId: tx.txId, seq: state?.high_water_seq ?? 0, applied: 0 };
+    }
+
     if (!tx.ops.some(isBulk)) {
       // Row rules read the stored row, so they belong inside the transaction,
       // after the idempotency check (a replay of an applied tx must not
@@ -117,7 +126,8 @@ export function runTransaction(
     // no step holds more than a chunk in memory.
     const staged = stageBulkOps(sql, claim, tx.ops);
     try {
-      const matched = { matched: staged.matched };
+      // Keyed by the op's index in the envelope, checks included.
+      const matched = { matched: Object.fromEntries(Object.entries(staged.matched).map(([index, count]) => [tx.opIndex[Number(index)]!, count])) };
       const chunks = (index: number) => {
         const op = tx.ops[index];
         const key = staged.keys.get(index)!;

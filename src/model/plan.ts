@@ -257,6 +257,17 @@ function placed(graph: Record<string, ModelInfo>, model: ModelInfo, rowId: strin
   });
 }
 
+/**
+ * What an update or a delete asks of its row beyond its id (and partition
+ * key): `where: { id, status: "held" }` writes only a row still held. Sent
+ * as a check in the same transaction; none when the where names only the row.
+ */
+function rowCheck(graph: Record<string, ModelInfo>, model: ModelInfo, rowId: string, where: Args | undefined): TxOp[] {
+  const rest = Object.fromEntries(Object.entries(where ?? {}).filter(([name]) => name !== "id" && name !== model.partitionColumn));
+  if (Object.keys(rest).length === 0) return [];
+  return [{ op: "check", namespace: model.key, id: rowId, where: toEngineWhere(model, rest as never, graph) as Args }];
+}
+
 /** A bulk write's key when its where pins the partition column to one value; otherwise it spans shards. */
 function bulkKey(model: ModelInfo, where: Args | undefined): string | undefined {
   const column = model.partitionColumn;
@@ -370,7 +381,7 @@ export type Plan =
   | { kind: "bulk"; op: TxOp };
 
 export const READ_METHODS = ["findMany", "findFirst", "findUnique", "findPage", "count", "aggregate", "groupBy"] as const;
-export const WRITE_METHODS = ["create", "update", "upsert", "delete", "updateMany", "deleteMany"] as const;
+export const WRITE_METHODS = ["create", "update", "upsert", "delete", "updateMany", "deleteMany", "check"] as const;
 
 type Args = Record<string, unknown>;
 
@@ -494,7 +505,7 @@ export function plan(graph: Record<string, ModelInfo>, model: ModelInfo, method:
       const { values, before, after } = splitData(graph, model, rowId, data, true);
       // A patch only when something is set: an update that only counts is its adjust ops.
       const patch: TxOp[] = Object.keys(values).length > 0 || adjusts.length === 0 ? [{ op: "patch", namespace: model.key, id: rowId, values }] : [];
-      return { kind: "write", ops: placed(graph, model, rowId, key, [...before, ...patch, ...adjusts, ...after]), id: rowId };
+      return { kind: "write", ops: placed(graph, model, rowId, key, [...rowCheck(graph, model, rowId, args.where as Args), ...before, ...patch, ...adjusts, ...after]), id: rowId };
     }
     case "upsert": {
       const rowId = requireId(model, args.where as { id?: unknown });
@@ -514,7 +525,32 @@ export function plan(graph: Record<string, ModelInfo>, model: ModelInfo, method:
     case "delete": {
       const rowId = requireId(model, args.where as { id?: unknown });
       const key = partitionKey(model, args.where as Args, "delete");
-      return { kind: "write", ops: placed(graph, model, rowId, key, [{ op: "delete", namespace: model.key, id: rowId }]), id: rowId };
+      return { kind: "write", ops: placed(graph, model, rowId, key, [...rowCheck(graph, model, rowId, args.where as Args), { op: "delete", namespace: model.key, id: rowId }]), id: rowId };
+    }
+    case "check": {
+      // One row, by its id: it exists and matches the rest of where.
+      const where = (args.where ?? {}) as Args;
+      const count = args.count as { min?: unknown; max?: unknown } | undefined;
+      if (typeof where.id === "string" && count === undefined) {
+        const key = partitionKey(model, where, "check");
+        const rest = Object.fromEntries(Object.entries(where).filter(([name]) => name !== "id"));
+        const op: TxOp = { op: "check", namespace: model.key, id: where.id, ...(Object.keys(rest).length === 0 ? {} : { where: toEngineWhere(model, rest as never, graph) as Args }) };
+        return { kind: "write", ops: placed(graph, model, where.id, key, [op]), id: where.id };
+      }
+      // Rows matching where, counted: count: { min?, max? }.
+      if (count === null || typeof count !== "object" || (count.min === undefined && count.max === undefined)) {
+        throw new Error(`"${model.key}.check" names one row (where: { id, ... }) or counts rows: pass count: { min?, max? }.`);
+      }
+      for (const bound of ["min", "max"] as const) {
+        const value = count[bound];
+        if (value !== undefined && (typeof value !== "number" || !Number.isInteger(value) || value < 0)) throw new Error(`"${model.key}.check": count.${bound} is a whole number of rows.`);
+      }
+      const key = bulkKey(model, where);
+      return {
+        kind: "write",
+        ops: [{ op: "check", namespace: model.key, where: toEngineWhere(model, where as never, graph) as Args, count: { ...(count.min === undefined ? {} : { min: count.min as number }), ...(count.max === undefined ? {} : { max: count.max as number }) }, ...(key === undefined ? {} : { key }) }],
+        id: "",
+      };
     }
     case "updateMany": {
       const { values, after } = splitData(graph, model, "", (args.data ?? {}) as Args, false);

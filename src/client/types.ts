@@ -272,7 +272,8 @@ export type TxOpKind =
   | "adjust"
   | "link"
   | "unlink"
-  | "delete";
+  | "delete"
+  | "check";
 
 interface TxOpBase {
   op: TxOpKind;
@@ -373,7 +374,25 @@ export interface TxDeleteManyOp {
   key?: string;
 }
 
+/**
+ * A condition the transaction runs on, read before its writes while the
+ * shard takes no other write: with `id`, that row exists and matches
+ * `where`; without, the rows matching `where` number at least `count.min`
+ * and at most `count.max`. Unmet, the transaction is refused with
+ * `check_failed` and writes nothing.
+ */
+export interface TxCheckOp {
+  op: "check";
+  namespace: string;
+  id?: string;
+  where?: Record<string, unknown>;
+  count?: { min?: number; max?: number };
+  /** The partition key the rows are under; a count on a workspace with several shards needs it. */
+  key?: string;
+}
+
 export type TxOp =
+  | TxCheckOp
   | TxPatchManyOp
   | TxDeleteManyOp
   | TxInsertOp

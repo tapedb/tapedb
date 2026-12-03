@@ -77,6 +77,18 @@ export function partsForOps(directory: ShardDirectory, placements: Placements, o
     const buckets = placements[op.namespace]?.buckets;
     const key = typeof op.key === "string" && op.key.length > 0 ? op.key : undefined;
 
+    // A check reads where its rows are: one row's shard, or the shard of the
+    // key that holds every row it counts. A count over the whole workspace
+    // would see one shard's rows on each, so it needs a key once there are several.
+    if (op.op === "check" && typeof op.id !== "string") {
+      const shards = shardsOf(directory);
+      const holding = key === undefined ? new Set(shards) : new Set(bucketKeys(key, buckets).map((bucket) => shardForKey(directory, bucket)));
+      if (holding.size === 1) add([...holding][0]!, raw);
+      else if (key !== undefined) throw new RouteError("invalid_op", `A check cannot count "${op.namespace}" rows of a bucketed key: they are on several shards.`, opIndex);
+      else throw new RouteError("invalid_op", `A check that counts "${op.namespace}" rows needs key: the partition key that holds them, on a workspace with several shards.`, opIndex);
+      return;
+    }
+
     if (BULK.has(op.op)) {
       if (op.op === "patchMany" && column !== "id" && isRecord(op.values) && column in op.values) {
         throw new RouteError("partition_key_immutable", `"${op.namespace}" is partitioned by ${column}, which cannot change.`, opIndex);

@@ -281,9 +281,25 @@ export interface ModelClient<M extends Models, F extends Fields> {
   updateMany(args: { where: Where<F, M>; data: UpdateData<F, M> }): Promise<BulkResult>;
   /** Deletes every row matching `where`, in one transaction like `updateMany`. */
   deleteMany(args: { where: Where<F, M> }): Promise<BulkResult>;
+  /**
+   * Writes one row. Fields in `where` beyond the id (and partition key) are
+   * a condition: `where: { id, status: "held" }` writes the row only if it
+   * is still held when the write runs, else the transaction is refused with
+   * `check_failed`.
+   */
   update(args: { where: RowAddress<F>; data: UpdateData<F, M> }): Write;
   upsert(args: { where: RowAddress<F>; create: CreateData<F, M>; update: UpdateData<F, M> }): Write;
+  /** Deletes one row; fields in `where` beyond the id are a condition, as in `update`. */
   delete(args: { where: RowAddress<F> }): Write;
+  /**
+   * A condition for the transaction it is sent in, read before its writes
+   * while the shard takes no other write. With `where: { id, ... }`, that
+   * row exists and matches; with `count`, the rows matching `where` number
+   * at least `min` and at most `max` (a model with `partitionBy` on several
+   * shards needs its key in `where`). Unmet, the whole transaction is
+   * refused with `check_failed` and writes nothing.
+   */
+  check(args: { where: { id: string } & Where<F, M> } | { where: Where<F, M>; count: { min?: number; max?: number } }): Write;
 }
 
 export interface FilesClient {
@@ -800,7 +816,7 @@ function modelClient(runtime: Runtime, model: ModelInfo): ModelClient<Models, Fi
 
   const client: Record<string, unknown> = {};
   for (const method of READ_METHODS) client[method] = (args?: unknown) => read(method, args);
-  for (const method of ["create", "update", "upsert", "delete"]) client[method] = (args: unknown) => write(method, args);
+  for (const method of ["create", "update", "upsert", "delete", "check"]) client[method] = (args: unknown) => write(method, args);
   for (const method of ["updateMany", "deleteMany"]) client[method] = (args: unknown) => bulk(method, args);
   client.search = (args: SearchArgs<Models, Fields>) => search(args);
   client.stock = (args: { id: string; field?: string }) => {

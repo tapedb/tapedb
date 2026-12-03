@@ -22,6 +22,8 @@ export type TxOpKind =
   | "link"
   | "unlink"
   | "delete"
+  /** Reads, and refuses the transaction unless the rows are as it says (tx-check.ts). */
+  | "check"
   /** The engine's own, between shards (tx-unique.ts): never sent by a client. */
   | "unique";
 
@@ -133,7 +135,30 @@ export interface TxDeleteManyOp {
   after?: string;
 }
 
+/**
+ * A condition the transaction runs on: checked against the rows as they are
+ * before any write in it, while the shard takes no other write, so nothing
+ * changes between the check and the writes. Unmet, the whole transaction is
+ * refused with `check_failed` and writes nothing. Not logged: a replay of
+ * the log does not check again.
+ *
+ * With `id`, that row must exist and match `where` (when given). Without,
+ * the number of rows matching `where` must be at least `count.min` and at
+ * most `count.max`. `where` is a query's `where`, read under the writer's
+ * read rules. On a workspace with several shards, a count needs `key`, the
+ * partition key that holds every row it counts.
+ */
+export interface TxCheckOp {
+  op: "check";
+  namespace: string;
+  id?: string;
+  where?: Record<string, unknown>;
+  count?: { min?: number; max?: number };
+  key?: string;
+}
+
 export type TxOp =
+  | TxCheckOp
   | TxPatchManyOp
   | TxDeleteManyOp
   | TxInsertOp
@@ -195,6 +220,7 @@ export type TxErrorCode =
   | "bound_exceeded"
   | "hold_exists"
   | "hold_not_found"
+  | "check_failed"
   | "index_elsewhere"
   | "unique_violation"
   | "foreign_key_violation"

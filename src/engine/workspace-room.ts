@@ -5776,6 +5776,7 @@ function statusForTxError(code: TxErrorCode): number {
     case "bound_exceeded":
     case "hold_exists":
     case "hold_not_found":
+    case "check_failed":
     case "index_elsewhere":
       return 409;
     case "retry_expired":
