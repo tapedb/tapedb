@@ -411,9 +411,10 @@ Per model, `db.<model>` is a `ModelClient`:
 | `groupBy(args)` | `Query<…[]>` | **experimental**: the same per group, at most 1000 groups |
 | `search({ text?\|vector?, limit?, filter?, where?, select? })` | `Promise<{ rows, truncated, mode, reranked }>` | nearest neighbour over the vector field this deployment indexes, with keyword recall and an optional reranker; `text` is embedded by the deployment's own model, `vector` is a query the caller embedded; rows come back nearest first, each carrying `score`; see [Vector search](#vector-search) |
 | `create({ data })` | `Write` | nested create of related rows |
-| `update({ where: { id }, data })` | `Write` | a number field also takes `{ increment: n }` or `{ decrement: n }`, with optional `min` and `max`; see below |
+| `update({ where: { id, ... }, data })` | `Write` | a number field also takes `{ increment: n }` or `{ decrement: n }`, with optional `min` and `max`; see below. Fields in `where` beyond the id (and partition key) are a condition, checked in the transaction: see [Checks](#checks) |
 | `upsert({ where: { id }, create, update })` | `Write` | |
-| `delete({ where: { id } })` | `Write` | |
+| `delete({ where: { id, ... } })` | `Write` | fields in `where` beyond the id are a condition, as in `update` |
+| `check({ where: { id, ... } })`, `check({ where, count: { min?, max? } })` | `Write` | a condition for the transaction it is sent in: the row exists and matches, or the rows matching number between `min` and `max`. Unmet, the transaction is refused with `check_failed`; see [Checks](#checks) |
 | `updateMany({ where, data })` | `Promise<{ count, queued? }>` | every matching row in one transaction, however many; commits whole or not at all. Applied to the cached rows it certainly matches and queued offline like any write; `queued: true` while it waits |
 | `deleteMany({ where })` | `Promise<{ count }>` | as above |
 
@@ -431,6 +432,58 @@ Without `min` or `max` it is a plain counter. A row rule sees the value the
 count comes to. The engine op is `{ op: "adjust", namespace, id, field, by,
 min?, max? }`. One row's count is still written on one shard, so it has that
 shard's write rate. `t.stock()` is the field for a quantity that needs more.
+
+### Checks
+
+A rule that reads before it writes (no single seat left alone in a row, a
+sales channel's limit, a seat still free when a best-available pick is
+taken) sends its reads with its writes. A check is read inside the
+transaction, against the rows as they are before any of its writes, while
+the shard takes no other write; unmet, the whole transaction is refused with
+`check_failed` (409) and writes nothing.
+
+```ts
+// Sold only while it is free; a second buyer of the same seat is refused.
+await db.$transaction([
+  db.seat.update({ where: { id: "A-12", section: "A", status: "free" }, data: { status: "sold" } }),
+  db.order.create({ data: { buyer, seat: "A-12" } }),
+]);
+
+// The box office sells at most 20 seats in section A.
+await db.$transaction([
+  db.seat.check({ where: { section: "A", channel: "box", status: "sold" }, count: { max: 19 } }),
+  db.seat.update({ where: { id, section: "A", status: "free" }, data: { status: "sold", channel: "box" } }),
+]);
+
+// No single free seat between A-11 (sold) and the seat being taken, A-13.
+await db.$transaction([
+  db.seat.check({ where: { section: "A", number: 12, status: "free" }, count: { max: 0 } }),
+  db.seat.update({ where: { id: "A-13", section: "A", status: "free" }, data: { status: "sold" } }),
+]);
+```
+
+- `update` and `delete` turn the fields of `where` beyond the id (and the
+  partition key) into a check on that row. Before 0.6.12 those fields were
+  ignored.
+- `check({ where: { id, ... } })` needs the row to exist and match.
+  `check({ where, count })` counts the rows matching `where`, up to 1,000
+  for its bounds. `where` is a query's `where`, read under the writer's
+  `read` rules: a row the writer may not read is not there for a check.
+- Every check in a transaction sees the rows before any of its writes,
+  whatever their order. Checks are not logged, and a retry of a write already
+  applied is not checked again. A transaction of checks alone is a read: it
+  answers and writes nothing.
+- On several shards a check runs on the shard of its row, or of its count's
+  partition key, as part of the transaction across shards; that shard takes
+  no other write until the transaction is decided, so nothing changes
+  between the check and the commit. A count without the partition key in
+  `where` is refused there (`invalid_op`), since each shard holds part of
+  the rows; a count of a bucketed key too.
+- Best-available: read the candidates, then take them in one transaction
+  with each seat's `status: "free"` in its `update`'s `where`. Under
+  contention a pick can be refused with `check_failed`: read again and
+  retry.
+- The engine op is `{ op: "check", namespace, id?, where?, count?, key? }`.
 
 ### `t.stock()`: a quantity many writers take from
 
@@ -523,7 +576,18 @@ await db.$transaction([
 A hold that is neither confirmed nor released by then is released by the
 engine, and its units are for sale again. Confirming or releasing a hold that
 has ended is refused with `hold_not_found` (409), and taking a second hold
-with the same id on the same field with `hold_exists`. Held units are not
+with the same id on the same field with `hold_exists`.
+
+A hold that has not ended can be given a new end, `for` from now (up to a
+day), with the key it was placed with if it has one:
+
+```ts
+await db.section.update({ where: { id: "A" }, data: { seats: { extend: orderId, for: "5m", key: "A" } } });
+```
+
+A hold whose time is up cannot be extended, even before the engine has
+given its units back: that is `hold_not_found`. The new end is in the log
+like the first one. Held units are not
 for sale and are not in `left`; `stock()` reports them as `held`. An export
 counts them as still there, since a backup has no holds.
 
@@ -560,7 +624,9 @@ writes (the order, placed by its id) and taking the seats, and paying for
 them, are each one write on one shard. The end of a hold is fixed when it is
 taken and kept in the log, so a shard rebuilt from R2 ends it on time, and
 a retry of the same write takes the same hold. `GET /metrics` counts
-`stock.expired`.
+`stock.expired`, and a webhook or an extension that subscribes to
+`hold.expired` gets one event per hold that ran out, in the expiry's own
+transaction (see [hold.expired](#holdexpired)).
 
 A `Query` is awaitable, and live through `subscribe(listener)`, which receives
 a `LiveState` (`{ data, isLoading, error }`) and returns an unsubscribe
@@ -1491,6 +1557,36 @@ falling behind when `pendingSeq` grows across several reads or `lastFlushAgeMs`
 keeps rising; `flushAttempts` above zero with a `lastFlushError` says R2 is
 refusing and the pass is backing off.
 
+### hold.expired
+
+A webhook (or an extension's `changes`) that lists `"hold.expired"` in
+`events` gets one event for each `t.stock()` hold that ran out before it was
+confirmed or released, once the engine has given its units back:
+
+```ts
+webhooks: [{ url, secret, events: ["hold.expired"], models: ["section"] }]
+```
+
+```json
+{ "eventId": "…", "seq": 812, "workspaceId": "…", "model": "section", "op": "hold.expired", "at": 1796208330417,
+  "row": { "id": "A", "name": "A", "seats": 37 }, "hold": { "id": "order-91", "field": "seats", "amount": 2, "key": "A" } }
+```
+
+`hold` is the hold's id, the field, how many units came back and the key it
+was placed with, when it had one; `row` is the row it took from as this
+shard has it after the units came back, or `{ id }` when the row is on
+another shard. The event is recorded in the expiry's own transaction and
+delivered like every other (at least once, in `seq` order, retried), so a
+seat map can be told the seats are free: an extension's handler can write
+them back to `free`, and every live query of those seats sees it. It is
+opt-in: an endpoint that lists only `create`, `update` and `delete` does not
+get it, and an extension's `changes` gets it only with `events` naming it.
+Confirmed and released holds send none; their transaction is the app's own
+write.
+
+An endpoint without `models` gets the app's models only, not the engine's
+own (`$stock` and the other `$` models), which before 0.6.12 it also got.
+
 ### Webhook operations
 
 Delivery, signing, ordering, retries and dead-lettering are described above.
@@ -1842,7 +1938,8 @@ usually handles:
 | `index_elsewhere` | 409 | between a shard and the Worker only: the write takes or frees unique values another shard keeps, listed in `index`; the Worker sends it again across shards. A client sees `conflict` if the rows kept changing |
 | `bound_exceeded` | 409 | an `increment` or `decrement` would take the field past its `min` or `max`, or a `t.stock()` field below zero; nothing in the transaction was written |
 | `hold_exists` | 409 | a hold with that id is already on that `t.stock()` field of that row |
-| `hold_not_found` | 409 | the hold being confirmed or released was confirmed, released or has ended, or was taken where this transaction does not land |
+| `hold_not_found` | 409 | the hold being confirmed, released or extended was confirmed, released or has ended, or was taken where this transaction does not land |
+| `check_failed` | 409 | a check in the transaction was not met (`opIndex` names it): a row not there or not matching, or a count out of bounds; nothing in the transaction was written |
 | `conflict` | 409 | a `clientTxId` reused with different operations |
 | `retry_expired` | 410 | an unknown retry before the fixed receipt boundary of a legacy upgrade or restore; send it as a new write if it still applies |
 | `workspace_moving` | 409 | writes are frozen during a move; keep them queued and retry |

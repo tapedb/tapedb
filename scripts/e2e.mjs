@@ -700,6 +700,7 @@ export default schema({
   account: model({ owner: t.string(), balance: t.number().default(0), entries: t.hasMany("entry") }),
   entry: model({ amount: t.number(), account: t.belongsTo("account", { onDelete: "cascade" }) }).partitionBy("account"),
   show: model({ name: t.string(), seats: t.stock() }),
+  seat: model({ section: t.string(), number: t.number(), status: t.string() }).partitionBy("section"),
   post: model({ feed: t.string(), body: t.string(), at: t.number() }).partitionBy("feed", { buckets: 8 }),
   ticket: model({ buyer: t.string(), show: t.string() }),
   member: model({ email: t.string().unique(), name: t.string() }),
@@ -957,6 +958,29 @@ export default schema({
     await assert.rejects(buy(3500));
     assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 0, moving: 0, held: 0 });
     assert.equal(await db.ticket.count(), 237);
+    // A seat sold only while it is free: forty buyers at once, one wins, the rest write nothing.
+    await db.seat.create({ data: { id: "S-1", section: "S", number: 1, status: "free" } });
+    const seatRush = await Promise.allSettled(Array.from({ length: 40 }, (_, n) => db.$transaction([
+      db.seat.update({ where: { id: "S-1", section: "S", status: "free" }, data: { status: "sold" } }),
+      db.ticket.create({ data: { id: `seat-ticket-${n}`, buyer: `seat-buyer-${n}`, show: "S-1" } }),
+    ])));
+    assert.equal(seatRush.filter((result) => result.status === "fulfilled").length, 1);
+    assert.ok(seatRush.filter((result) => result.status === "rejected").every((result) => /check_failed/.test(String(result.reason?.code ?? result.reason?.message ?? result.reason))));
+    assert.equal(await db.ticket.count({ where: { show: "S-1" } }), 1);
+    // A count: no more than two of section S sold.
+    await db.seat.create({ data: { id: "S-2", section: "S", number: 2, status: "free" } });
+    await db.seat.create({ data: { id: "S-3", section: "S", number: 3, status: "free" } });
+    const limited = (id) => db.$transaction([db.seat.check({ where: { section: "S", status: "sold" }, count: { max: 1 } }), db.seat.update({ where: { id, section: "S", status: "free" }, data: { status: "sold" } })]);
+    await limited("S-2");
+    await assert.rejects(limited("S-3"), /check_failed|More than|more than/);
+    // A hold extended outlasts its first end.
+    await db.show.update({ where: { id: "gig" }, data: { seats: { increment: 2 } } });
+    await db.show.update({ where: { id: "gig" }, data: { seats: { decrement: 2, hold: { id: "long-checkout", for: "2s" } } } });
+    await db.show.update({ where: { id: "gig" }, data: { seats: { extend: "long-checkout", for: "5m" } } });
+    await sleep(3_000);
+    assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 0, moving: 0, held: 2 });
+    await db.show.update({ where: { id: "gig" }, data: { seats: { release: "long-checkout" } } });
+    assert.deepEqual(await db.show.stock({ id: "gig" }), { left: 2, moving: 0, held: 0 });
     // Unique across sixteen shards, and a global index read.
     const emails16 = Array.from({ length: 8 }, (_, n) => `sixteen${n}@unique.test`);
     const signups16 = await Promise.allSettled(Array.from({ length: 80 }, (_, n) => db.member.create({ data: { email: emails16[n % 8], name: `s${n}` } })));
@@ -971,7 +995,7 @@ export default schema({
     assert.equal(lines16.at(-1).consistent, true);
 
     db.$close();
-    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards and again over sixteen, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, a published view served from the cache, five of forty sign-ups with five emails kept unique across shards, reads through a global index, one export`);
+    console.log(`  drill: shards on workerd: two splits (one under ${during.length} writes, held ${second.fenceMs} ms), reads over three shards and again over sixteen, transactions across them, 200 seats sold once to 500 buyers (${rushed} in the rush), a bucketed feed on every shard, ${relayed} viewers through relays, a published view served from the cache, five of forty sign-ups with five emails kept unique across shards, reads through a global index, one export; at sixteen, one of forty buyers gets a seat that must be free, a count caps a section, and an extended hold outlasts its first end`);
   } catch (error) {
     console.log(log.join("").split("\n").slice(-40).join("\n"));
     throw error;
