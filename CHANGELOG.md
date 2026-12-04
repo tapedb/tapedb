@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.13 - 2026-12-04
+
+- Fixed destination shards returning `shard_splitting` after restarting even though their split had completed.
+- Kept the split recovery alarm scheduled while a shard publishes its new directory and finishes moving rows.
+
 ## 0.6.12 - 2026-12-03
 
 What an on-sale needs beyond seats that sell once: holds that can be extended, an event when one runs out, and writes that check the rows first. On Cloudflare the on-sale drill ran as it did on 0.6.11 (three runs against two, alternated: 0 failed, every check passed, hold p99 244 to 439 ms against 341 to 405 ms).

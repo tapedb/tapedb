@@ -1,6 +1,6 @@
 {
   "name": "@tapedb/react-native",
-  "version": "0.6.12",
+  "version": "0.6.13",
   "description": "React Native bindings for tapedb: the hooks, plus a durable AsyncStorage outbox so offline writes survive the app being killed.",
   "keywords": [
     "tapedb",
@@ -32,7 +32,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@tapedb/tapedb": "0.6.12"
+    "@tapedb/tapedb": "0.6.13"
   },
   "peerDependencies": {
     "@react-native-async-storage/async-storage": "^1.17.0 || ^2.0.0 || ^3.0.0"
