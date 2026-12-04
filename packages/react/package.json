@@ -1,6 +1,6 @@
 {
   "name": "@tapedb/react",
-  "version": "0.6.12",
+  "version": "0.6.13",
   "description": "React bindings for tapedb: useLive, useLivePage, usePresence, useBroadcast.",
   "keywords": [
     "tapedb",
@@ -31,7 +31,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@tapedb/tapedb": "0.6.12"
+    "@tapedb/tapedb": "0.6.13"
   },
   "peerDependencies": {
     "react": "^18.0.0 || ^19.0.0"
