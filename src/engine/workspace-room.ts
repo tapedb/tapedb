@@ -1565,6 +1565,9 @@ export class WorkspaceRoom extends DurableObject<Env> {
           // that reads the directory now is told to retry, and nothing is
           // read or written on two shards.
           if (!record!.stored) {
+            // Once R2 advertises the destination, clients can reach it before
+            // it serves. Arm recovery before that write can outlive this call.
+            await this.ensureAlarmBy(Date.now() + 2_000);
             const storing = Date.now();
             let next = record!.next;
             if (next === undefined) {
@@ -5068,12 +5071,14 @@ export class WorkspaceRoom extends DurableObject<Env> {
       return;
     }
     // A split that was cut off goes on by itself: left alone it would hold this shard's writes.
-    if (this.splitRecord !== null && !this.splitting && !this.erased && !this.recovering) {
-      const resumed = await this.splitShard().catch((error) => ({ ok: false as const, code: "error", message: errorMessage(error) }));
-      if (!resumed.ok) {
-        console.error("workspace_split_resume_failed", { workspaceId: this.workspaceId, shard: this.storageId, code: resumed.code, error: resumed.message });
-        if (this.splitRecord !== null) await this.ensureAlarmBy(Date.now() + 2_000);
+    if (this.splitRecord !== null && !this.erased && !this.recovering) {
+      if (!this.splitting) {
+        const resumed = await this.splitShard().catch((error) => ({ ok: false as const, code: "error", message: errorMessage(error) }));
+        if (!resumed.ok) console.error("workspace_split_resume_failed", { workspaceId: this.workspaceId, shard: this.storageId, code: resumed.code, error: resumed.message });
       }
+      // An alarm may run while the call that started the split is still alive.
+      // Keep another one scheduled until the split has actually finished.
+      if (this.splitRecord !== null) await this.ensureAlarmBy(Date.now() + 2_000);
     }
     if (this.preparedTx !== null && Date.now() - this.preparedTx.at >= this.prepareTimeoutMs) {
       await this.resolvePrepared().catch((error) => console.error("workspace_tx_resolve_failed", { workspaceId: this.workspaceId, error: errorMessage(error) }));

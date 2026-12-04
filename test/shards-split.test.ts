@@ -16,7 +16,8 @@ import { shardName } from "../src/engine/r2-keys";
 import { HASH_SPACE, hashKey, shardForKey, type ShardDirectory } from "../src/shards/directory";
 import { useStoredDirectorySource } from "../src/shards/router";
 import { readStoredDirectory } from "../src/shards/stored";
-import { colocationProblems, planSplit } from "../src/shards/split";
+import { durableObjectSqlExecutor } from "../src/engine/tx-sql";
+import { colocationProblems, planSplit, releaseReceiving, splitReceiving, SPLIT_RECEIVING_TABLE } from "../src/shards/split";
 import { FakeR2Bucket } from "./fixtures/test-support";
 import { FakeRoomContext } from "./fixtures/room-harness";
 import { MemoryVectorIndex } from "../src/engine/vector-index/memory";
@@ -253,6 +254,44 @@ describe("splitting a shard", () => {
     expect(fenced[0]!.release).toBe(true);
     expect(releaseCalls).toBe(0);
     expect([...h.rowsOn(WS), ...h.rowsOn(shardName(WS, 1))]).toHaveLength(230);
+  });
+
+  test("a shard that wakes after release sees an empty receiving table as released", () => {
+    const context = new FakeRoomContext(new Database(":memory:"), shardName(WS, 1));
+    const sql = durableObjectSqlExecutor(context.storage as never);
+    expect(splitReceiving(sql)).toBe(false);
+    sql.exec(`CREATE TABLE "${SPLIT_RECEIVING_TABLE}" (id TEXT NOT NULL)`);
+    sql.exec(`INSERT INTO "${SPLIT_RECEIVING_TABLE}" (id) VALUES ('copy')`);
+    expect(splitReceiving(sql)).toBe(true);
+    releaseReceiving(sql);
+    expect(splitReceiving(sql)).toBe(false);
+  });
+
+  test("a split keeps a recovery alarm armed before advertising its new shard", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 30; i++) await h.insert(`alarm${i}`, `key-${i}`, i);
+    const { context, room } = h.open(WS);
+    // The existing durability alarm can run before the split starts.
+    await context.storage.deleteAlarm();
+    const put = h.data.put.bind(h.data);
+    let recoveryAlarm: number | null = null;
+    let nextAlarm: number | null = null;
+    h.data.put = (async (key: string, ...args: unknown[]) => {
+      const result = await (put as (k: string, ...rest: unknown[]) => Promise<unknown>)(key, ...args);
+      if (key.endsWith("shards.json")) {
+        recoveryAlarm = await context.storage.getAlarm();
+        // Cloudflare consumes the alarm on delivery. The split is still active
+        // while the conditional directory write's reply is in flight.
+        await context.storage.deleteAlarm();
+        await room.alarm();
+        nextAlarm = await context.storage.getAlarm();
+      }
+      return result;
+    }) as typeof h.data.put;
+    expect((await h.split()).status).toBe(200);
+    expect(recoveryAlarm).not.toBeNull();
+    expect(nextAlarm).not.toBeNull();
   });
 
   test("the directory is stored before writes are held, and the new shard serves nothing until the old one releases it", async () => {

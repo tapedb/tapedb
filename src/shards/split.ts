@@ -466,7 +466,7 @@ export const SPLIT_RECEIVING_TABLE = "_tapedb_split_receiving";
 
 /** True while this new shard takes a copy it must not serve yet (SplitBatch.hold). */
 export function splitReceiving(sql: SqlExecutor): boolean {
-  return hasTable(sql, SPLIT_RECEIVING_TABLE) && sql.one<{ id: string }>(`SELECT id FROM "${SPLIT_RECEIVING_TABLE}" LIMIT 1`) !== null;
+  return hasTable(sql, SPLIT_RECEIVING_TABLE) && sql.one<{ id: string }>(`SELECT id FROM "${SPLIT_RECEIVING_TABLE}" LIMIT 1`) !== undefined;
 }
 
 /** The source took its last rows across: this shard serves from now. */
