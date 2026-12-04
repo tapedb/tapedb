@@ -255,6 +255,33 @@ describe("splitting a shard", () => {
     expect([...h.rowsOn(WS), ...h.rowsOn(shardName(WS, 1))]).toHaveLength(230);
   });
 
+  test("a split keeps a recovery alarm armed before advertising its new shard", async () => {
+    useStoredDirectorySource();
+    const h = harness();
+    for (let i = 0; i < 30; i++) await h.insert(`alarm${i}`, `key-${i}`, i);
+    const { context, room } = h.open(WS);
+    // The existing durability alarm can run before the split starts.
+    await context.storage.deleteAlarm();
+    const put = h.data.put.bind(h.data);
+    let recoveryAlarm: number | null = null;
+    let nextAlarm: number | null = null;
+    h.data.put = (async (key: string, ...args: unknown[]) => {
+      const result = await (put as (k: string, ...rest: unknown[]) => Promise<unknown>)(key, ...args);
+      if (key.endsWith("shards.json")) {
+        recoveryAlarm = await context.storage.getAlarm();
+        // Cloudflare consumes the alarm on delivery. The split is still active
+        // while the conditional directory write's reply is in flight.
+        await context.storage.deleteAlarm();
+        await room.alarm();
+        nextAlarm = await context.storage.getAlarm();
+      }
+      return result;
+    }) as typeof h.data.put;
+    expect((await h.split()).status).toBe(200);
+    expect(recoveryAlarm).not.toBeNull();
+    expect(nextAlarm).not.toBeNull();
+  });
+
   test("the directory is stored before writes are held, and the new shard serves nothing until the old one releases it", async () => {
     useStoredDirectorySource();
     const h = harness();
