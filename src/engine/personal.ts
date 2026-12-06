@@ -1,3 +1,4 @@
+import { requireDataBucket } from "../types";
 import { changesAfter, evolveTable, evolveColumn } from "./schema-evolution";
 import type { Env } from "../types";
 import { NAMESPACES, toSnakeCase, type NamespaceDefinition } from "./registry";
@@ -69,12 +70,12 @@ export class PersonalRuntime {
     const known = this.keys.get(hash);
     if (known || known === null && !create) return known;
     const path = personalKeyPrefix(this.workspace) + hash;
-    let object = await this.env.DATA.get(path);
+    let object = await requireDataBucket(this.env).get(path);
     if (!object && create) {
       const raw = crypto.getRandomValues(new Uint8Array(32)), id = crypto.randomUUID(), iv = crypto.getRandomValues(new Uint8Array(12));
       const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv: bytes(iv), additionalData: bytes(this.aad(hash, id, "key", "", "")) }, await this.kek, bytes(raw));
-      await this.env.DATA.put(path, JSON.stringify({ id, n: b64(iv), c: b64(ciphertext) } satisfies WrappedKey), { onlyIf: { etagDoesNotMatch: "*" } });
-      object = await this.env.DATA.get(path);
+      await requireDataBucket(this.env).put(path, JSON.stringify({ id, n: b64(iv), c: b64(ciphertext) } satisfies WrappedKey), { onlyIf: { etagDoesNotMatch: "*" } });
+      object = await requireDataBucket(this.env).get(path);
     }
     if (!object) { this.keys.set(hash, null); return null; }
     const wrapped = await object.json<WrappedKey>();
@@ -225,7 +226,7 @@ export class PersonalRuntime {
     this.erasing.add(hash); this.epoch++;
     try {
       await Promise.allSettled([...(this.pending.get(hash) ?? [])]);
-      await this.env.DATA.delete(personalKeyPrefix(this.workspace) + hash);
+      await requireDataBucket(this.env).delete(personalKeyPrefix(this.workspace) + hash);
       this.keys.delete(hash); this.clearPlaintext(); this.epoch++;
     } finally { this.erasing.delete(hash); }
   }

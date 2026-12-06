@@ -185,6 +185,10 @@ export async function provisionAndDeploy(root: string, config: DeployConfig, env
   }
   if (!account || !accounts.some(item => item.id === account)) throw new Error("Selected account is not available in this Cloudflare login.");
   const buckets = selected.r2_buckets ?? config.r2_buckets ?? [];
+  const storageMode = selected.vars?.TAPEDB_STORAGE ?? config.vars?.TAPEDB_STORAGE;
+  if (storageMode === "sqlite" && (buckets.length || selected.send_email?.length || selected.vectorize?.length)) {
+    throw new Error("The SQLite-only scaffold cannot provision R2, Email, or Vectorize bindings.");
+  }
   if (!selected.name && !config.name) throw new Error("Worker name is missing.");
   console.log("\nDeploy " + (selected.name ?? config.name) + " to " + accounts.find(item => item.id === account)!.name);
   const hasAuth = existsSync(join(root, "auth.ts"));
@@ -226,6 +230,7 @@ export async function provisionAndDeploy(root: string, config: DeployConfig, env
   config.account_id = account;
   selected.vars ??= {};
   selected.vars.ENVIRONMENT = "production";
+  if (storageMode === "sqlite") selected.vars.TAPEDB_STORAGE = storageMode;
   writeFileSync(join(root, "wrangler.jsonc"), JSON.stringify(config, null, 2) + "\n");
   command = scoped;
   const environmentArgs = env ? ["--env", env] : [];

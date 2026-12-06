@@ -74,8 +74,8 @@ export async function importWorkspace(sql: SqlExecutor, request: Request, claim:
       sql.exec(`UPDATE "_tx_state" SET high_water_seq = ? WHERE id = 1`, start.seq as number);
       sql.exec("PRAGMA defer_foreign_keys = ON");
       const seq = appendLogEntry(sql, { clientTxId: null, ops: "[]", opsHash: opsHash([]), at: Date.now() }, config);
-      const log = new LogWriter(sql, seq, config.logPartBytes);
-      log.push({ op: "import:begin" });
+      const log = config.sqliteOnly ? null : new LogWriter(sql, seq, config.logPartBytes);
+      log?.push({ op: "import:begin" });
       for (let at = 0;;) {
         const batch = sql.all<{ n: number; data: string }>(`SELECT n, data FROM "_tapedb_import" WHERE n > ? ORDER BY n LIMIT 100`, at);
         if (!batch.length) break;
@@ -84,18 +84,19 @@ export async function importWorkspace(sql: SqlExecutor, request: Request, claim:
           const line = JSON.parse(staged.data);
           const now = Date.now();
           if (line.type === "file") {
+            if (config.sqliteOnly) throw new Error("Importing files requires the R2 storage configuration.");
             const file = line.file;
             if (!file || typeof file.path !== "string" || typeof file.id !== "string" || typeof file.r2Key !== "string" || !file.r2Key.startsWith(filesPrefix(workspaceId)) || !Number.isSafeInteger(file.size) || file.size < 0)
               throw new Error("Invalid file index entry.");
             const op: FilePutOp = { op: "file:put", id: file.id, path: file.path, key: file.r2Key, size: file.size, contentType: file.contentType ?? null, uploadedBy: file.uploadedBy ?? null, createdAt: file.createdAt, updatedAt: file.updatedAt };
-            log.push(op);
+            log?.push(op);
             applyFileOps(sql, [op], file.createdAt ?? now);
             sql.exec(`UPDATE "_files" SET updated_at = ? WHERE id = ?`, file.updatedAt ?? now, file.id);
             continue;
           }
           if (line.type === "stored") {
             const columns = Object.keys(line.row);
-            log.push({ op: "import:row", table: line.table, row: line.row });
+            log?.push({ op: "import:row", table: line.table, row: line.row });
             sql.exec(`INSERT INTO "${line.table}" (${columns.map(column => '"' + column + '"').join(',')}) VALUES (${columns.map(() => '?').join(',')})`, ...columns.map(column => line.row[column]));
             continue;
           }
@@ -108,13 +109,13 @@ export async function importWorkspace(sql: SqlExecutor, request: Request, claim:
             updated_at: updatedAt ? new Date(updatedAt).getTime() : now, updated_seq: updatedSeq ?? 0 };
           if (!Number.isFinite(row.created_at) || !Number.isFinite(row.updated_at)) throw new Error("Invalid row timestamp.");
           const op = { op: "import:row", table: namespace.table, row };
-          log.push(op);
+          log?.push(op);
           const columns = Object.keys(row);
           sql.exec(`INSERT INTO "${namespace.table}" (${columns.map(column => '"' + column + '"').join(',')}) VALUES (${columns.map(() => '?').join(',')})`, ...columns.map(column => row[column]));
         }
       }
-      log.push({ op: "import:end" });
-      log.close();
+      log?.push({ op: "import:end" });
+      log?.close();
       sql.exec(`INSERT OR REPLACE INTO "_engine_meta" ("key", value) VALUES ('receipts_since', ?)`, String(Date.now()));
       return rows;
     });

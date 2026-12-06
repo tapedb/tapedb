@@ -1,3 +1,4 @@
+import { requireDataBucket } from "../types";
 import { personalKeyPrefix } from "./personal";
 import type { Env } from "../types";
 import { filesPrefix, manifestKey, workspacePrefix } from "./r2-keys";
@@ -58,9 +59,11 @@ export async function copyObject(from: R2Bucket, to: R2Bucket, key: string): Pro
 }
 
 export async function copyWorkspace(source: Env, target: Env, id: string, fileKeys: ReadableStream<Uint8Array>): Promise<void> {
+  const sourceData = requireDataBucket(source);
+  const targetData = requireDataBucket(target);
   const manifest = manifestKey(id);
-  const objects = [...await listAllR2(source.DATA, `${workspacePrefix(id)}/`), ...await listAllR2(source.DATA, personalKeyPrefix(id))];
-  for (const object of objects) if (object.key !== manifest) await copyObject(source.DATA, target.DATA, object.key);
+  const objects = [...await listAllR2(sourceData, `${workspacePrefix(id)}/`), ...await listAllR2(sourceData, personalKeyPrefix(id))];
+  for (const object of objects) if (object.key !== manifest) await copyObject(sourceData, targetData, object.key);
   const reader = fileKeys.getReader();
   const decoder = new TextDecoder();
   let tail = "";
@@ -78,5 +81,5 @@ export async function copyWorkspace(source: Env, target: Env, id: string, fileKe
     if (tail.trim()) throw new Error("File listing was incomplete.");
   } finally { reader.releaseLock(); }
   // Publish the recovery checkpoint only after all referenced objects exist.
-  if (objects.some(object => object.key === manifest)) await copyObject(source.DATA, target.DATA, manifest);
+  if (objects.some(object => object.key === manifest)) await copyObject(sourceData, targetData, manifest);
 }

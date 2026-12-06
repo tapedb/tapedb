@@ -149,21 +149,21 @@ export function runTransaction(
 
       const now = Date.now();
       const seq = appendLogEntry(sql, { clientTxId: tx.clientTxId ?? null, ops: "[]", opsHash: hash, at: now, userId: claim.sub, role: claim.role }, config);
-      const log = new LogWriter(sql, seq, config.logPartBytes);
+      const log = config.sqliteOnly ? null : new LogWriter(sql, seq, config.logPartBytes);
       const context = { sql, seq, now, txId: tx.txId, beforeOp: (op: typeof tx.ops[number]) => assertRowPermissions(sql, claim, [op]), unique };
       let applied = 0;
       for (const [index, op] of tx.ops.entries()) {
         if (!isBulk(op)) {
-          log.push(tx.logOps[index]);
+          log?.push(tx.logOps[index]);
           applied += applyOps(context, [op]);
           continue;
         }
         for (const chunk of chunks(index)) {
-          log.push(chunk.logged);
+          log?.push(chunk.logged);
           applied += applyOps(context, chunk.ops);
         }
       }
-      log.close();
+      log?.close();
       finishUnique(unique);
       return { txId: tx.txId, seq, applied, ...matched };
     } finally {
@@ -217,21 +217,23 @@ export function appendLogEntry(sql: SqlExecutor, entry: LogEntry, config: Deploy
 
   const seq = previousSeq + 1;
 
-  sql.exec(
-    `INSERT INTO "_tx_log"
-      (seq, client_tx_id, ops, ops_hash, user_id, role, at, schema_version)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    seq,
-    entry.clientTxId,
-    entry.ops,
-    entry.opsHash,
-    // Who wrote what is recorded only when the deployment asks for an audit
-    // (audit.ts): otherwise it would be personal data without a purpose.
-    config.audit ? entry.userId ?? null : null,
-    config.audit ? entry.role ?? null : null,
-    entry.at,
-    readSchemaVersion(sql)
-  );
+  if (!config.sqliteOnly) {
+    sql.exec(
+      `INSERT INTO "_tx_log"
+        (seq, client_tx_id, ops, ops_hash, user_id, role, at, schema_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      seq,
+      entry.clientTxId,
+      entry.ops,
+      entry.opsHash,
+      // Who wrote what is recorded only when the deployment asks for an audit
+      // (audit.ts): otherwise it would be personal data without a purpose.
+      config.audit ? entry.userId ?? null : null,
+      config.audit ? entry.role ?? null : null,
+      entry.at,
+      readSchemaVersion(sql)
+    );
+  }
 
   if (entry.clientTxId !== null) {
     sql.exec(`INSERT INTO "_tx_receipts" (id, seq, ops_hash, at) VALUES (?, ?, ?, ?)`, entry.clientTxId, seq, entry.opsHash, entry.at);

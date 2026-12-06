@@ -2,11 +2,10 @@ import type { AuthRoom } from "./auth/room";
 import type { WorkspaceRoom } from "./engine/workspace-room";
 
 /**
- * Worker bindings and vars. `tapedb init` writes exactly these.
+ * Worker bindings and vars used by the SQLite-only and R2-backed setups.
  *
- * Three resources: one Durable Object namespace, two R2 buckets. There is no
- * D1 and no identity database: the engine consumes a verified claim and never
- * reads a session.
+ * Workspace data lives in a Durable Object namespace. The R2 setup adds an
+ * archive bucket and a file bucket.
  */
 export interface Env {
   /** The database room. One instance per workspace. */
@@ -14,7 +13,9 @@ export interface Env {
   /** Dedicated app-wide auth database, when built-in auth is enabled. */
   AUTH?: DurableObjectNamespace<AuthRoom>;
   /** Transaction log segments and snapshots. */
-  DATA: R2Bucket;
+  DATA?: R2Bucket;
+  /** SQLite-only deployments explicitly opt out of the R2 recovery archive. */
+  TAPEDB_STORAGE?: "sqlite";
   /** Uploaded files. Optional unless `db.$files` is used. */
   FILES?: R2Bucket;
   /**
@@ -62,4 +63,10 @@ export interface Env {
   TAPEDB_DEV_CLAIMS?: string;
   /** Requires this token (x-tapedb-dev-token) on the development claim route; for deployed test Workers. */
   TAPEDB_DEV_CLAIMS_TOKEN?: string;
+}
+
+/** A missing archive on an R2-backed deployment is a configuration error. */
+export function requireDataBucket(env: Env): R2Bucket {
+  if (!env.DATA) throw new Error("TapeDB requires a DATA bucket for this operation.");
+  return env.DATA;
 }
