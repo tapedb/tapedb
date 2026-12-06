@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.15
+
+- Default new projects to SQLite-only storage with hosted observability disabled. Use `tapedb init --r2` for the R2-backed setup.
+
 ## 0.6.14 - 2026-12-06
 
 - Disabled traces by default in newly generated TapeDB projects and the starter.
