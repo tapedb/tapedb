@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -51,6 +51,46 @@ test("deployment reuses a bucket and secret, scopes commands to the chosen accou
   expect(calls.filter(args => args[0] === "r2" && args[2] === "create").map(args => args[3])).toEqual(["app-data", "app-files"]);
   expect(config.vars!.ENVIRONMENT).toBe("production");
   expect(existsSync(secretFile)).toBe(false);
+});
+
+test("deploy reports the selected environment's billing exposure before provisioning with --yes", async () => {
+  const root = project();
+  writeFileSync(join(root, "auth.ts"), "");
+  writeFileSync(join(root, "tapedb.vectorize.json"), "{}");
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const command: WranglerCommand = (args) => {
+      if (args[0] === "whoami") {
+        return { status: 0, stdout: JSON.stringify({ accounts: [{ id: "account", name: "Account" }] }), stderr: "" };
+      }
+      return { status: 0, stdout: "[]", stderr: "" };
+    };
+    const config: DeployConfig = {
+      account_id: "account",
+      name: "app",
+      r2_buckets: [{ bucket_name: "production-data" }],
+      observability: { enabled: true },
+      env: {
+        staging: {
+          vars: { EMAIL_FROM: "app@auth.example.com" },
+          r2_buckets: [{ bucket_name: "staging-data" }],
+          observability: { enabled: false },
+        },
+      },
+    };
+    const beforeDeploy = () => {
+      const output = log.mock.calls.flat().join("\n");
+      expect(output).toContain("account plan and allowances are not checked");
+      expect(output).toContain("R2: staging-data");
+      expect(output).toContain("Cloudflare Email");
+      expect(output).toContain("Vectorize");
+      expect(output).not.toContain("production-data");
+      expect(output).not.toContain("Observability:");
+    };
+    expect(await provisionAndDeploy(root, config, "staging", true, () => command, beforeDeploy)).toBe(0);
+  } finally {
+    log.mockRestore();
+  }
 });
 
 test("deployment keeps an email sending domain the zone already has", async () => {

@@ -313,7 +313,7 @@ function wrangler(name: string, jurisdiction?: string, auth=false, sender=""): s
   "compatibility_date": "${new Date().toISOString().slice(0, 10)}",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
-  "observability": { "enabled": true, "traces": { "enabled": true } },
+  "observability": { "enabled": true, "traces": { "enabled": false } },
   "vars": ${auth?JSON.stringify({...JSON.parse(vars),EMAIL_FROM:sender}):vars},
   "durable_objects": {
     "bindings": [{ "name": "WORKSPACE", "class_name": "WorkspaceRoom" }${auth?', { "name": "AUTH", "class_name": "AuthRoom" }':""}]
