@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { confirm, interactive, select } from "./prompts";
+import { VECTORIZE_RECORD_FILE } from "./vectorize";
 export { ask, confirm, interactive } from "./prompts";
 
 /**
@@ -124,6 +125,8 @@ export type VectorizeBinding = { binding?: string; index_name?: string };
 type DeployEnvironment = {
   name?: string; account_id?: string; vars?: Record<string, string>;
   r2_buckets?: Bucket[]; vectorize?: VectorizeBinding[];
+  send_email?: Array<{ name: string }>;
+  observability?: { enabled?: boolean; logs?: { enabled?: boolean }; traces?: { enabled?: boolean } };
 };
 export type DeployConfig = DeployEnvironment & {
   env?: Record<string, DeployEnvironment>;
@@ -184,7 +187,24 @@ export async function provisionAndDeploy(root: string, config: DeployConfig, env
   const buckets = selected.r2_buckets ?? config.r2_buckets ?? [];
   if (!selected.name && !config.name) throw new Error("Worker name is missing.");
   console.log("\nDeploy " + (selected.name ?? config.name) + " to " + accounts.find(item => item.id === account)!.name);
-  console.log("  R2: " + buckets.map(bucket => bucket.bucket_name).join(", "));
+  const hasAuth = existsSync(join(root, "auth.ts"));
+  const emailBindings = selected.send_email ?? [];
+  const observability = selected.observability ?? config.observability;
+  console.log("  Cloudflare usage before provisioning (account plan and allowances are not checked):");
+  console.log("    Workers and Durable Objects: requests, compute, and storage usage may apply.");
+  if (buckets.length) {
+    console.log("    R2: " + buckets.map(bucket => bucket.bucket_name).join(", ") +
+      " (separate subscription; storage and operations can incur overages).");
+  }
+  if (hasAuth || emailBindings.length) {
+    console.log("    Cloudflare Email: sending to arbitrary recipients requires Workers Paid and can incur usage charges.");
+  }
+  if (selected.vectorize?.length || existsSync(join(root, VECTORIZE_RECORD_FILE))) {
+    console.log("    Vectorize: query and storage usage may incur charges.");
+  }
+  if (observability?.enabled || observability?.logs?.enabled || observability?.traces?.enabled) {
+    console.log("    Observability: enabled logs or traces can incur ingestion and storage charges.");
+  }
   console.log("  Existing buckets and secrets are kept. Missing secrets are generated.");
   if (!yes && !(await confirm("Deploy now?", true))) return 1;
   const scoped = createCommand(root, account);
@@ -209,7 +229,7 @@ export async function provisionAndDeploy(root: string, config: DeployConfig, env
   writeFileSync(join(root, "wrangler.jsonc"), JSON.stringify(config, null, 2) + "\n");
   command = scoped;
   const environmentArgs = env ? ["--env", env] : [];
-  if(existsSync(join(root,"auth.ts"))){
+  if (hasAuth) {
     const sender=selected.vars?.EMAIL_FROM??config.vars?.EMAIL_FROM;
     if(!sender||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sender))throw new Error("EMAIL_FROM must be an address on your sending domain.");
     ensureEmailSending(command, sender.split("@")[1]!);
@@ -227,7 +247,7 @@ export async function provisionAndDeploy(root: string, config: DeployConfig, env
   if (listed.status === 0) existing = JSON.parse(listed.stdout);
   else if (!workerNotFound(listed.stderr + listed.stdout, workerName(config, env))) requireSuccess(listed, "Secret lookup");
   const secrets = missingSecrets(existing.map(item => item.name));
-  if(existsSync(join(root,"auth.ts"))&&!existing.some(item=>item.name==="BETTER_AUTH_SECRET"))secrets.BETTER_AUTH_SECRET=randomBytes(32).toString("base64url");
+  if(hasAuth&&!existing.some(item=>item.name==="BETTER_AUTH_SECRET"))secrets.BETTER_AUTH_SECRET=randomBytes(32).toString("base64url");
   const temp = mkdtempSync(join(tmpdir(), "tapedb-deploy-"));
   try {
     const file = join(temp, "secrets.json");
