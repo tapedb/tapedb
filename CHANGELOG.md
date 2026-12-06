@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.14 - 2026-12-06
+
+- Disabled traces by default in newly generated TapeDB projects and the starter.
+- Added a pre-deploy summary of configured Cloudflare services that can incur charges, including when deploy runs with `--yes`.
+
 ## 0.6.13 - 2026-12-04
 
 - Fixed destination shards returning `shard_splitting` after restarting even though their split had completed.

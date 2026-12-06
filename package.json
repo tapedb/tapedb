@@ -1,6 +1,6 @@
 {
   "name": "@tapedb/tapedb",
-  "version": "0.6.13",
+  "version": "0.6.14",
   "description": "A typed realtime database for Cloudflare Durable Objects: live queries, offline writes and a replayable log in R2, in your own account.",
   "license": "MIT",
   "type": "module",
