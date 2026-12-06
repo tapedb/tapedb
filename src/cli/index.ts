@@ -303,28 +303,32 @@ export const WorkspaceRoom = tapedb.WorkspaceRoom;
 export default tapedb.worker;
 `;
 
-function wrangler(name: string, jurisdiction?: string, auth=false, sender=""): string {
-  const vars = jurisdiction ? `{ "ENVIRONMENT": "development", "TAPEDB_JURISDICTION": "${jurisdiction}" }` : `{ "ENVIRONMENT": "development" }`;
-  const where = jurisdiction ? `, "jurisdiction": "${jurisdiction}"` : "";
-  return `{
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "${name}",
-  "main": "worker.ts",
-  "compatibility_date": "${new Date().toISOString().slice(0, 10)}",
-  "compatibility_flags": ["nodejs_compat"],
-  "workers_dev": true,
-  "observability": { "enabled": true, "traces": { "enabled": false } },
-  "vars": ${auth?JSON.stringify({...JSON.parse(vars),EMAIL_FROM:sender}):vars},
-  "durable_objects": {
-    "bindings": [{ "name": "WORKSPACE", "class_name": "WorkspaceRoom" }${auth?', { "name": "AUTH", "class_name": "AuthRoom" }':""}]
-  },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WorkspaceRoom"${auth?', "AuthRoom"':""}] }],
-  ${auth?'"send_email": [{ "name": "EMAIL" }],\n  ':""}"r2_buckets": [
-    { "binding": "DATA", "bucket_name": "${name}-data"${where} },
-    { "binding": "FILES", "bucket_name": "${name}-files"${where} }
-  ]
-}
-`;
+function wrangler(name: string, jurisdiction: string | undefined, auth: boolean, sender: string, archive: boolean): string {
+  const bindings = [{ name: "WORKSPACE", class_name: "WorkspaceRoom" }];
+  if (auth) bindings.push({ name: "AUTH", class_name: "AuthRoom" });
+  const config = {
+    $schema: "node_modules/wrangler/config-schema.json",
+    name,
+    main: "worker.ts",
+    compatibility_date: new Date().toISOString().slice(0, 10),
+    compatibility_flags: ["nodejs_compat"],
+    workers_dev: true,
+    observability: { enabled: false },
+    vars: {
+      ENVIRONMENT: "development",
+      ...(jurisdiction ? { TAPEDB_JURISDICTION: jurisdiction } : {}),
+      ...(auth ? { EMAIL_FROM: sender } : {}),
+      ...(!archive ? { TAPEDB_STORAGE: "sqlite" } : {}),
+    },
+    durable_objects: { bindings },
+    migrations: [{ tag: "v1", new_sqlite_classes: bindings.map(binding => binding.class_name) }],
+    ...(auth ? { send_email: [{ name: "EMAIL" }] } : {}),
+    ...(archive ? { r2_buckets: [
+      { binding: "DATA", bucket_name: `${name}-data`, jurisdiction },
+      { binding: "FILES", bucket_name: `${name}-files`, jurisdiction },
+    ] } : {}),
+  };
+  return JSON.stringify(config, null, 2) + "\n";
 }
 
 function write(path: string, contents: string, force: boolean): "written" | "kept" {
@@ -367,7 +371,7 @@ async function init(argv: string[]): Promise<number> {
   const results: Array<[string, string]> = [
     ["tapedb.schema.ts", write(join(target, "tapedb.schema.ts"), SCHEMA_FILE, force)],
     ["worker.ts", write(join(target, "worker.ts"), withAuth?AUTH_WORKER_FILE:WORKER_FILE, force)],
-    ["wrangler.jsonc", write(join(target, "wrangler.jsonc"), wrangler(name, jurisdiction,withAuth,sender), force)],
+    ["wrangler.jsonc", write(join(target, "wrangler.jsonc"), wrangler(name, jurisdiction, withAuth, sender, flags.r2 === true || withAuth || flags.cms === true), force)],
     [
       ".dev.vars",
       write(devVarsPath, `TAPEDB_CLAIM_SECRET=${secret}\nTAPEDB_KEY_SECRET=${randomBytes(32).toString("base64url")}\n`, force),
@@ -420,10 +424,10 @@ async function init(argv: string[]): Promise<number> {
 }
 
 function usage(): number {
-  console.log(`tapedb — a typed database for Cloudflare: models in, Durable Objects and R2 out
+  console.log(`tapedb — a typed database for Cloudflare Workers
 
 Usage:
-  npx tapedb-cli init [--dir <path>] [--name <worker-name>] [--jurisdiction eu] [--local|--cloud] [--auth --email-from <address>] [--cms] [--yes] [--no-install] [--no-start] [--force]
+  npx tapedb-cli init [--dir <path>] [--name <worker-name>] [--r2] [--jurisdiction eu] [--local|--cloud] [--auth --email-from <address>] [--cms] [--yes] [--no-install] [--no-start] [--force]
   npx tapedb-cli auth build [--dir <path>]
   npx tapedb-cli add <package> [--dir <path>]
   npx tapedb-cli build [--dir <path>]
@@ -443,7 +447,8 @@ Usage:
 Commands:
   init    Write tapedb.schema.ts, worker.ts, wrangler.jsonc and .dev.vars,
           and the first migration. Existing files are kept unless --force.
-          --jurisdiction eu keeps Durable Objects and R2 buckets in the EU.
+          --r2 adds R2 archive and file storage. Auth and CMS setup also add R2.
+          --jurisdiction eu keeps Durable Objects and configured R2 buckets in the EU.
           --cms adds @tapedb/cms (as tapedb add does) before the first migration.
   add     Install an extension (such as @tapedb/cms), list it under "tapedb.extensions"
           in package.json and let it set the project up. Its commands then run as

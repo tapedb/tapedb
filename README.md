@@ -1,12 +1,11 @@
 # tapedb
 
 **A typed database for Cloudflare.** Describe your models once; `tapedb init`
-generates the Worker and configuration for one Durable Object class and two R2
-buckets in your own account. The interactive setup installs project dependencies;
+generates the Worker and configuration for SQLite-backed Durable Objects in
+your own account. The default uses no R2 buckets and disables hosted observability. The interactive setup installs project dependencies;
 choose local development or let it provision the cloud resources and deploy.
-Each workspace gets its own SQLite database inside a Durable Object, every
-write is appended to a transaction log, the log ships to R2, and a cold start
-replays it. Reads can be awaited once or kept live over a WebSocket; writes
+Each workspace gets its own SQLite database inside a Durable Object.
+Use `tapedb init --r2` for the replayable R2 archive, snapshots and file storage. Reads can be awaited once or kept live over a WebSocket; writes
 are optimistic and survive going offline.
 
 Think of it as an ORM whose database is Cloudflare: schema in TypeScript,
@@ -15,6 +14,20 @@ because the engine underneath is built for them. It is a library, not a
 service: there is no hosted control plane, and your data never leaves your
 account. [PRIVACY.md](PRIVACY.md) covers what is stored where, for how long,
 and how to answer GDPR access and erasure requests.
+
+## Workers Free setup
+
+Run `tapedb init` on a fresh project and deploy to a **Workers Free** account.
+The generated `TAPEDB_STORAGE = "sqlite"` variable selects a single shard per
+workspace. Transactions, live queries and durable retry receipts use SQLite.
+Cloudflare enforces its account-wide Free quotas, so excess traffic can make
+the Worker or its database temporarily unavailable.
+
+Use `--r2` for archived recovery, file uploads, sharding, workspace moves,
+personal fields, durable webhooks or Vectorize. The built-in auth email and
+CMS scaffolds also configure additional Cloudflare services. Review their
+charges before deploying. Move existing data through a supported migration
+before changing storage modes.
 
 ## Project status
 

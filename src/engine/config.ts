@@ -70,6 +70,8 @@ export const DEFAULT_RELAY_AT = 2_000;
 export const DEFAULT_RELAYS = 16;
 
 export interface DeploymentConfig {
+  /** Keep sequence watermarks and receipts in SQLite without archiving replay payloads. */
+  readonly sqliteOnly?: boolean;
   /**
    * Set by a room on the copy it runs writes with: which unique values this
    * shard keeps (tx-unique.ts). Absent, every value is the shard's own.

@@ -259,3 +259,35 @@ describe("a room restoring from R2", () => {
     expect(failures).toBe(0);
   }, 10_000);
 });
+
+test("SQLite-only rooms write, reboot and dedupe without an archive or durability alarm", async () => {
+  const tapedb = defineTapeDB({ schema: schema({ task: model({ title: t.string() }) }) });
+  const env = { TAPEDB_STORAGE: "sqlite", TAPEDB_CLAIM_SECRET: SECRET };
+  const db = new Database(":memory:");
+  const now = Math.floor(Date.now() / 1000);
+  const claims = encodeTrustedRoleClaim({ sub: "owner", workspaceId: WORKSPACE, role: WORKSPACE_ROLE_LEVELS.OWNER, exp: now + 600, iat: now });
+  const headers = { [TRUSTED_CLAIM_HEADER]: claims, "content-type": "application/json" };
+  const transaction = { txId: "test", clientTxId: "test", ops: [
+    { op: "insert", namespace: "task", id: "task-1", values: { title: "Kept" } },
+  ] };
+  const request = (path: string, payload: unknown) =>
+    new Request(`https://room${path}`, { method: "POST", headers, body: JSON.stringify(payload) });
+  const original = new FakeRoomContext(db, WORKSPACE);
+  const first = new tapedb.WorkspaceRoom(original as never, env as never);
+  await original.ready;
+  const applied = await first.fetch(request("/transact", transaction));
+  expect(applied.status).toBe(200);
+  expect(original.alarm).toBeNull();
+  expect(db.query('SELECT seq FROM "_tx_log"').all()).toEqual([]);
+  expect(db.query('SELECT seq FROM "_tx_receipts"').all()).toEqual([{ seq: 1 }]);
+
+  const restarted = new FakeRoomContext(db, WORKSPACE);
+  const second = new tapedb.WorkspaceRoom(restarted as never, env as never);
+  await restarted.ready;
+  const replay = await second.fetch(request("/transact", transaction));
+  expect(replay.status).toBe(200);
+  expect(await replay.json()).toMatchObject({ result: { seq: 1, applied: 0 } });
+  const selected = await second.fetch(request("/query", { query: { task: {} } }));
+  expect(await selected.json()).toMatchObject({ data: { task: [{ id: "task-1", title: "Kept" }] } });
+  expect(restarted.alarm).toBeNull();
+});

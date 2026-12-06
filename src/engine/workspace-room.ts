@@ -1,3 +1,4 @@
+import { requireDataBucket } from "../types";
 import { MOVED_CLOSE_CODE, SHARDS_HEADER, movedResponse, parseShardsHeader } from "../shards/moved";
 import { HASH_SPACE, shardForKey, shardsOf, singleShardDirectory, type ShardDirectory } from "../shards/directory";
 import { PREPARE_TIMEOUT_MS, TX_LOCK_WAIT_MS, TX_PREPARED_TABLE, createTxTables, type TxOutcome, type TxPart, type TxPartResult, type TxVote } from "../shards/two-phase";
@@ -488,6 +489,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const room = this;
     this.writeConfig = {
       ...this.config,
+      sqliteOnly: this.roomEnv.TAPEDB_STORAGE === "sqlite",
       unique: {
         get from() { return room.storageId; },
         owns: (id: string) => {
@@ -509,6 +511,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
   private async boot(): Promise<void> {
     const ctx = this.ctx;
     const env = this.roomEnv;
+    const sqliteOnly = env.TAPEDB_STORAGE === "sqlite";
     // A room reached outside the configured jurisdiction stores nothing.
     const expected = env.TAPEDB_JURISDICTION;
     if (expected && ctx.id.jurisdiction !== expected) {
@@ -527,6 +530,28 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (isLimiterName(ctx.id.name)) {
       this.limiter = true;
       return;
+    }
+
+    if (sqliteOnly && (recoveryInProgress(ctx.storage.sql) ||
+      env.DATA || env.FILES || env.TAPEDB_MOVE_FROM !== undefined ||
+      (parseShardName(ctx.id.name ?? "")?.shard ?? 0) > 0 ||
+      this.config.vectorize !== null || this.config.shards.auto !== null ||
+      hasPersonalFields() || webhooksConfigured(this.config.webhooks)
+    )) {
+      throw new Error("SQLite-only TapeDB requires one shard per workspace and no R2 bindings, move, personal fields, Vectorize, or durable webhooks.");
+    }
+    const storageModeSql = durableObjectSqlExecutor(ctx.storage);
+    const marker = storageModeSql.one(
+      'SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?', "table", "_tapedb_sqlite_only"
+    );
+    if (sqliteOnly && marker === undefined) {
+      if (storageModeSql.one(
+        'SELECT 1 FROM sqlite_master WHERE type = ? AND name IN (?, ?)', "table", "_migrations", ERASED_TABLE
+      )) throw new Error("An existing R2 workspace cannot switch its storage mode in place.");
+      storageModeSql.exec('CREATE TABLE "_tapedb_sqlite_only" (marker INTEGER)');
+    }
+    if (!sqliteOnly && marker !== undefined) {
+      throw new Error("An existing SQLite-only workspace cannot switch its storage mode in place.");
     }
 
     // An interrupted erase is never reopened as an ordinary workspace.
@@ -554,7 +579,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // move coordinator) has no purge to check, and asking for one would throw.
     if (fence !== null && isShardName(ctx.id.name ?? "")) {
       try {
-        if (await isVectorPurgeFenced(this.roomEnv.DATA, {
+        if (await isVectorPurgeFenced(requireDataBucket(this.roomEnv), {
           deployment: this.deploymentName(),
           workspace: this.workspaceId,
         })) {
@@ -571,11 +596,11 @@ export class WorkspaceRoom extends DurableObject<Env> {
       }
     }
 
-    if (isShardName(ctx.id.name ?? "")) {
+    if (!sqliteOnly && isShardName(ctx.id.name ?? "")) {
       try {
         const [move, stored] = await Promise.all([
-          readMoveWithRetries(env.DATA, this.workspaceId),
-          readStoredDirectoryWithRetries(env.DATA, this.workspaceId),
+          readMoveWithRetries(requireDataBucket(env), this.workspaceId),
+          readStoredDirectoryWithRetries(requireDataBucket(env), this.workspaceId),
         ]);
         this.moveState = move;
         this.shardDirectory = stored?.directory ?? null;
@@ -626,13 +651,13 @@ export class WorkspaceRoom extends DurableObject<Env> {
     // Recovery gets a budget well inside the 30 s Cloudflare allows a
     // boot; a larger restore continues from alarms (see recoverStep).
     try {
-      if (recoveryInProgress(ctx.storage.sql)) {
+      if (!sqliteOnly && recoveryInProgress(ctx.storage.sql)) {
         // A restore an earlier boot or alarm started continues on alarms,
         // outside the boot's 30 s, so a slow unit cannot reset the object
         // at every boot.
         this.recovering = true;
         await ctx.storage.setAlarm(Date.now());
-      } else {
+      } else if (!sqliteOnly) {
         await this.recoverStep(RECOVERY_BOOT_BUDGET_MS);
       }
     } catch (error) {
@@ -688,7 +713,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     let unit = "start";
     let slowestUnit = unit;
     const recovery = await recoverWorkspace(
-      this.roomEnv.DATA,
+      requireDataBucket(this.roomEnv),
       durableObjectRecoverySqlExecutor(this.ctx.storage),
       this.storageId,
       {
@@ -842,7 +867,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const key = `${this.deploymentName()}\u001f${config.binding}`;
     if (this.vectorErasureRun?.key === key) return this.vectorErasureRun.erasure;
     const erasure = VECTOR_ERASURE_HOOK({
-      bucket: this.roomEnv.DATA,
+      bucket: requireDataBucket(this.roomEnv),
       deployment: this.deploymentName(),
       workspaceId: this.workspaceId,
       config,
@@ -938,7 +963,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       // workspace. A workspace that owns its bookkeeping had the fence checked
       // at boot, and pays nothing here.
       const fencedSource = foreign
-        ? await isVectorPurgeFenced(this.roomEnv.DATA, {
+        ? await isVectorPurgeFenced(requireDataBucket(this.roomEnv), {
             deployment: this.deploymentName(),
             workspace: identity.workspace,
           })
@@ -1435,6 +1460,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
 
   /** Why this workspace cannot be split yet, or null. */
   private splitUnsupported(sql: SqlExecutor): string | null {
+    if (this.roomEnv.TAPEDB_STORAGE === "sqlite") return "sharding requires an R2 archive";
     // Files and their index stay on the control shard, which every file
     // route reaches. A rule that attaches a file to a row reads the row
     // there, and the row may have moved.
@@ -1462,7 +1488,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
         const unsupported = this.splitUnsupported(sql);
         if (unsupported) return { ok: false, code: "split_unsupported", message: `This workspace cannot be split yet: ${unsupported}.` };
       }
-      let stored = await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId);
+      let stored = await readStoredDirectoryWithRetries(requireDataBucket(this.roomEnv), this.workspaceId);
       const current = stored?.directory ?? singleShardDirectory(this.workspaceId);
       if (record?.state === "scrubbing") {
         // Restored from R2: list the rows the directory gives to other
@@ -1579,7 +1605,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
               // Kept first: stopped between the two, the split stores this one.
               save({ ...record!, next });
             }
-            const inR2 = await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId);
+            const inR2 = await readStoredDirectoryWithRetries(requireDataBucket(this.roomEnv), this.workspaceId);
             if (inR2 && inR2.directory.epoch >= next.epoch) {
               // Stored before this shard stopped, or by someone else.
               if (inR2.directory.epoch !== next.epoch || !shardsOf(inR2.directory).includes(split.target)) {
@@ -1588,7 +1614,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
               stored = inR2;
             } else {
               try {
-                stored = await storeDirectory(this.roomEnv.DATA, next, inR2 ?? null);
+                stored = await storeDirectory(requireDataBucket(this.roomEnv), next, inR2 ?? null);
               } catch (error) {
                 if (error instanceof StoreDirectoryError) return { ok: false, code: error.code, message: error.message };
                 throw error;
@@ -1636,7 +1662,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
           }
           const storing = Date.now();
           try {
-            stored = await storeDirectory(this.roomEnv.DATA, plan.next, stored);
+            stored = await storeDirectory(requireDataBucket(this.roomEnv), plan.next, stored);
             phases.storeMs = Date.now() - storing;
           } catch (error) {
             if (error instanceof StoreDirectoryError) return { ok: false, code: error.code, message: error.message };
@@ -1810,6 +1836,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * only in one object's storage. False when a segment could not be written.
    */
   async flushShardLog(input: { segmentsOnly?: boolean } = {}): Promise<boolean> {
+    if (this.roomEnv.TAPEDB_STORAGE === "sqlite") return false;
     if (!(await this.bootAgain())) return false;
     const sql = durableObjectRecoverySqlExecutor(this.ctx.storage);
     // What is in the log now. A shard that serves meanwhile keeps adding to
@@ -1821,7 +1848,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
       if (!state.hasPending || state.lastSeq >= through) return true;
       // `segmentsOnly`: durable is enough (a split's last step waits on it);
       // the manifest catches up on this shard's next flush.
-      const result = await flushPending(this.roomEnv.DATA, sql, this.storageId, Date.now(), input.segmentsOnly ? { manifest: false } : {}, this.config);
+      const result = await flushPending(requireDataBucket(this.roomEnv), sql, this.storageId, Date.now(), input.segmentsOnly ? { manifest: false } : {}, this.config);
       if (!result.flushed) return false;
     }
     return false;
@@ -1840,7 +1867,8 @@ export class WorkspaceRoom extends DurableObject<Env> {
       this.adoptShardDirectory(known);
       return this.shardDirectory?.epoch ?? 0;
     }
-    const stored = await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId);
+    if (this.roomEnv.TAPEDB_STORAGE === "sqlite") return 0;
+    const stored = await readStoredDirectoryWithRetries(requireDataBucket(this.roomEnv), this.workspaceId);
     if (stored) this.adoptShardDirectory(stored.directory);
     return this.shardDirectory?.epoch ?? 0;
   }
@@ -1869,10 +1897,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * reach every shard through the control shard.
    */
   private async otherShards(fresh: boolean): Promise<string[]> {
-    if (parseShardName(this.ctx.id.name ?? "")?.shard !== 0) return [];
+    if (this.roomEnv.TAPEDB_STORAGE === "sqlite" || parseShardName(this.ctx.id.name ?? "")?.shard !== 0) return [];
     // A split tells the control shard as it publishes, so the directory read
     // at boot or since is current; erasure reads it again regardless.
-    const directory = fresh ? (await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId))?.directory : this.shardDirectory;
+    const directory = fresh ? (await readStoredDirectoryWithRetries(requireDataBucket(this.roomEnv), this.workspaceId))?.directory : this.shardDirectory;
     return directory ? shardsOf(directory).filter((shard) => shard !== this.storageId) : [];
   }
 
@@ -1968,7 +1996,10 @@ export class WorkspaceRoom extends DurableObject<Env> {
 
   private async route(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/move/")) return this.moveControl(request, url.pathname);
+    if (url.pathname.startsWith("/move/")) {
+      if (this.roomEnv.TAPEDB_STORAGE === "sqlite") return apiError(409, "storage_mode", "Workspace moves require an R2 archive.");
+      return this.moveControl(request, url.pathname);
+    }
     if (this.importing) return apiError(409, "workspace_importing", "The import is still being checked.");
     if (url.pathname === "/import") {
       const claim = readTrustedRoleClaim(request, this.workspaceId);
@@ -1982,14 +2013,14 @@ export class WorkspaceRoom extends DurableObject<Env> {
       const vectorize = this.config.vectorize;
       const exportedFrom = request.headers.get("x-tapedb-exported-from");
       const fencedSource = vectorize !== null && exportedFrom !== null && isWorkspaceId(exportedFrom)
-        ? await isVectorPurgeFenced(this.roomEnv.DATA, {
+        ? await isVectorPurgeFenced(requireDataBucket(this.roomEnv), {
             deployment: this.deploymentName(),
             workspace: exportedFrom,
           }).catch(() => false)
         : false;
       if (fencedSource) dropVectorCapture(durableObjectSqlExecutor(this.ctx.storage));
       try {
-        const rows = await importWorkspace(durableObjectSqlExecutor(this.ctx.storage), request, claim, this.workspaceId, this.config, this.personal);
+        const rows = await importWorkspace(durableObjectSqlExecutor(this.ctx.storage), request, claim, this.workspaceId, this.writeConfig, this.personal);
         // The imported rows' unique values, into the index (tx-unique.ts).
         backfillUnique(durableObjectSqlExecutor(this.ctx.storage), this.uniqueFields(), true);
         await this.scheduleNextDurabilityAlarm(Date.now());
@@ -2418,21 +2449,21 @@ export class WorkspaceRoom extends DurableObject<Env> {
             method: "POST", headers: request.headers, body: JSON.stringify({ to }),
           }));
         };
-        let state = await readMove(env.DATA, this.workspaceId);
+        let state = await readMove(requireDataBucket(env), this.workspaceId);
         if (state && state.to !== to) return apiError(409, "move_conflict", "Another move is in progress.");
         if (!state) assertEmpty(durableObjectSqlExecutor(this.ctx.storage));
         if (state?.state !== "ready") {
           const frozen = await sourceControl("freeze"); if (!frozen.ok) return frozen;
           if (state?.state !== "copied") {
-            await writeMove(env.DATA, this.workspaceId, { state: "copying", to });
+            await writeMove(requireDataBucket(env), this.workspaceId, { state: "copying", to });
             const files = await sourceControl("files");
             if (!files.ok || !files.body) return files;
             await copyWorkspace(source, env, this.workspaceId, files.body);
-            await writeMove(env.DATA, this.workspaceId, { state: "copied", to });
+            await writeMove(requireDataBucket(env), this.workspaceId, { state: "copied", to });
           }
           await this.recoverStep(RECOVERY_BOOT_BUDGET_MS);
           if (this.recovering) return apiError(503, "workspace_recovering", "Retry to finish the move.");
-          await writeMove(env.DATA, this.workspaceId, { state: "ready", to });
+          await writeMove(requireDataBucket(env), this.workspaceId, { state: "ready", to });
         }
         const finished = await sourceControl("finish"); if (!finished.ok) return finished;
         return json({ ok: true, moved: { workspaceId: this.workspaceId, to } });
@@ -2469,25 +2500,25 @@ export class WorkspaceRoom extends DurableObject<Env> {
       if (this.moveState && this.moveState.to !== to) return apiError(409, "move_conflict", "This workspace is moving to another destination.");
       if (this.moveState?.state === "moved") return json({ ok: true, moved: true });
       this.moveState = { state: "frozen", to };
-      await writeMove(this.roomEnv.DATA, this.workspaceId, this.moveState);
+      await writeMove(requireDataBucket(this.roomEnv), this.workspaceId, this.moveState);
       for (const socket of this.ctx.getWebSockets()) this.closeSocket(socket, 1012, "workspace moving");
       const sql = durableObjectRecoverySqlExecutor(this.ctx.storage);
       for (;;) {
-        const result = await flushPending(this.roomEnv.DATA, sql, this.workspaceId, Date.now(), {}, this.config);
+        const result = await flushPending(requireDataBucket(this.roomEnv), sql, this.workspaceId, Date.now(), {}, this.config);
         if (result.error) return apiError(503, "move_flush_failed", result.error);
         if (!result.flushed) break;
       }
-      const snapshot = await snapshotWorkspace(this.roomEnv.DATA, sql, this.workspaceId, Date.now(), {}, this.config);
+      const snapshot = await snapshotWorkspace(requireDataBucket(this.roomEnv), sql, this.workspaceId, Date.now(), {}, this.config);
       return snapshot.snapshotted ? json({ ok: true }) : apiError(503, "move_snapshot_failed", snapshot.error ?? "Snapshot failed.");
     }
     if (path === "/move/finish") {
       const state = this.moveState;
       if (!state) return apiError(409, "move_not_started", "Freeze the source first.");
       this.moveState = { ...state, state: "moved" };
-      await writeMove(this.roomEnv.DATA, this.workspaceId, this.moveState);
-      const history = await listAllR2(this.roomEnv.DATA, `${workspacePrefix(this.workspaceId)}/`);
-      await deleteR2Keys(this.roomEnv.DATA, history.map(object => object.key));
-      await deleteR2Keys(this.roomEnv.DATA, (await listAllR2(this.roomEnv.DATA, personalKeyPrefix(this.workspaceId))).map(object => object.key));
+      await writeMove(requireDataBucket(this.roomEnv), this.workspaceId, this.moveState);
+      const history = await listAllR2(requireDataBucket(this.roomEnv), `${workspacePrefix(this.workspaceId)}/`);
+      await deleteR2Keys(requireDataBucket(this.roomEnv), history.map(object => object.key));
+      await deleteR2Keys(requireDataBucket(this.roomEnv), (await listAllR2(requireDataBucket(this.roomEnv), personalKeyPrefix(this.workspaceId))).map(object => object.key));
       if (this.roomEnv.FILES) await deleteR2Keys(this.roomEnv.FILES, (await listAllR2(this.roomEnv.FILES, filesPrefix(this.workspaceId))).map(object => object.key));
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();
@@ -2644,7 +2675,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (reason === null) return;
     this.lastAutoSplitAt = now;
     const name = this.storageId;
-    const directory = (await readStoredDirectoryWithRetries(this.roomEnv.DATA, this.workspaceId))?.directory ?? singleShardDirectory(this.workspaceId);
+    const directory = (await readStoredDirectoryWithRetries(requireDataBucket(this.roomEnv), this.workspaceId))?.directory ?? singleShardDirectory(this.workspaceId);
     const mine = directory.ranges.map((range, index) => ({ ...range, to: directory.ranges[index + 1]?.from ?? HASH_SPACE })).filter((range) => range.shard === name);
     if (shardsOf(directory).length >= auto.max || mine.length !== 1) return;
     const sql = durableObjectSqlExecutor(this.ctx.storage);
@@ -4727,10 +4758,14 @@ export class WorkspaceRoom extends DurableObject<Env> {
       for (const shard of await this.otherShards(true)) await this.shardStub(shard).eraseShard();
     }
     const storageId = this.storageId;
-    await this.roomEnv.DATA.delete(manifestKey(storageId));
-    const history = (await listAllR2(this.roomEnv.DATA, `${workspacePrefix(storageId)}/`)).map(object => object.key);
-    await deleteR2Keys(this.roomEnv.DATA, history);
-    if (control) await deleteR2Keys(this.roomEnv.DATA, (await listAllR2(this.roomEnv.DATA, personalKeyPrefix(workspaceId))).map(object => object.key));
+    let history: string[] = [];
+    if (this.roomEnv.TAPEDB_STORAGE !== "sqlite") {
+      const bucket = requireDataBucket(this.roomEnv);
+      await bucket.delete(manifestKey(storageId));
+      history = (await listAllR2(bucket, `${workspacePrefix(storageId)}/`)).map(object => object.key);
+      await deleteR2Keys(bucket, history);
+      if (control) await deleteR2Keys(bucket, (await listAllR2(bucket, personalKeyPrefix(workspaceId))).map(object => object.key));
+    }
     const files = control && this.roomEnv.FILES ? (await listAllR2(this.roomEnv.FILES, filesPrefix(workspaceId))).map(object => object.key) : [];
     if (control && this.roomEnv.FILES) await deleteR2Keys(this.roomEnv.FILES, files);
     await this.ctx.storage.deleteAlarm();
@@ -4741,7 +4776,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
         // atomic transaction; retain Cloudflare-owned internal tables.
         sql.exec("PRAGMA defer_foreign_keys = ON");
         for (const { name } of sql.exec<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'trigger'`).toArray()) sql.exec(`DROP TRIGGER IF EXISTS "${name.replaceAll('"', '""')}"`);
-        const tables = sql.exec<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT GLOB '_cf_*'`).toArray();
+        const tables = sql.exec<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT GLOB '_cf_*' AND name <> '_tapedb_sqlite_only'`).toArray();
         // An FTS5 table owns shadow tables (`<name>_data`, `_idx`, `_content`,
         // `_docsize`, `_config`) that refuse a direct DELETE, so the virtual
         // table is dropped instead and its shadows go with it. The wipe below
@@ -4785,15 +4820,16 @@ export class WorkspaceRoom extends DurableObject<Env> {
     if (vectorPurge !== null && vectorPurge.phase !== "complete") {
       await this.ctx.storage.setAlarm(Date.now() + VECTOR_PURGE_RETRY_MS);
     }
+    const historyObjects = this.roomEnv.TAPEDB_STORAGE === "sqlite" ? 0 : history.length + 1;
     console.log("workspace_erased", {
       workspaceId,
-      objects: history.length + 1,
+      objects: historyObjects,
       files: files.length,
       ...(vectorPurge === null
         ? {}
         : { vectorPurge: { phase: vectorPurge.phase, ids: vectorPurge.ids, confirmed: vectorPurge.confirmed } }),
     });
-    return { historyObjects: history.length + 1, files: files.length };
+    return { historyObjects, files: files.length };
   }
 
   private send(ws: WebSocket, message: unknown): void {
@@ -5092,7 +5128,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
   }
 
   private async runAlarm(): Promise<void> {
-    if (this.limiter) return;
+    if (this.limiter || this.roomEnv.TAPEDB_STORAGE === "sqlite") return;
     if (this.erased || this.misplaced !== null) return;
     if (this.recovering) {
       try {
@@ -5108,7 +5144,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
     try {
       const startedAt = Date.now();
       const tick = await durabilityTick(
-        this.roomEnv.DATA,
+        requireDataBucket(this.roomEnv),
         this.ctx.storage.sql,
         this.storageId,
         Date.now(),
@@ -5212,6 +5248,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
    * never pushed later: a write must not delay a flush that is already due.
    */
   private async scheduleNextDurabilityAlarm(now: number): Promise<void> {
+    if (this.roomEnv.TAPEDB_STORAGE === "sqlite") return;
     const sql = this.ctx.storage.sql;
     const flushState = readFlushState(sql);
 

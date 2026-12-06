@@ -159,7 +159,7 @@ describe("tapedb deploy and init", () => {
     expect(checkJurisdiction({ TAPEDB_JURISDICTION: "mars" }, buckets())).toContain("eu and fedramp");
   });
 
-  test("init --jurisdiction eu writes the var and EU buckets", async () => {
+  test("init --r2 --jurisdiction eu writes the var and EU buckets", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tapedb-eu-"));
     const [log, error] = [console.log, console.error];
     console.log = console.error = () => {};
@@ -167,7 +167,7 @@ describe("tapedb deploy and init", () => {
       // The files are written first; the first migration then needs an
       // installed tapedb, which a temp dir lacks (the e2e covers that path).
       // --yes and --local keep it from prompting when the tests run in a terminal.
-      await run(["init", "--dir", dir, "--jurisdiction", "eu", "--yes", "--local", "--no-install", "--no-start"]);
+      await run(["init", "--r2", "--dir", dir, "--jurisdiction", "eu", "--yes", "--local", "--no-install", "--no-start"]);
     } finally {
       [console.log, console.error] = [log, error];
     }

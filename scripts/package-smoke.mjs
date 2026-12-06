@@ -120,6 +120,11 @@ try {
     "init outside a project must still write the first migration"
   );
   assert.equal(readdirSync(standalone).filter(name => /^\.tapedb\.schema\./.test(name)).length, 0);
+  const freeConfig = JSON.parse(readFileSync(join(standalone, "wrangler.jsonc"), "utf8"));
+  assert.equal(freeConfig.vars.TAPEDB_STORAGE, "sqlite");
+  assert.equal(freeConfig.r2_buckets, undefined);
+  assert.equal(freeConfig.observability.enabled, false);
+
   console.log("package smoke: init outside a project passed");
 
   // Missing-package resolution applies to the module graph, not to string

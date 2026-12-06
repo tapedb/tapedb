@@ -91,7 +91,7 @@ run("npm", ["run", "build"], { cwd: root });
 const packed = packedArchive(run("npm", ["pack", "--json", "--pack-destination", project], { cwd: root }));
 writeFileSync(join(project, "package.json"), JSON.stringify({ name: "tapedb-e2e", private: true, type: "module" }));
 run("npm", ["install", join(project, packed), "wrangler@4", "--no-audit", "--no-fund"], { cwd: project });
-run(process.execPath, [join(project, "node_modules/@tapedb/tapedb/dist/cli.js"), "init", "--no-install", "--no-start", ...(jurisdiction ? ["--jurisdiction", jurisdiction] : [])], { cwd: project });
+run(process.execPath, [join(project, "node_modules/@tapedb/tapedb/dist/cli.js"), "init", "--r2", "--no-install", "--no-start", ...(jurisdiction ? ["--jurisdiction", jurisdiction] : [])], { cwd: project });
 
 const schemaSource = `import { fileCheck, model, schema, sqlQuery, t } from "@tapedb/tapedb/schema";
 
@@ -374,9 +374,8 @@ async function deployStaging(name) {
   // TAPEDB_DEV_CLAIMS is not a var: it is set as a secret after the token
   // that gates it, so the deployed Worker never has an open claim route.
   config.vars = { ENVIRONMENT: "staging", ...(jurisdiction ? { TAPEDB_JURISDICTION: jurisdiction } : {}) };
-  // Workers Logs keep exceptions and the engine's console lines (workspace
-  // ids and counts, no values), so a failed drill can be read afterwards.
-  config.observability = { enabled: true, head_sampling_rate: 1 };
+  // Keep hosted ingestion off during load and recovery drills.
+  config.observability = { enabled: false };
   if (domain) {
     // A Workers custom domain: Cloudflare creates the DNS record and certificate.
     config.routes = [{ pattern: domain, custom_domain: true }];
@@ -657,7 +656,7 @@ async function onsaleDrill() {
   const cli = join(project, "node_modules/@tapedb/tapedb/dist/cli.js");
   const dir = join(project, "onsale");
   mkdirSync(dir, { recursive: true });
-  run(process.execPath, [cli, "init", "--dir", dir, "--no-install", "--no-start"], { cwd: project });
+  run(process.execPath, [cli, "init", "--r2", "--dir", dir, "--no-install", "--no-start"], { cwd: project });
   // ONSALE_KEYED=1: orders partitioned by section, holds keyed by section.
   writeFileSync(join(dir, "tapedb.schema.ts"), readFileSync(join(root, `bench/onsale/${process.env.ONSALE_KEYED === "1" ? "tapedb.keyed.schema.ts" : "tapedb.schema.ts"}`), "utf8"));
   run(process.execPath, [cli, "migrate", "dev", "--dir", dir, "--name", "onsale", "--accept-data-loss"], { cwd: project });
@@ -693,7 +692,7 @@ async function shardsDrill() {
   const cli = join(project, "node_modules/@tapedb/tapedb/dist/cli.js");
   const dir = join(project, "shards");
   mkdirSync(dir, { recursive: true });
-  run(process.execPath, [cli, "init", "--dir", dir, "--no-install", "--no-start"], { cwd: project });
+  run(process.execPath, [cli, "init", "--r2", "--dir", dir, "--no-install", "--no-start"], { cwd: project });
   const source = `import { model, role, schema, sqlQuery, t } from "@tapedb/tapedb/schema";
 export default schema({
   spot: model({ aisle: t.string(), number: t.number() }).access({ read: role("guest") }),

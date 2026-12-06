@@ -1,3 +1,4 @@
+import { requireDataBucket } from "../types";
 /**
  * Worker entry.
  *
@@ -551,7 +552,7 @@ async function publishedViewFetch(env: Env, workspaceId: string, name: string, u
   if (run === undefined) {
     run = (async (): Promise<ViewAnswer> => {
       // Only a workspace that exists: an open route must not create objects.
-      if ((await env.DATA.head(manifestKey(workspaceId))) === null) {
+      if ((await requireDataBucket(env).head(manifestKey(workspaceId))) === null) {
         const body = JSON.stringify({ ok: false, error: { code: "unknown_workspace", message: "No such workspace, or it has not saved anything yet." } });
         const answer = { status: 404, body, etag: "" };
         await cache.put(key, answer, Math.min(maxAge, 5));
@@ -1043,6 +1044,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
       if (url.pathname === "/_tapedb/workspaces" && request.method === "GET" && localStudio(env, devClaims)) {
         // `?known=<count>`: answer when the list grows past that, or after 25 s, so
         // the studio waits for the first workspace with one request, not a stream.
+        if (!env.DATA) return apiError(404, "no_route", "This deployment does not keep a workspace directory.");
         const known = Number(url.searchParams.get("known"));
         let workspaces = await localWorkspaces(env.DATA);
         if (url.searchParams.has("known") && Number.isFinite(known)) {
@@ -1067,7 +1069,7 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
           ...(claimLimits.ip || claimLimits.subject ? { limit: (kind, value) => takeClaimToken(env, claimLimits, kind, value) } : {}),
         });
         // During `tapedb dev`, note the workspace so the studio lists it before its first flush.
-        if (opened && claimed.ok) await noteLocalWorkspace(env.DATA, opened);
+        if (opened && claimed.ok && env.DATA) await noteLocalWorkspace(env.DATA, opened);
         return claimed;
       }
 
@@ -1151,9 +1153,9 @@ export function defineTapeDB(options: DefineTapeDBOptions): TapeDBWorker {
           }
 
           if (roomPath.startsWith("/move/") || roomPath.startsWith("/storage/")) return apiError(404, "not_found", "No public route.");
-          if (env.TAPEDB_MOVE_FROM !== undefined && (await readMove(env.DATA, workspaceId))?.state !== "ready") {
+          if (env.TAPEDB_MOVE_FROM !== undefined && (await readMove(requireDataBucket(env), workspaceId))?.state !== "ready") {
             env = sourceEnvironment(env);
-            const state = await readMove(env.DATA, workspaceId);
+            const state = await readMove(requireDataBucket(env), workspaceId);
             const read = request.method === "GET" || request.method === "HEAD" || roomPath === "/query" || roomPath === "/sql";
             if (state?.state === "frozen" && !read) return apiError(409, "workspace_moving", "Writes resume after the move.");
           }
