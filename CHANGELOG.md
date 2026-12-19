@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.16 - 2026-12-19
 
 The engine writes far less besides your own rows. A Durable Object bills every row and index entry written; counted in workerd by `bun scripts/cost.ts`, per transaction of one insert: 10 rows before, 6 now; 13 and 7 with `audit: true`. 5,000 inserts into an empty workspace, and the 60 days after them: 106,949 rows before, 40,074 now. Into one that holds 30,000 rows: 281,165 before, 80,518 now.
 
