@@ -14,6 +14,7 @@
 
 import { storeAuditRow, type AuditRow } from "../../shards/split";
 import { TX_OUTCOMES_TABLE, TX_PREPARED_TABLE, createTxTables } from "../../shards/two-phase";
+import { AUDIT_OF_ROW, auditRowKey } from "../audit";
 import { defaultDeploymentConfig, type DeploymentConfig } from "../config";
 import { applyFileOps, isFileOpList } from "../file-index";
 import {
@@ -981,7 +982,7 @@ function replayLine(
         if (typeof raw.id !== "string") throw new Error("Invalid state deletion.");
         if (table && (namespaceTables().includes(table) || table === UNIQUE_TABLE || table === GINDEX_TABLE)) txSql.exec(`DELETE FROM "${table}" WHERE id = ? AND updated_seq <= ?`, raw.id, line.seq);
         // A row a split moved away took its audit history with it.
-        if (table && (raw as { moved?: boolean }).moved === true) txSql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, raw.id);
+        if (table && (raw as { moved?: boolean }).moved === true) txSql.exec(`DELETE FROM "_tx_audit" WHERE ${AUDIT_OF_ROW}`, ...auditRowKey(table, raw.id));
         continue;
       }
       if (replayTxStep(sql, txSql, raw, line)) continue;

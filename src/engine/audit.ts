@@ -21,6 +21,17 @@ import type { SqlExecutor } from "./tx-sql";
 
 export const AUDIT_TABLE = "_tx_audit";
 
+/**
+ * One row's entries, as a range of the primary key: an entry's id is its table,
+ * its row and its sequence, apart by char(31). Bind with `auditRowKey`.
+ */
+export const AUDIT_OF_ROW = `id > ? AND id < ? AND table_name = ? AND row_id = ?`;
+
+export function auditRowKey(table: string, row: string): [string, string, string, string] {
+  const prefix = `${table}\u001f${row}`;
+  return [`${prefix}\u001f`, `${prefix}\u0020`, table, row];
+}
+
 const triggerName = (table: string, action: string) => `_tapedb_audit_${table}_${action}`;
 
 /**
@@ -81,9 +92,8 @@ export interface AuditEntry {
 export function rowHistory(sql: SqlExecutor, table: string, id: string): AuditEntry[] {
   return sql
     .all<{ seq: number; at: number; user_id: string | null; role: number | null; action: string }>(
-      `SELECT seq, at, user_id, role, action FROM "${AUDIT_TABLE}" WHERE table_name = ? AND row_id = ? ORDER BY seq`,
-      table,
-      id
+      `SELECT seq, at, user_id, role, action FROM "${AUDIT_TABLE}" WHERE ${AUDIT_OF_ROW} ORDER BY seq`,
+      ...auditRowKey(table, id)
     )
     .map((row) => ({
       seq: Number(row.seq),
