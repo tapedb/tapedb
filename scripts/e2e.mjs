@@ -66,7 +66,7 @@ const runDrills = deployName
 
 // A remote run is bounded by its scenarios, not by a duration: at most what the
 // load scenario and the drills write (31,000 seeded rows, snapshotted, migrated
-// and recovered). Staging itself measured about 0.1 to 0.4 million rows a run.
+// and recovered). The run of 2026-12-19 wrote 1.3 million rows.
 if (deployName !== undefined || remote !== undefined) {
   const target = deployName ?? remote;
   try {
