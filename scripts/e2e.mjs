@@ -26,6 +26,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
+import { approvalFrom, assertRunAllowed } from "../bench/cloud-guard.mjs";
 import { packedArchive } from "./packed-archive.mjs";
 import os, { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -62,6 +63,25 @@ const only = flag("only")?.split(",");
 const runDrills = deployName
   ? args.includes("--drill")
   : !remote && !args.includes("--no-drills") && only === undefined;
+
+// A remote run is bounded by its scenarios, not by a duration: at most what the
+// load scenario and the drills write (31,000 seeded rows, snapshotted, migrated
+// and recovered). Staging itself measured about 0.1 to 0.4 million rows a run.
+if (deployName !== undefined || remote !== undefined) {
+  const target = deployName ?? remote;
+  try {
+    const { dollars } = assertRunAllowed({
+      run: bench ? "bench" : "e2e",
+      target,
+      plan: { operations: 100_000, concurrency: 50, minutes: 20, retries: 1, payloadBytes: 64 * 1024, logBytes: 2_048, rowsPerOperation: 10, rowsReadPerOperation: 500, cleanup: true },
+      approval: approvalFrom(process.env.TAPEDB_CLOUD_APPROVAL),
+    });
+    console.log(`approved: ${target}, worst case $${dollars.toFixed(2)}`);
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
+  }
+}
 
 function run(command, commandArgs, options = {}) {
   const result = spawnSync(command, commandArgs, { encoding: "utf8", timeout: 600_000, ...options });

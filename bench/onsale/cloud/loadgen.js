@@ -7,6 +7,10 @@
  * the cron trigger looks every minute. The report goes to
  * `runs/<id>/report.json`, the progress lines to `runs/<id>/log.txt`.
  *
+ * The spec carries the run's approval (bench/cloud-guard.mjs); without one that
+ * covers its worst case the run is refused and the reason is its report. The
+ * workspace is erased when the run ends, passed or not.
+ *
  * Bindings: LOADGEN (R2), CONDUCTOR and CROWD (Durable Objects of this
  * script), TAPEDB_CLAIM_SECRET (the target's claim secret).
  * Compatibility flag global_fetch_strictly_public, so the buyers reach the
@@ -14,6 +18,8 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
+
+import { assertRunAllowed, onsalePlan } from "../../cloud-guard.mjs";
 
 const ROLES = { member: 2, owner: 6 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -113,7 +119,24 @@ export class Conductor extends DurableObject {
     } catch (error) {
       await this.log(`onsale: conductor error in ${phase}: ${error?.stack ?? error}`);
       await this.env.LOADGEN.put(`runs/${spec.id}/report.json`, JSON.stringify({ passed: false, error: String(error), phase }, null, 2));
+      await this.erase(spec);
     }
+  }
+
+  /** A workspace left behind goes on writing from its own alarms for a month, and so does what this run kept here. */
+  async erase(spec) {
+    const owner = await mint(this.env.TAPEDB_CLAIM_SECRET, spec.workspace, "onsale-owner", ROLES.owner);
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const response = await fetch(`${spec.url.replace(/\/$/, "")}/engine/workspaces/${spec.workspace}`, { method: "DELETE", headers: { authorization: `Bearer ${owner}` } }).catch(() => null);
+      await response?.body?.cancel();
+      if (response?.ok || response?.status === 410) {
+        await this.log(`onsale: erased workspace ${spec.workspace}`);
+        await this.ctx.storage.deleteAll();
+        return;
+      }
+      await sleep(2_000 * attempt);
+    }
+    await this.log(`onsale: workspace ${spec.workspace} was NOT erased; erase it by hand`);
   }
 
   async setup(spec) {
@@ -296,6 +319,7 @@ export class Conductor extends DurableObject {
     };
     await this.env.LOADGEN.put(`runs/${spec.id}/report.json`, JSON.stringify(report, null, 2));
     await this.log(`onsale: ${report.passed ? "passed" : "FAILED"}: ${counts.held} holds (${report.holdsPerSecond}/s), ${counts.paid} paid, ${soldTotal} seats sold, ${counts.expiredBeforePay} paid too late, ${counts.walkedAway} walked away, ${counts.soldOut} sold-out answers, ${counts.failed} failed; hold p50 ${hold.p50} ms p99 ${hold.p99} ms; ${splitCount} splits; ${report.shards} shards`);
+    await this.erase(spec);
   }
 }
 
@@ -383,6 +407,8 @@ export class Crowd extends DurableObject {
     }
     await Promise.all(tasks);
     await conductor.report(spec.crowd, { final: true, endedAt: Date.now(), arrived, running: 0, counts, codes, holdLatency, holdTimed, payLatency, paidIds });
+    // Its part is reported; what it keeps would be stored, and billed, for good.
+    await this.ctx.storage.deleteAll();
   }
 }
 
@@ -412,6 +438,12 @@ export default {
       presplit: spec.presplit ?? 8,
       keyed: spec.keyed !== false,
     };
+    try {
+      assertRunAllowed({ run: "onsale", target: run.url, plan: onsalePlan({ buyers: run.buyers, minutes: run.minutes, concurrency: run.concurrency, sections: run.sections, logs: true }), approval: spec.approval });
+    } catch (error) {
+      await env.LOADGEN.put(`runs/${run.id}/report.json`, JSON.stringify({ passed: false, refused: true, error: error.message }, null, 2));
+      return;
+    }
     await env.LOADGEN.put(`runs/${run.id}/spec.json`, JSON.stringify(run, null, 2));
     await env.CONDUCTOR.get(env.CONDUCTOR.idFromName(run.id)).start(run);
   },

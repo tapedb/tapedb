@@ -21,6 +21,31 @@ reads, that in every section the seats sold plus the seats left are the
 capacity, that nothing is still held, and that every order the drill saw paid
 is paid and no other is.
 
+## What a run costs, and who says yes
+
+A full run on Cloudflare wrote 9 to 20 million rows ($1 per million) and, with
+logs and traces on, some 24 to 30 GB of them ($0.25 per GB): about $15 to $30.
+Thirty of them between 2026-11-30 and 12-03 made a bill of hundreds of dollars,
+and the workspaces they left behind went on writing from their own alarms.
+
+So nothing here reaches an account by default. `scripts/onsale.mjs`,
+`scripts/onsale-cloud.sh`, `scripts/e2e.mjs --deploy` and `--url`,
+`scripts/bench-vector.mjs` and the load generator refuse any target but this
+machine unless `TAPEDB_CLOUD_APPROVAL` holds an approval that covers the run:
+
+```json
+{ "run": "onsale", "target": "https://tapedb-onsale.<you>.workers.dev", "maxDollars": 30, "expires": "<within 7 days>", "approvedBy": "<who pays>" }
+```
+
+`node scripts/cloud-approval.mjs onsale --buyers 250000 --minutes 10 --concurrency 2000`
+prints the worst case and the approval it needs. The worst case comes from
+operations, concurrency, time, retries, payload and log bytes
+(`bench/cloud-guard.mjs`); its ceilings hold whatever an approval says. A run
+erases its workspace when it ends, fails or is interrupted.
+
+Locally there is nothing to approve, and `bun scripts/cost.ts` counts the rows,
+R2 operations and alarms of the engine's work in workerd.
+
 ## Run it on Cloudflare
 
 All of it, in one command from the repo (it signs in to Cloudflare if needed,
