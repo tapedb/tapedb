@@ -994,6 +994,9 @@ export default schema({
     await assert.rejects(limited("S-3"), /check_failed|More than|more than/);
     // A hold extended outlasts its first end.
     await db.show.update({ where: { id: "gig" }, data: { seats: { increment: 2 } } });
+    // The gig was sold out, and the shards that remember it hear of the new seats in a notice gathered for 50 ms:
+    // until then a hold that lands on one of them is refused.
+    await sleep(600);
     await db.show.update({ where: { id: "gig" }, data: { seats: { decrement: 2, hold: { id: "long-checkout", for: "2s" } } } });
     await db.show.update({ where: { id: "gig" }, data: { seats: { extend: "long-checkout", for: "5m" } } });
     await sleep(3_000);
