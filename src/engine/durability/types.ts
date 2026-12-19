@@ -73,6 +73,8 @@ export interface SnapshotOptions {
    * receipts are kept independently. Defaults to `LOG_RETENTION_SEQ`.
    */
   retainLogSequences?: number;
+  /** JSON bytes a snapshot may hold in memory before it copies into staging tables. Defaults to `SNAPSHOT_MEMORY_BYTES`. */
+  memoryBytes?: number;
 }
 
 export interface SnapshotResult {

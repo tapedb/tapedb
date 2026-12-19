@@ -11,7 +11,7 @@ import { deleteR2Keys, listAllR2 } from "../r2-list";
 import { ENGINE_TABLES, namespaceTables } from "../registry";
 import { GINDEX_TABLE, UNIQUE_TABLE } from "../tx-unique";
 import { readFlushState } from "./flusher";
-import { historyAgeLimit, historyRetentionMs, SUPERSEDED_GRACE_MS } from "./retention";
+import { hashScrubBatch, historyAgeLimit, historyRetentionMs, SUPERSEDED_GRACE_MS } from "./retention";
 import {
   commitManifest,
   manifestCreatedAt,
@@ -29,6 +29,14 @@ import type {
 } from "./types";
 
 export const SNAPSHOT_SEQ_THRESHOLD = 1000;
+/** The most transactions a large workspace lets pass between snapshots; recovery replays them. */
+export const MAX_SNAPSHOT_SEQ_THRESHOLD = 20_000;
+/**
+ * A workspace whose rows come to at most this many bytes of JSON is read into
+ * memory for its snapshot. A larger one is copied into staging tables, which
+ * bills every one of its rows as written.
+ */
+export const SNAPSHOT_MEMORY_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_SNAPSHOT_CHUNK_ROWS = 500;
 export const DEFAULT_SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
 export const DEFAULT_SNAPSHOT_RETENTION = 2;
@@ -112,12 +120,30 @@ function markSnapshotRunning(sql: SqlExecutor, now: number): void {
   );
 }
 
+/** Rows the last snapshot copied into staging tables; absent when it needed none. */
+const STAGED_ROWS_KEY = "snapshot_staged_rows";
+
+/**
+ * How many transactions make a snapshot due. One read from memory costs no row
+ * writes, so the base threshold stands. One that copies the workspace waits
+ * for a share of its size, so the copy stays a few rows per transaction
+ * instead of growing with every row the workspace ever stored.
+ */
+function snapshotThreshold(sql: SqlExecutor): number {
+  const row = sql.exec<{ value: string }>(`SELECT value FROM "_engine_meta" WHERE "key" = ?`, STAGED_ROWS_KEY).toArray()[0];
+  const staged = row === undefined ? 0 : Number(row.value);
+  return Math.min(MAX_SNAPSHOT_SEQ_THRESHOLD, Math.max(SNAPSHOT_SEQ_THRESHOLD, Math.ceil(staged / 2)));
+}
+
 function markSnapshotCompleted(
   sql: SqlExecutor,
   workspaceId: string,
   baseSeq: number,
-  now: number
+  now: number,
+  stagedRows: number
 ): void {
+  if (stagedRows > 0) sql.exec(`INSERT OR REPLACE INTO "_engine_meta" ("key", value) VALUES (?, ?)`, STAGED_ROWS_KEY, String(stagedRows));
+  else sql.exec(`DELETE FROM "_engine_meta" WHERE "key" = ?`, STAGED_ROWS_KEY);
   sql.exec(`DELETE FROM "_engine_meta" WHERE "key" = 'retention_snapshot_pending'`);
   sql.exec(
     `UPDATE "_snapshot_state"
@@ -156,7 +182,7 @@ export function snapshotDueAt(sql: SqlExecutor, retentionMs: number = historyRet
   const state = readSnapshotState(sql);
   if (sql.exec(`SELECT value FROM "_engine_meta" WHERE "key" = 'retention_snapshot_pending'`).toArray().length) return Number.NEGATIVE_INFINITY;
   if (state.status !== "completed") return Number.NEGATIVE_INFINITY;
-  if (highWater - state.baseSeq >= SNAPSHOT_SEQ_THRESHOLD) return Number.NEGATIVE_INFINITY;
+  if (highWater - state.baseSeq >= snapshotThreshold(sql)) return Number.NEGATIVE_INFINITY;
   if (highWater > state.baseSeq) return (state.completedAt ?? 0) + historyAgeLimit(retentionMs);
   return null;
 }
@@ -181,20 +207,59 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
     .join("");
 }
 
+/** One table's rows, a JSON line each, in id order. */
+type TableLines = Iterable<string>;
+
+/**
+ * Every table's rows, read at one moment, or null when they come to more than
+ * `limit` bytes. Synchronous: no write can land between two tables.
+ */
+function readIntoMemory(sql: SqlExecutor, tables: readonly string[], limit: number, pageRows: number): Map<string, string[]> | null {
+  const held = new Map<string, string[]>();
+  let bytes = 0;
+  for (const table of tables) {
+    const lines: string[] = [];
+    let lastId: string | null = null;
+    for (;;) {
+      const rows: SqlRow[] = lastId === null
+        ? sql.exec<SqlRow>(`SELECT * FROM "${table}" ORDER BY id LIMIT ?`, pageRows).toArray()
+        : sql.exec<SqlRow>(`SELECT * FROM "${table}" WHERE id > ? ORDER BY id LIMIT ?`, lastId, pageRows).toArray();
+      for (const row of rows) {
+        const line = `${JSON.stringify(row)}\n`;
+        bytes += utf8Bytes(line);
+        if (bytes > limit) return null;
+        lines.push(line);
+      }
+      if (rows.length < pageRows) break;
+      lastId = String(rows[rows.length - 1].id);
+    }
+    held.set(table, lines);
+  }
+  return held;
+}
+
+/**
+ * A staging table's rows. It was filled in id order, so its row numbers are
+ * that order: paging by them reads each row once, where paging by id would
+ * sort the whole table for every page.
+ */
+function* stagedLines(sql: SqlExecutor, staging: string, pageRows: number): Generator<string> {
+  for (let from = 0; ; from += pageRows) {
+    const rows = sql.exec<SqlRow>(`SELECT * FROM "${staging}" WHERE _rowid_ > ? AND _rowid_ <= ? ORDER BY _rowid_`, from, from + pageRows).toArray();
+    for (const row of rows) yield `${JSON.stringify(row)}\n`;
+    if (rows.length < pageRows) return;
+  }
+}
+
 async function snapshotTable(
   bucket: R2Bucket,
-  sql: SqlExecutor,
   workspaceId: string,
   baseSeq: number,
   table: string,
+  source: TableLines,
   chunkRows: number,
-  chunkBytes: number,
-  sourceTable: string = table
+  chunkBytes: number
 ): Promise<TableChunkAccumulator> {
-  if (!SAFE_TABLE.test(table)) {
-    throw new Error(`Unsafe table name in registry: ${table}`);
-  }
-
   const prefix = `${workspacePrefix(workspaceId)}/snapshots/${baseSeq}/${table}`;
   const chunks: ManifestChunk[] = [];
   let totalRows = 0;
@@ -202,12 +267,11 @@ async function snapshotTable(
 
   let lines: string[] = [];
   let lineBytes = 0;
-  let chunkIndex = 0;
 
   const flushChunk = async (): Promise<void> => {
     if (lines.length === 0) return;
 
-    const key = `${prefix}/${chunkIndex}.ndjson.gz`;
+    const key = `${prefix}/${chunks.length}.ndjson.gz`;
     const raw = new TextEncoder().encode(lines.join(""));
     const compressed = await gzipBytes(raw);
     const written = await bucket.put(key, compressed, {
@@ -225,54 +289,16 @@ async function snapshotTable(
     });
     totalRows += lines.length;
     totalBytes += compressed.byteLength;
-    chunkIndex += 1;
     lines = [];
     lineBytes = 0;
   };
 
-  let lastId: string | null = null;
-  for (;;) {
-    const rows: SqlRow[] =
-      lastId === null
-        ? sql
-            .exec<SqlRow>(
-              `SELECT * FROM "${sourceTable}" ORDER BY id LIMIT ?`,
-              chunkRows
-            )
-            .toArray()
-        : sql
-            .exec<SqlRow>(
-              `SELECT * FROM "${sourceTable}" WHERE id > ? ORDER BY id LIMIT ?`,
-              lastId,
-              chunkRows
-            )
-            .toArray();
-
-    if (rows.length === 0) break;
-
-    for (const row of rows) {
-      const line = `${JSON.stringify(row)}\n`;
-      const bytes = utf8Bytes(line);
-
-      if (
-        lines.length > 0 &&
-        (lines.length >= chunkRows || lineBytes + bytes > chunkBytes)
-      ) {
-        await flushChunk();
-      }
-
-      lines.push(line);
-      lineBytes += bytes;
-
-      if (lines.length >= chunkRows) {
-        await flushChunk();
-      }
-    }
-
-    lastId = String(rows[rows.length - 1].id);
-    if (rows.length < chunkRows) break;
+  for (const line of source) {
+    const bytes = utf8Bytes(line);
+    if (lines.length >= chunkRows || (lines.length > 0 && lineBytes + bytes > chunkBytes)) await flushChunk();
+    lines.push(line);
+    lineBytes += bytes;
   }
-
   await flushChunk();
 
   return { chunks, rows: totalRows, bytes: totalBytes };
@@ -456,14 +482,22 @@ export async function snapshotWorkspace(
   ];
   const staged: string[] = [];
   try {
-    // No await between reading baseSeq and copying every table: another
-    // request cannot change the checkpoint halfway through its R2 upload.
     for (const table of sources) {
+      if (!SAFE_TABLE.test(table)) throw new Error(`Unsafe table name in registry: ${table}`);
       const copy = `_tapedb_snapshot_${table}`;
-      if (!SAFE_TABLE.test(table) || sources.includes(copy)) throw new Error("Snapshot staging table conflicts with an application table.");
+      if (sources.includes(copy)) throw new Error("Snapshot staging table conflicts with an application table.");
+      // Left by a snapshot this object did not live to finish.
       sql.exec(`DROP TABLE IF EXISTS "${copy}"`);
-      sql.exec(`CREATE TABLE "${copy}" AS SELECT * FROM "${table}"`);
-      staged.push(copy);
+    }
+    // No await between reading baseSeq and holding every row: another request
+    // cannot change the checkpoint halfway through its R2 upload.
+    const held = readIntoMemory(sql, sources, options.memoryBytes ?? SNAPSHOT_MEMORY_BYTES, chunkRows);
+    if (held === null) {
+      for (const table of sources) {
+        const copy = `_tapedb_snapshot_${table}`;
+        sql.exec(`CREATE TABLE "${copy}" AS SELECT * FROM "${table}" ORDER BY id`);
+        staged.push(copy);
+      }
     }
     const tables: ManifestTable[] = [];
     let totalRows = 0;
@@ -475,14 +509,14 @@ export async function snapshotWorkspace(
     for (const table of sources) {
       const snapshot = await snapshotTable(
         bucket,
-        sql,
         workspaceId,
         baseSeq,
         table,
+        held?.get(table) ?? stagedLines(sql, `_tapedb_snapshot_${table}`, chunkRows),
         chunkRows,
-        chunkBytes,
-        `_tapedb_snapshot_${table}`
+        chunkBytes
       );
+      held?.delete(table);
       tables.push({ name: table, chunks: snapshot.chunks });
       totalRows += snapshot.rows;
       totalBytes += snapshot.bytes;
@@ -509,9 +543,12 @@ export async function snapshotWorkspace(
       })
     );
 
-    markSnapshotCompleted(sql, workspaceId, baseSeq, now);
-    // The superseded snapshot and the log it covers age out once its grace ends.
-    setHistoryPruneAt(sql, now + SUPERSEDED_GRACE_MS);
+    markSnapshotCompleted(sql, workspaceId, baseSeq, now, held === null ? totalRows : 0);
+    // The superseded snapshot and the log it covers age out once its grace
+    // ends. A prune already planned stays: put off by every snapshot, it would
+    // never run in a workspace that takes more than one a day.
+    const planned = plannedPrune(sql);
+    setHistoryPruneAt(sql, Math.min(planned ?? Infinity, now + SUPERSEDED_GRACE_MS));
 
     const warnings = await pruneSafely(
       bucket,
@@ -560,6 +597,14 @@ function setHistoryPruneAt(sql: SqlExecutor, at: number | null): void {
     HISTORY_PRUNE_KEY,
     at === null ? "" : String(at)
   );
+}
+
+/** The recorded time of the next prune, or null when none is. */
+function plannedPrune(sql: SqlExecutor): number | null {
+  const row = sql
+    .exec<{ value: string }>(`SELECT value FROM "_engine_meta" WHERE "key" = ?`, HISTORY_PRUNE_KEY)
+    .toArray()[0];
+  return row === undefined || row.value === "" ? null : Number(row.value);
 }
 
 /**
@@ -652,13 +697,20 @@ export async function pruneHistory(
   if (oldest !== null && oldest !== undefined) later(oldest + age);
 
   // Keep the random id, sequence and time permanently for deduplication;
-  // discard only the hash derived from the operation values.
+  // discard only the hash derived from the operation values. Nothing is due
+  // until the oldest is of age; then its batch goes together.
+  const oldestHash = (): number | null =>
+    sql.exec<{ at: number | null }>(`SELECT MIN(at) AS at FROM "_tx_receipts" WHERE ops_hash IS NOT NULL`).toArray()[0]?.at ?? null;
+  const first = oldestHash();
+  const scrub = now - age + hashScrubBatch(retentionMs);
   const receipts =
-    sql
-      .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM "_tx_receipts" WHERE ops_hash IS NOT NULL AND at <= ?`, now - age)
-      .toArray()[0]?.n ?? 0;
+    first === null || first > now - age
+      ? 0
+      : sql
+          .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM "_tx_receipts" WHERE ops_hash IS NOT NULL AND at <= ?`, scrub)
+          .toArray()[0]?.n ?? 0;
   if (receipts > 0) {
-    sql.exec(`UPDATE "_tx_receipts" SET ops_hash = NULL WHERE ops_hash IS NOT NULL AND at <= ?`, now - age);
+    sql.exec(`UPDATE "_tx_receipts" SET ops_hash = NULL WHERE ops_hash IS NOT NULL AND at <= ?`, scrub);
     // A new sequence gives the scrubbed snapshot a new immutable R2 prefix.
     // Otherwise the newest snapshot of a quiet workspace keeps hashes forever.
     const seq = Math.max(readHighWater(sql), Number(sql.exec<{ seq: number | null }>(`SELECT MAX(seq) AS seq FROM "_tx_log"`).toArray()[0]?.seq ?? 0)) + 1;
@@ -666,8 +718,8 @@ export async function pruneHistory(
     sql.exec(`UPDATE "_tx_state" SET high_water_seq = ? WHERE id = 1`, seq);
     sql.exec(`INSERT OR REPLACE INTO "_engine_meta" ("key", value) VALUES ('retention_snapshot_pending', '1')`);
   }
-  const oldestReceipt = sql.exec<{ at: number | null }>(`SELECT MIN(at) AS at FROM "_tx_receipts" WHERE ops_hash IS NOT NULL`).toArray()[0]?.at;
-  if (oldestReceipt !== null && oldestReceipt !== undefined) later(oldestReceipt + age);
+  const oldestReceipt = receipts > 0 ? oldestHash() : first;
+  if (oldestReceipt !== null) later(oldestReceipt + age);
 
   setHistoryPruneAt(sql, nextAt);
   return { objects: keys.length, localRows: Number(localRows), receipts: Number(receipts), nextAt };

@@ -40,6 +40,7 @@ const RUNS = [
   { name: "realtime, replay off", room: "NO_REPLAY", scenario: "realtime" },
   { name: "idle", room: "PLAIN", scenario: "idle" },
   { name: "burst", room: "PLAIN", scenario: "burst" },
+  { name: "large", room: "PLAIN", scenario: "large" },
 ];
 
 export async function measure(only: readonly string[] | null = null): Promise<Record<string, Record<string, Cost>>> {

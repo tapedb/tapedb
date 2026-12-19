@@ -282,7 +282,19 @@ async function burst(d: Driver): Promise<void> {
   await d.phase(`(alarms fired afterwards: ${fired})`, async () => {});
 }
 
-const scenarios: Record<string, (d: Driver) => Promise<void>> = { writes, realtime, idle, burst };
+/** A workspace too large to snapshot from memory, then an ordinary day's writes. */
+async function large(d: Driver): Promise<void> {
+  const body = "x".repeat(400);
+  await repeat(60, (i) => d.transact(Array.from({ length: 500 }, (_, j) => ({ op: "insert", namespace: "note", id: `l${i}-${j}`, values: { title: "stored", body } }))));
+  await d.alarms(now + 60_000);
+  await d.phase("5000 writes into 30,000 stored rows", () => repeat(5_000, async (i) => {
+    await d.insert(`n${i}`);
+    await d.alarms(now + 1000);
+  }));
+  await d.phase("the next 60 days, untouched", () => d.alarms(now + 60 * DAY));
+}
+
+const scenarios: Record<string, (d: Driver) => Promise<void>> = { writes, realtime, idle, burst, large };
 
 export const PlainRoom = measured(deployments.plain);
 export const AuditRoom = measured(deployments.audit as never);
