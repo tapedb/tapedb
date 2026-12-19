@@ -10,6 +10,10 @@
  *   are deleted once older than R/2, with a superseded snapshot kept at least
  *   SUPERSEDED_GRACE_MS as a fallback should the new one prove unreadable.
  * R/2 + grace <= R because the minimum retention is twice the grace.
+ *
+ * Scrubbing receipt hashes needs a new snapshot, so it is done a batch at a
+ * time, and early rather than late: once the oldest hash is R/2 old, every one
+ * that would follow within `hashScrubBatch` goes with it.
  */
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -35,6 +39,11 @@ export function configureRetention(options: RetentionOptions | undefined): void 
 
 export function historyRetentionMs(): number {
   return configured;
+}
+
+/** How far ahead of its time a receipt hash may be scrubbed, so a burst of writes takes one snapshot and not one per alarm. */
+export function hashScrubBatch(retentionMs: number): number {
+  return Math.min(DAY_MS, retentionMs / 8);
 }
 
 /** History older than this (relative to now) is due for deletion. */

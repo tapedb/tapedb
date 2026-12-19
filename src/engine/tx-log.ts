@@ -81,16 +81,34 @@ export class LogWriter {
   }
 }
 
-/** Writes a whole op list (already in memory) as a log entry's parts. */
-export function writeLogOps(
-  sql: SqlExecutor,
-  seq: number,
-  ops: readonly unknown[],
-  partBytes: number = LOG_PART_BYTES
-): void {
-  const writer = new LogWriter(sql, seq, partBytes);
-  for (const op of ops) writer.push(op);
-  writer.close();
+/**
+ * A whole op list (already in memory) as a log entry's parts. The first goes
+ * into the log row as it is inserted: inserting the row empty and filling it in
+ * afterwards is a second billed write for every transaction.
+ */
+export function splitLogOps(ops: readonly unknown[], partBytes: number = LOG_PART_BYTES): [string, ...string[]] {
+  const parts: string[] = [];
+  let current: string[] = [];
+  let size = 2;
+  for (const op of ops) {
+    const text = stableStringify(op);
+    if (current.length > 0 && size + text.length + 1 > partBytes) {
+      parts.push(`[${current.join(",")}]`);
+      current = [];
+      size = 2;
+    }
+    current.push(text);
+    size += text.length + 1;
+  }
+  if (current.length > 0 || parts.length === 0) parts.push(`[${current.join(",")}]`);
+  return parts as [string, ...string[]];
+}
+
+/** Stores the parts after the first, for the log entry `seq`. */
+export function writeExtraParts(sql: SqlExecutor, seq: number, parts: readonly string[]): void {
+  for (let part = 1; part < parts.length; part += 1) {
+    sql.exec(`INSERT INTO "_tx_log_parts" (seq, part, ops) VALUES (?, ?, ?)`, seq, part, parts[part]);
+  }
 }
 
 /** How many continuation parts a log entry has beyond part 0. */

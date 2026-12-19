@@ -15,6 +15,8 @@
 
 import { randomUUID } from "node:crypto";
 
+import { approvalFrom, assertRunAllowed } from "../bench/cloud-guard.mjs";
+
 const url = process.env.TAPEDB_URL;
 const workspace = process.env.TAPEDB_WORKSPACE;
 const token = process.env.TAPEDB_TOKEN;
@@ -30,6 +32,17 @@ const rows = arg("rows", 200);
 const samples = arg("samples", 40);
 const seed = !process.argv.includes("--no-seed");
 const DIMENSIONS = arg("dimensions", 768);
+try {
+  assertRunAllowed({
+    run: "bench-vector",
+    target: url,
+    plan: { operations: rows + samples * 2, concurrency: 1, minutes: 20, retries: 0, payloadBytes: 64 * 1024, logBytes: 2_048, rowsPerOperation: 20, rowsReadPerOperation: 10_000, cleanup: true },
+    approval: approvalFrom(process.env.TAPEDB_CLOUD_APPROVAL),
+  });
+} catch (error) {
+  console.error(error.message);
+  process.exit(1);
+}
 const words = ["planning", "budget", "forecast", "invoice", "roadmap", "hiring", "latency", "billing"];
 
 async function call(path, init = {}) {

@@ -193,6 +193,34 @@ export const ENGINE_MIGRATIONS: readonly BundledWorkspaceMigration[] = [
     ALTER TABLE "_tapedb_unique_pending" ADD COLUMN kind TEXT NOT NULL DEFAULT 'unique';
     ALTER TABLE "_tapedb_unique_pending" ADD COLUMN row_key TEXT;`,
   },
+  {
+    // Every transaction paid for these, and almost nothing read them. A Durable
+    // Object bills each index entry as a row written, on insert and on delete.
+    // - Receipt hashes and audit rows are pruned by age at most once a day: a
+    //   scan then costs less than an index entry on every write.
+    // - A row's audit history is a range of the primary key (audit.ts).
+    // - _tx_log: the sequence comes from _tx_state, never AUTOINCREMENT, and
+    //   _tx_receipts is what keeps a client transaction id unique. The log is
+    //   trimmed to a few thousand rows, so copying it once is bounded.
+    id: "tapedb_0014_fewer_writes",
+    sql: `DROP INDEX IF EXISTS "_tx_receipts_hash_age";
+    DROP INDEX IF EXISTS "_tx_audit_row";
+    DROP INDEX IF EXISTS "_tx_audit_at";
+    CREATE TABLE "_tx_log_slim" (
+      seq INTEGER PRIMARY KEY NOT NULL,
+      client_tx_id TEXT,
+      ops TEXT NOT NULL,
+      ops_hash TEXT NOT NULL,
+      user_id TEXT,
+      role INTEGER,
+      at INTEGER NOT NULL,
+      schema_version TEXT NOT NULL
+    );
+    INSERT INTO "_tx_log_slim" (seq, client_tx_id, ops, ops_hash, user_id, role, at, schema_version)
+      SELECT seq, client_tx_id, ops, ops_hash, user_id, role, at, schema_version FROM "_tx_log" ORDER BY seq;
+    DROP TABLE "_tx_log";
+    ALTER TABLE "_tx_log_slim" RENAME TO "_tx_log";`,
+  },
 ];
 
 /** Configured migrations, applied in order on Durable Object boot. */

@@ -12,7 +12,7 @@ import type { DeploymentConfig } from "./config";
 import type { RoleClaim } from "../claims";
 import { applyOps } from "./tx-apply";
 import { bulkChunk, isBulk, releaseStaged, stageBulkOps, stagedIds } from "./tx-bulk";
-import { LogWriter, writeLogOps } from "./tx-log";
+import { LogWriter, splitLogOps, writeExtraParts } from "./tx-log";
 import { opsHash, stableStringify } from "./tx-hash";
 import { declaredIndex, finishUnique, forgetUniqueNotes, type UniqueRun } from "./tx-unique";
 import { assertRowPermissions, authorizeOps } from "./tx-permissions";
@@ -109,11 +109,13 @@ export function runTransaction(
       // after the idempotency check (a replay of an applied tx must not
       // re-judge) and before the sequence is allocated (a denial burns nothing).
       const now = Date.now();
-      const seq = appendLogEntry(sql, { clientTxId: tx.clientTxId ?? null, ops: "[]", opsHash: hash, at: now, userId: claim.sub, role: claim.role }, config);
       // In parts when it is larger than a row holds (see tx-log.ts). The log
       // holds the stored form of each value: an embedding is one string there,
-      // not the `number[]` the client sent.
-      writeLogOps(sql, seq, tx.logOps, config.logPartBytes);
+      // not the `number[]` the client sent. Without a log there is nothing to
+      // store, the parts included: no one would ever delete them.
+      const parts = config.sqliteOnly ? null : splitLogOps(tx.logOps, config.logPartBytes);
+      const seq = appendLogEntry(sql, { clientTxId: tx.clientTxId ?? null, ops: parts?.[0] ?? "[]", opsHash: hash, at: now, userId: claim.sub, role: claim.role }, config);
+      if (parts !== null) writeExtraParts(sql, seq, parts);
       const applied = applyOps({ sql, seq, now, txId: tx.txId, beforeOp: op => assertRowPermissions(sql, claim, [op]), unique }, tx.ops);
       finishUnique(unique);
       return { txId: tx.txId, seq, applied };

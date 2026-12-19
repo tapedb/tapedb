@@ -26,6 +26,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
+import { approvalFrom, assertRunAllowed } from "../bench/cloud-guard.mjs";
 import { packedArchive } from "./packed-archive.mjs";
 import os, { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -62,6 +63,25 @@ const only = flag("only")?.split(",");
 const runDrills = deployName
   ? args.includes("--drill")
   : !remote && !args.includes("--no-drills") && only === undefined;
+
+// A remote run is bounded by its scenarios, not by a duration: at most what the
+// load scenario and the drills write (31,000 seeded rows, snapshotted, migrated
+// and recovered). The run of 2026-12-19 wrote 1.3 million rows.
+if (deployName !== undefined || remote !== undefined) {
+  const target = deployName ?? remote;
+  try {
+    const { dollars } = assertRunAllowed({
+      run: bench ? "bench" : "e2e",
+      target,
+      plan: { operations: 100_000, concurrency: 50, minutes: 20, retries: 1, payloadBytes: 64 * 1024, logBytes: 2_048, rowsPerOperation: 10, rowsReadPerOperation: 500, cleanup: true },
+      approval: approvalFrom(process.env.TAPEDB_CLOUD_APPROVAL),
+    });
+    console.log(`approved: ${target}, worst case $${dollars.toFixed(2)}`);
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
+  }
+}
 
 function run(command, commandArgs, options = {}) {
   const result = spawnSync(command, commandArgs, { encoding: "utf8", timeout: 600_000, ...options });
@@ -974,6 +994,9 @@ export default schema({
     await assert.rejects(limited("S-3"), /check_failed|More than|more than/);
     // A hold extended outlasts its first end.
     await db.show.update({ where: { id: "gig" }, data: { seats: { increment: 2 } } });
+    // The gig was sold out, and the shards that remember it hear of the new seats in a notice gathered for 50 ms:
+    // until then a hold that lands on one of them is refused.
+    await sleep(600);
     await db.show.update({ where: { id: "gig" }, data: { seats: { decrement: 2, hold: { id: "long-checkout", for: "2s" } } } });
     await db.show.update({ where: { id: "gig" }, data: { seats: { extend: "long-checkout", for: "5m" } } });
     await sleep(3_000);

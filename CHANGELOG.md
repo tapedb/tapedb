@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.16 - 2026-12-19
+
+The engine writes far less besides your own rows. A Durable Object bills every row and index entry written; counted in workerd by `bun scripts/cost.ts`, per transaction of one insert: 10 rows before, 6 now; 13 and 7 with `audit: true`. 5,000 inserts into an empty workspace, and the 60 days after them: 106,949 rows before, 40,074 now. Into one that holds 30,000 rows: 281,165 before, 80,518 now.
+
+- A snapshot of a workspace of up to 8 MB (as JSON) is read in one pass and writes nothing. It used to copy every table into staging tables, each row of the workspace written again, every 1,000 transactions. A larger workspace is still copied, and now waits for half its size in transactions between snapshots (1,000 to 20,000), so recovering one can replay up to 20,000 transactions.
+- Old receipt hashes are scrubbed a batch at a time: when the oldest reaches half the retention, those up to a day younger go with it (an eighth of the retention, if that is less). A burst of writes used to take a full snapshot every 30 seconds as it came of age, 15 days later and with nobody using the workspace.
+- Fixed: a workspace that took more than one snapshot a day put off age-based pruning with each of them, so receipt hashes outlived the retention.
+- Each transaction's log row is written once, not inserted empty and then filled in.
+- Engine migration `tapedb_0014_fewer_writes` runs at each workspace's next boot. It drops the indexes on receipts and audit rows that only pruning used, and the log's unique key and AUTOINCREMENT. Every row is kept. An older engine runs on the migrated tables, so a rollback needs no data change.
+- Fixed: with SQLite-only storage, a transaction over 256 KB left log parts behind that nothing deleted.
+- `bun scripts/cost.ts`: what the engine's work costs, in rows written and read, alarms and R2 operations, from the real storage in a local workerd. No account, no network.
+- Benchmarks and staging runs against Cloudflare are refused unless an approval covers their worst case (`bench/cloud-guard.mjs`, `bench/onsale/README.md`), and the on-sale drill erases its workspace. The load generator deploys without a cron or logs.
+
 ## 0.6.15
 
 - Default new projects to SQLite-only storage with hosted observability disabled. Use `tapedb init --r2` for the R2-backed setup.

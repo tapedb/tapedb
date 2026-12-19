@@ -41,6 +41,7 @@
  * uses any of them is refused.
  */
 
+import { AUDIT_OF_ROW, auditRowKey } from "../engine/audit";
 import { appendLogEntry } from "../engine/tx-pipeline";
 import { LogWriter } from "../engine/tx-log";
 import { opsHash } from "../engine/tx-hash";
@@ -573,7 +574,7 @@ export function acceptRows(sql: SqlExecutor, config: DeploymentConfig, batch: Sp
       log.push({ op: "state:delete", table, id, moved: true });
       sql.exec(`DELETE FROM "${table}" WHERE id = ?`, id);
       // Its history stays with the shard it was deleted on.
-      sql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, id);
+      sql.exec(`DELETE FROM "_tx_audit" WHERE ${AUDIT_OF_ROW}`, ...auditRowKey(table, id));
     }
     if (batch.reset || batch.rows.length > 0 || (batch.deletes?.length ?? 0) > 0) {
       // Recovery replays the rows with capture on, so it is told to forget too.
@@ -613,7 +614,7 @@ export function storeAuditRow(sql: { exec(sql: string, ...params: SqlValue[]): u
 
 /** The audit history of these rows, for the new shard. */
 export function auditOf(sql: SqlExecutor, rows: ReadonlyArray<{ table: string; id: string }>): AuditRow[] {
-  return rows.flatMap(({ table, id }) => sql.all<AuditRow>(`SELECT id, table_name, row_id, seq, at, user_id, role, action FROM "_tx_audit" WHERE table_name = ? AND row_id = ? ORDER BY seq`, table, id));
+  return rows.flatMap(({ table, id }) => sql.all<AuditRow>(`SELECT id, table_name, row_id, seq, at, user_id, role, action FROM "_tx_audit" WHERE ${AUDIT_OF_ROW} ORDER BY seq`, ...auditRowKey(table, id)));
 }
 
 /**
@@ -639,7 +640,7 @@ export function dropRows(sql: SqlExecutor, config: DeploymentConfig, rows: Reado
       log.push({ op: "state:delete", table, id, moved: true });
       sql.exec(`DELETE FROM "${table}" WHERE id = ?`, id);
       // The row's audit history went with it to the new shard.
-      sql.exec(`DELETE FROM "_tx_audit" WHERE table_name = ? AND row_id = ?`, table, id);
+      sql.exec(`DELETE FROM "_tx_audit" WHERE ${AUDIT_OF_ROW}`, ...auditRowKey(table, id));
     }
     if (sql.one(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_webhook_changes'`)) sql.exec(`DELETE FROM "_webhook_changes" WHERE seq = ?`, seq);
     // The vectors of moved rows stay in the index, which is the workspace's:

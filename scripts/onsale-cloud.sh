@@ -28,6 +28,10 @@ ARGS="${ONSALE_ARGS:---sections 500 --seats 200 --buyers 250000 --minutes 10 --c
 # ONSALE_COLOCATE=1: each order on its section's shard, so no hold borrows seats (scripts/onsale.mjs --colocate).
 if [ "${ONSALE_COLOCATE:-}" = "1" ]; then ARGS="$ARGS --colocate"; fi
 if [ "${ONSALE_KEYED:-}" = "1" ]; then ARGS="$ARGS --keyed"; fi
+# Refused here, before anything is made or deployed, unless TAPEDB_CLOUD_APPROVAL
+# covers the run (bench/cloud-guard.mjs). The approval names the deployment's
+# address, so it is checked again, against the real one, before the first buyer.
+(cd "$REPO" && node scripts/cloud-approval.mjs onsale $ARGS)
 # Signing in to Cloudflare needs the terminal, so it comes before the log.
 if ! npx -y wrangler whoami 2>/dev/null | grep -q "associated with"; then npx -y wrangler login; fi
 

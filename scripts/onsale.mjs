@@ -10,6 +10,10 @@
  *     [--minutes 10] [--concurrency 2000] [--hold 60] [--pay 0.6]
  *     [--splits 6] [--presplit 0] [--colocate] [--keyed] [--out <file>]
  *
+ * Against anything but this machine it needs an approval that covers its worst
+ * case (bench/cloud-guard.mjs), and it erases its workspace when it ends,
+ * fails or is interrupted.
+ *
  * Without --secret it asks the dev server for claims (`tapedb dev`). The
  * deployment must use bench/onsale/tapedb.schema.ts. Also importable:
  * `runOnsale(options)` returns the report, and throws when a check fails.
@@ -19,6 +23,8 @@ import { createHmac, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { approvalFrom, assertRunAllowed, isLocal, onsalePlan } from "../bench/cloud-guard.mjs";
 
 const ROLES = { member: 2, owner: 6 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -60,7 +66,46 @@ function weightedPicker(count) {
   };
 }
 
+/** The drill, allowed and cleaned up after. */
 export async function runOnsale(options) {
+  const url = options.url.replace(/\/$/, "");
+  const buyers = options.buyers ?? 250_000;
+  const concurrency = options.concurrency ?? 2_000;
+  const minutes = options.minutes ?? 10;
+  assertRunAllowed({ run: "onsale", target: url, plan: onsalePlan({ buyers, minutes, concurrency, sections: options.sections ?? 500, logs: true }), approval: approvalFrom(process.env.TAPEDB_CLOUD_APPROVAL) });
+  if (isLocal(url)) return drill(options);
+
+  const workspace = options.workspace ?? randomUUID();
+  const log = options.log ?? ((line) => console.log(line));
+  // A workspace left behind goes on writing: its alarms prune and snapshot it for a month.
+  let erased = null;
+  const erase = () => (erased ??= eraseWorkspace(url, workspace, options.secret, log));
+  const interrupted = (signal) => { log(`onsale: ${signal}, erasing ${workspace}`); void erase().finally(() => process.exit(130)); };
+  process.once("SIGINT", interrupted);
+  process.once("SIGTERM", interrupted);
+  try {
+    return await drill({ ...options, workspace });
+  } finally {
+    await erase();
+    process.off("SIGINT", interrupted);
+    process.off("SIGTERM", interrupted);
+  }
+}
+
+async function eraseWorkspace(url, workspace, secret, log) {
+  const token = mint(secret, workspace, "onsale-owner", ROLES.owner);
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    const response = await fetch(`${url}/engine/workspaces/${workspace}`, { method: "DELETE", headers: { authorization: `Bearer ${token}` } }).catch(() => null);
+    await response?.body?.cancel();
+    if (response?.ok || response?.status === 410) { log(`onsale: erased workspace ${workspace}`); return true; }
+    await sleep(2_000 * attempt);
+  }
+  log(`onsale: workspace ${workspace} was NOT erased; erase it by hand or it goes on costing: npx tapedb erase --workspace ${workspace} --confirm ${workspace}`);
+  process.exitCode = 1;
+  return false;
+}
+
+async function drill(options) {
   const url = options.url.replace(/\/$/, "");
   const workspace = options.workspace ?? randomUUID();
   const sections = options.sections ?? 500;
