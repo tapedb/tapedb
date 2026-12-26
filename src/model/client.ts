@@ -26,6 +26,7 @@ import {
 import { ShardedReads } from "./sharded-reads";
 import { stableStringify } from "../client/stable";
 import type { Outbox, OutboxFactory } from "../client/outbox";
+import { createSavedReadsStore, SavedReads, type SavedReadsSchema, type SavedReadsStore, type SavedReadsStoreFactory } from "../client/saved-reads";
 import type { StorageObject } from "../client/storage-client";
 import type {
   AggregateGroup,
@@ -76,6 +77,13 @@ export interface LiveState<T> {
   data: T | undefined;
   isLoading: boolean;
   error: QueryError | null;
+  /**
+   * True while `data` was read from this device (`savedReads`) and the server
+   * has not answered yet; absent otherwise.
+   */
+  stale?: true;
+  /** With `stale`: when the server sent these rows, ms since the epoch. */
+  savedAt?: number;
 }
 
 export interface Page<R> {
@@ -488,6 +496,12 @@ export interface ClientExtras {
    * switch, or to show what an app does without a connection.
    */
   $disconnect(): void;
+  /**
+   * For signing out: deletes what `savedReads` kept for this user, in every
+   * workspace of this `url`, and stops this client from saving more. Await it,
+   * then `$close()`. Rejects if the store could not delete.
+   */
+  $clearSavedReads(): Promise<void>;
   /** Ends `$disconnect()`: a new socket resubscribes and sends the queued writes, in order. */
   $reconnect(): void;
   /** Closes the socket. */
@@ -593,6 +607,28 @@ export interface ClientConfig<M extends Models, Q extends SqlQueries = {}> {
    * caller has already decided where the queue lives and how it is scoped.
    */
   outbox?: Outbox | OutboxFactory;
+  /**
+   * Keeps the latest result of live queries on this device, so they have rows
+   * after a restart without a network. Off unless set. See `SavedReadsOptions`.
+   */
+  savedReads?: SavedReadsOptions<keyof M & string>;
+}
+
+export interface SavedReadsOptions<Model extends string = string> {
+  /**
+   * The models that may be kept. A live query is saved only when every model
+   * it reads is listed, related ones and ones only a filter names included. A
+   * model with a `.personal()` field is refused.
+   */
+  models: readonly Model[];
+  /** Results the server sent longer ago than this are dropped. Default 30. */
+  maxAgeDays?: number;
+  /**
+   * Where results are kept. Default: IndexedDB in a browser, memory where
+   * there is none; `createReactNativeClient()` passes AsyncStorage. A factory
+   * is called once, for this client and its `$across` clients.
+   */
+  store?: SavedReadsStore | SavedReadsStoreFactory;
 }
 
 // ---- Runtime ---------------------------------------------------------------
@@ -706,6 +742,7 @@ export class Query<T> implements PromiseLike<T> {
       data: state.data === null ? undefined : this.project(state.data, state.pageInfo ?? {}),
       isLoading: state.isLoading,
       error: state.error,
+      ...(state.stale ? { stale: true as const, savedAt: state.savedAt } : {}),
     };
     this.runtime.snapshots.set(this.key, { state, view });
     return view;
@@ -841,6 +878,22 @@ export function createClient<M extends Models, Q extends SqlQueries = {}>(
   // factory here, so it is called once rather than once per workspace.
   const injected = typeof config.outbox === "function" ? config.outbox() : config.outbox;
   const outbox = injected ?? deps.outbox;
+  let savedStore: SavedReadsStore | undefined;
+  let savedReads: SavedReads | undefined;
+  if (config.savedReads) {
+    const { store, models, maxAgeDays } = config.savedReads;
+    savedStore = typeof store === "function" ? store() : (store ?? createSavedReadsStore());
+    savedReads = new SavedReads({
+      schema: config.schema as unknown as SavedReadsSchema,
+      url: config.url,
+      workspace: config.workspace,
+      userId: config.userId,
+      models,
+      maxAgeDays,
+      store: savedStore,
+      now: deps.now,
+    });
+  }
   const { client: parts, impl } = createClientParts(
     {
       workspaceId: config.workspace,
@@ -850,7 +903,7 @@ export function createClient<M extends Models, Q extends SqlQueries = {}>(
       schema: config.schema.clientSchema,
       onWriteRejected: config.onWriteRejected,
     },
-    outbox ? { ...deps, outbox } : deps
+    { ...deps, ...(outbox ? { outbox } : {}), ...(savedReads ? { savedReads } : {}) }
   );
   const runtime: Runtime = {
     impl,
@@ -918,6 +971,11 @@ export function createClient<M extends Models, Q extends SqlQueries = {}>(
     $watchView: (name: string, params: Record<string, unknown> | undefined, listener: (rows: Array<Record<string, unknown>>) => void, options?: { onError?: (error: unknown) => void }) => impl.watchView(name, params, listener, options),
     $export: () => impl.exportRecords() as AsyncIterable<ExportRecord<Models>>,
     $flush: () => impl.flushOutbox(),
+    $clearSavedReads: async () => {
+      // Clients `$across` opens from here on belong to someone who signed out.
+      savedStore = undefined;
+      await Promise.all([impl.clearSavedReads(), ...[...acrossClients.values()].map((other) => other.$clearSavedReads())]);
+    },
     $disconnect: () => {
       impl.disconnect();
       for (const other of acrossClients.values()) other.$disconnect();
@@ -966,6 +1024,7 @@ export function createClient<M extends Models, Q extends SqlQueries = {}>(
             // The same queue, already resolved: one outbox holds entries for
             // every workspace, keyed by `workspaceId`.
             ...(outbox ? { outbox } : {}),
+            savedReads: config.savedReads && savedStore ? { ...config.savedReads, store: savedStore } : undefined,
             ...(options.getToken ? { getToken: () => acrossTokens.get(workspaceId)!(workspaceId) } : {}),
           },
           deps

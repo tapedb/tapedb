@@ -19,6 +19,7 @@ import { QuerySocket, type WebSocketFactory } from "./socket";
 import { ClaimRefusedError, asClaimRefused } from "./claim-refused";
 import { MOVED_CODE } from "../shards/moved";
 import { cloneJson, stableStringify } from "./stable";
+import type { SavedReads } from "./saved-reads";
 import type {
   DataClient,
   InitConfig,
@@ -265,6 +266,8 @@ export interface ClientDeps {
   storageFetch?: StorageFetch;
   createWebSocket?: WebSocketFactory;
   outbox?: Outbox;
+  /** Keeps the results of live queries on the device; absent means nothing is kept. */
+  savedReads?: SavedReads;
   now?: () => number;
   /** Test hook: how requests wait out a restore (`recovering.ts`). */
   recoveringRetry?: RecoveringRetryOptions;
@@ -306,6 +309,16 @@ interface CacheEntry {
    * rows on later pages too.
    */
   window?: Record<string, number>;
+  /**
+   * Set when the query's result is kept on the device (saved reads): the
+   * server's rows without the optimistic writes `state.data` carries, so an
+   * unsent or refused write is never saved.
+   */
+  server?: { data: QueryResult; pageInfo?: QueryPageInfo };
+  /** Whether saved reads cover this query. */
+  saved: boolean;
+  /** The store has been asked for this query. */
+  loaded?: true;
 }
 
 
@@ -636,6 +649,7 @@ class DataClientImpl {
   private readonly fetchImpl: FetchLike;
   private readonly createWebSocket: WebSocketFactory | undefined;
   private readonly outbox: Outbox;
+  private readonly savedReads: SavedReads | undefined;
   private readonly missingUserScope: boolean;
   private readonly now: () => number;
 
@@ -657,6 +671,12 @@ class DataClientImpl {
   private readonly inFlight = new Set<string>();
   /** Unacked optimistic ops, replayed over server data until they are acked. */
   private readonly pendingOps = new Map<string, readonly TxOp[]>();
+  /** Saved reads only: the queue an earlier session left is in `pendingOps`. */
+  private pendingRestored: Promise<void> = Promise.resolve();
+  /** Writes in `pendingOps` that this session only read from the outbox. */
+  private readonly restoredIds = new Set<string>();
+  /** Writes settled while the outbox was being read. */
+  private settledDuringRestore: Set<string> | null = null;
   private readonly peerCache = new Map<string, PresencePeer[]>();
   private readonly topicListeners = new Map<string, Set<TopicListener>>();
   /**
@@ -695,6 +715,8 @@ class DataClientImpl {
     this.missingUserScope = deps.outbox === undefined && indexedDbAvailable() && !(typeof config.userId === "string" && config.userId.length > 0);
     this.outbox = deps.outbox ?? createOutbox({ dbName: scopedOutboxName(this.config.apiUrl, config.userId) });
     this.now = deps.now ?? (() => Date.now());
+    this.savedReads = deps.savedReads;
+    if (this.savedReads) this.pendingRestored = this.restorePending();
 
     if (
       typeof window !== "undefined" &&
@@ -784,7 +806,7 @@ class DataClientImpl {
       if (this.offline) return { status: "queued" };
       const result = await this.sendTransaction(outboxEntry);
       await this.outbox.remove(clientTxId);
-      this.pendingOps.delete(clientTxId);
+      this.settle(clientTxId);
       this.retryAttempt = 0;
       this.clearRetryTimer();
       return { status: "applied", result };
@@ -799,7 +821,7 @@ class DataClientImpl {
         try {
           await this.outbox.remove(clientTxId);
         } finally {
-          this.pendingOps.delete(clientTxId);
+          this.settle(clientTxId);
           // Roll back at once only when this write was alone from start to
           // refusal. With others in flight, a snapshot can hold one of them,
           // and restoring it would bring back a write already refused.
@@ -1200,6 +1222,7 @@ class DataClientImpl {
     if (entry.listeners.size === 1) {
       this.ensureSocket();
       this.sendSubscribe(entry);
+      this.loadSaved(entry);
     }
 
     return () => {
@@ -1561,8 +1584,14 @@ class DataClientImpl {
       this.onlineHandler = null;
     }
 
+    this.savedReads?.close();
     this.socket?.close();
     this.socket = null;
+  }
+
+  /** Signing out: deletes this user's saved reads and saves nothing more. */
+  async clearSavedReads(): Promise<void> {
+    await this.savedReads?.clear();
   }
 
   private configProblem(): string | null {
@@ -1592,6 +1621,7 @@ class DataClientImpl {
       seq: 0,
       subId,
       listeners: new Set(),
+      saved: this.savedReads?.covers(query) ?? false,
     };
     this.cache.set(key, created);
     this.subIdToKey.set(subId, key);
@@ -1644,7 +1674,8 @@ class DataClientImpl {
    * passed. Returns null when nothing is left to fetch.
    */
   private nextPageDocument(entry: CacheEntry): QueryDocument | null {
-    if (entry.state.data === null) return null;
+    // A saved result's cursor belongs to a page the server has not sent yet.
+    if (entry.state.data === null || entry.state.stale) return null;
 
     const document: QueryDocument = {};
     let hasCursor = false;
@@ -1810,10 +1841,9 @@ class DataClientImpl {
       },
       onClaimRefused: (error) => {
         this.config.getToken?.invalidate();
-        this.failActiveQueries(
-          "unauthenticated",
-          error instanceof Error && error.message ? error.message : "The claim was refused; sign in again to resume."
-        );
+        const message = error instanceof Error && error.message ? error.message : "The claim was refused; sign in again to resume.";
+        this.endSavedAccess(message);
+        this.failActiveQueries("unauthenticated", message);
       },
       onMessage: (message) => this.handleServerMessage(message),
     });
@@ -1920,6 +1950,10 @@ class DataClientImpl {
         // How many shards the workspace has (ADR 0002); the model client reads
         // the directory and opens a socket per shard when there is more than one.
         const shards = message.shards;
+        // One shard's answer is not the workspace's, so saved reads skip a
+        // workspace that has several.
+        if (shards && shards.count > 1) this.savedReads?.forgetWorkspace();
+        else this.savedReads?.resume();
         if (shards && Number.isInteger(shards.count) && Number.isInteger(shards.epoch)) {
           for (const listener of [...this.shardListeners]) listener(shards);
         }
@@ -2013,18 +2047,29 @@ class DataClientImpl {
             ? {}
             : { pageInfo: message.pageInfo }),
         };
+        if (entry.saved) this.keepServerResult(entry, message.data, message.pageInfo);
         this.notify(entry);
         return;
       }
       case "query:diff": {
         const entry = this.entryBySubId(message.id);
-        if (!entry || entry.state.data === null) return;
+        // A diff only applies to a result this socket sent, never to a saved one.
+        if (!entry || entry.state.data === null || entry.state.stale) return;
         entry.seq = message.seq;
         // A diff without pageInfo leaves it as it was; dropping it here is
         // what made loadMore() stop after the first live change.
         const pageInfo = message.pageInfo ?? entry.state.pageInfo;
+        const shown = entry.state.data;
+        const data = applyQueryDiff(shown, message);
+        if (entry.server) {
+          this.keepServerResult(
+            entry,
+            entry.server.data === shown ? data : applyQueryDiff(entry.server.data, message),
+            message.pageInfo ?? entry.server.pageInfo
+          );
+        }
         entry.state = {
-          data: applyQueryDiff(entry.state.data, message),
+          data,
           isLoading: false,
           error: null,
           ...(pageInfo === undefined ? {} : { pageInfo }),
@@ -2045,6 +2090,11 @@ class DataClientImpl {
         if (message.id === null) return;
         const entry = this.entryBySubId(message.id);
         if (!entry) return;
+        if (entry.saved && message.code === "permission_denied") {
+          // The caller may no longer read this: neither may the device.
+          this.savedReads?.drop(entry.key);
+          this.hideSaved(entry);
+        }
         entry.state = {
           ...entry.state,
           isLoading: false,
@@ -2060,11 +2110,9 @@ class DataClientImpl {
           this.authFailures += 1;
           if (this.authFailures >= MAX_AUTH_ATTEMPTS) {
             this.socket?.suspend();
-            this.failActiveQueries(
-              "unauthenticated",
-              message.message ||
-                "The engine rejected the role claim; sign in again to resume."
-            );
+            const reason = message.message || "The engine rejected the role claim; sign in again to resume.";
+            this.endSavedAccess(reason);
+            this.failActiveQueries("unauthenticated", reason);
             return;
           }
         }
@@ -2085,6 +2133,101 @@ class DataClientImpl {
       next = applyOptimisticOps(next, ops, this.config.schema);
     }
     return next;
+  }
+
+  // ---- Saved reads -----------------------------------------------------------
+
+  /** Shows the saved result, unless the server (or an error) got there first. */
+  private loadSaved(entry: CacheEntry): void {
+    if (!this.savedReads || !entry.saved || entry.loaded || entry.state.data !== null) return;
+    entry.loaded = true;
+    // Both at once: the rows are only shown with every unsent write over them.
+    void Promise.all([this.savedReads.load(entry.key), this.pendingRestored]).then(([saved]) => {
+      if (saved === null || this.closed || entry.server || entry.state.data !== null || entry.state.error !== null) return;
+      const { data, pageInfo, savedAt } = saved;
+      entry.server = { data, ...(pageInfo === undefined ? {} : { pageInfo }) };
+      entry.state = {
+        data: this.overlayPending(data),
+        isLoading: false,
+        error: null,
+        ...(pageInfo === undefined ? {} : { pageInfo }),
+        stale: true,
+        savedAt,
+      };
+      this.notify(entry);
+    });
+  }
+
+  private keepServerResult(entry: CacheEntry, data: QueryResult, pageInfo: QueryPageInfo | undefined): void {
+    entry.server = { data, ...(pageInfo === undefined ? {} : { pageInfo }) };
+    this.savedReads?.save(entry.key, { ...entry.server, savedAt: this.now() });
+  }
+
+  private hideSaved(entry: CacheEntry): void {
+    if (!entry.state.stale) return;
+    delete entry.server;
+    entry.state = { data: null, isLoading: entry.state.isLoading, error: entry.state.error };
+  }
+
+  /** The claim was refused for good: the saved rows go, on disk and on screen. */
+  private endSavedAccess(message: string): void {
+    if (!this.savedReads) return;
+    this.savedReads.forgetWorkspace();
+    for (const entry of this.cache.values()) {
+      if (!entry.state.stale) continue;
+      this.hideSaved(entry);
+      entry.state = { ...entry.state, isLoading: false, error: { code: "unauthenticated", message } };
+      this.notify(entry);
+    }
+  }
+
+  /**
+   * Puts the whole queue an earlier session left into `pendingOps`, in replay
+   * order. A flush adds one write at a time and stops at the first network
+   * failure, which offline left all but the first off the screen.
+   */
+  private async restorePending(): Promise<void> {
+    const settled = new Set<string>();
+    this.settledDuringRestore = settled;
+    const entries = await this.outbox.list(this.config.workspaceId).catch(() => []);
+    this.settledDuringRestore = null;
+
+    // Writes this session made meanwhile are newer: rebuild the map in order.
+    const known = new Map(this.pendingOps);
+    this.pendingOps.clear();
+    let added = false;
+    for (const { clientTxId, ops } of entries) {
+      const ours = known.get(clientTxId);
+      if (ours) {
+        this.pendingOps.set(clientTxId, ours);
+        known.delete(clientTxId);
+      } else if (!settled.has(clientTxId) && !this.inFlight.has(clientTxId)) {
+        this.pendingOps.set(clientTxId, ops);
+        this.restoredIds.add(clientTxId);
+        added = true;
+      }
+    }
+    for (const [clientTxId, ops] of known) this.pendingOps.set(clientTxId, ops);
+    if (added) this.rebase();
+  }
+
+  /** A write was applied or refused: it is no longer laid over the rows. */
+  private settle(clientTxId: string): void {
+    this.pendingOps.delete(clientTxId);
+    this.restoredIds.delete(clientTxId);
+    this.settledDuringRestore?.add(clientTxId);
+  }
+
+  /** Lays the pending writes over the server's rows again, and asks for fresh ones. */
+  private rebase(): void {
+    let shown = false;
+    for (const entry of this.cache.values()) {
+      if (entry.state.data !== null) shown = true;
+      if (!entry.server || entry.state.data === null) continue;
+      entry.state = { ...entry.state, data: this.overlayPending(entry.server.data) };
+      this.notify(entry);
+    }
+    if (shown) this.resubscribeAll();
   }
 
   private notify(entry: CacheEntry): void {
@@ -2212,11 +2355,31 @@ class DataClientImpl {
     if (!this.config.getToken) {
       throw new Error("tapedb: missing getToken.");
     }
-    return this.config.getToken();
+    try {
+      return await this.config.getToken();
+    } catch (error) {
+      if (error instanceof ClaimRefusedError) this.endSavedAccess(error.message);
+      throw error;
+    }
   }
 
   private async doFlush(): Promise<void> {
+    // An earlier session may have landed a write without hearing so. Sending
+    // it again brings no diff, and rows that already held it would show it
+    // twice (a count, say): ask for the rows as they are now.
+    if (await this.sendQueue()) this.resubscribeAll();
+  }
+
+  /** Sends the queue in order; true when a write an earlier session left was accepted. */
+  private async sendQueue(): Promise<boolean> {
+    let landed = false;
     const entries = await this.outbox.list(this.config.workspaceId);
+
+    // Another tab on the same queue sent these: stop laying them over the rows.
+    const queued = new Set(entries.map((entry) => entry.clientTxId));
+    const sentElsewhere = [...this.restoredIds].filter((txId) => !queued.has(txId) && !this.inFlight.has(txId));
+    for (const txId of sentElsewhere) this.settle(txId);
+    if (sentElsewhere.length > 0) this.rebase();
 
     for (const entry of entries) {
       if (this.inFlight.has(entry.clientTxId)) continue;
@@ -2236,13 +2399,14 @@ class DataClientImpl {
         await this.outbox.add(attempt).catch(() => undefined);
         await this.sendTransaction(attempt);
         await this.outbox.remove(entry.clientTxId);
-        this.pendingOps.delete(entry.clientTxId);
+        landed ||= this.restoredIds.has(entry.clientTxId);
+        this.settle(entry.clientTxId);
         this.retryAttempt = 0;
       } catch (error) {
-        if (error instanceof AuthScopeError || error instanceof ClaimRefusedError) { this.clearRetryTimer(); return; }
+        if (error instanceof AuthScopeError || error instanceof ClaimRefusedError) { this.clearRetryTimer(); return landed; }
         if (isServerError(error) && !isRetryableServerError(error)) {
           await this.outbox.remove(entry.clientTxId).catch(() => undefined);
-          this.pendingOps.delete(entry.clientTxId);
+          this.settle(entry.clientTxId);
           // The optimistic row will not be reconciled by a push; refetch.
           this.resubscribeAll();
           this.reportRejection(entry, error);
@@ -2250,7 +2414,7 @@ class DataClientImpl {
         }
         // Transient (network, 5xx, 408, 429): keep the entry and back off.
         this.scheduleRetry();
-        return;
+        return landed;
       } finally {
         this.inFlight.delete(entry.clientTxId);
       }
@@ -2258,6 +2422,7 @@ class DataClientImpl {
 
     // The queue is empty; a pending retry timer has nothing left to do.
     this.clearRetryTimer();
+    return landed;
   }
 
   private scheduleRetry(): void {

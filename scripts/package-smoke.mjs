@@ -198,7 +198,7 @@ try {
       install: ["@react-native-async-storage/async-storage@2.2.0"],
       installOptions: ["--legacy-peer-deps"],
       type: "AsyncStorageOutbox",
-      own: ["AsyncStorageOutbox", "createReactNativeClient"],
+      own: ["AsyncStorageOutbox", "AsyncStorageSavedReads", "createReactNativeClient"],
       standalone: true, functional: "react-native",
     },
   ];

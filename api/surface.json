@@ -42,6 +42,8 @@
           "data": "T | undefined",
           "isLoading": "boolean",
           "error": "QueryError | null",
+          "stale": "true | undefined",
+          "savedAt": "number | undefined",
           "(declaration)": "<T> extends LiveState<T>"
         }
       },
@@ -103,6 +105,16 @@
           "prefix": "string | undefined"
         }
       },
+      "AsyncStorageSavedReads": {
+        "kind": "class",
+        "shape": {
+          "get": "(key: string) => Promise<string | null>",
+          "set": "(key: string, value: string) => Promise<void>",
+          "keys": "(prefix: string) => Promise<readonly string[]>",
+          "remove": "(keys: readonly string[]) => Promise<void>",
+          "(declaration)": "implements SavedReadsStore"
+        }
+      },
       "BroadcastTopic": {
         "kind": "interface",
         "experimental": true,
@@ -153,6 +165,7 @@
           "getToken": "(() => Promise<string>) | undefined",
           "onWriteRejected": "((rejection: WriteRejection) => void) | undefined",
           "outbox": "Outbox | OutboxFactory | undefined",
+          "savedReads": "SavedReadsOptions<keyof M & string> | undefined",
           "(declaration)": "<M extends Models, Q extends SqlQueries = {}>"
         }
       },
@@ -167,6 +180,10 @@
       "createOutbox": {
         "kind": "function",
         "shape": "(options?: OutboxOptions) => Outbox"
+      },
+      "createSavedReadsStore": {
+        "kind": "function",
+        "shape": "() => SavedReadsStore"
       },
       "decodeVector": {
         "kind": "function",
@@ -261,6 +278,16 @@
           "(declaration)": "implements Outbox"
         }
       },
+      "IndexedDbSavedReads": {
+        "kind": "class",
+        "shape": {
+          "get": "(key: string) => Promise<string | null>",
+          "set": "(key: string, value: string) => Promise<void>",
+          "keys": "(prefix: string) => Promise<readonly string[]>",
+          "remove": "(keys: readonly string[]) => Promise<void>",
+          "(declaration)": "implements SavedReadsStore"
+        }
+      },
       "isClaimRefused": {
         "kind": "function",
         "shape": "(error: unknown) => boolean"
@@ -271,6 +298,8 @@
           "data": "T | undefined",
           "isLoading": "boolean",
           "error": "QueryError | null",
+          "stale": "true | undefined",
+          "savedAt": "number | undefined",
           "(declaration)": "<T>"
         }
       },
@@ -282,6 +311,16 @@
           "remove": "(clientTxId: string) => Promise<void>",
           "clear": "(workspaceId?: string) => Promise<void>",
           "(declaration)": "implements Outbox"
+        }
+      },
+      "MemorySavedReads": {
+        "kind": "class",
+        "shape": {
+          "get": "(key: string) => Promise<string | null>",
+          "set": "(key: string, value: string) => Promise<void>",
+          "keys": "(prefix: string) => Promise<readonly string[]>",
+          "remove": "(keys: readonly string[]) => Promise<void>",
+          "(declaration)": "implements SavedReadsStore"
         }
       },
       "model": {
@@ -493,6 +532,28 @@
       "Row": {
         "kind": "type",
         "shape": "<F> { id: string; createdAt: number; updatedAt: number; $erased?: string[] } & { [K in Exclude<ScalarKeys<F>, VectorKeys<F>>]: OutputOf<F[K]>; } & { [K in VectorKeys<F>]?: OutputOf<F[K]>; } & { [K in BelongsToKeys<F> as `${K}Id`]: ForeignKeyOf<F[K]>; }"
+      },
+      "SavedReadsOptions": {
+        "kind": "interface",
+        "shape": {
+          "models": "readonly Model[]",
+          "maxAgeDays": "number | undefined",
+          "store": "SavedReadsStore | SavedReadsStoreFactory | undefined",
+          "(declaration)": "<Model extends string = string>"
+        }
+      },
+      "SavedReadsStore": {
+        "kind": "interface",
+        "shape": {
+          "get": "(key: string) => Promise<string | null>",
+          "set": "(key: string, value: string) => Promise<void>",
+          "keys": "(prefix: string) => Promise<readonly string[]>",
+          "remove": "(keys: readonly string[]) => Promise<void>"
+        }
+      },
+      "SavedReadsStoreFactory": {
+        "kind": "type",
+        "shape": "() => SavedReadsStore"
       },
       "ScalarKind": {
         "kind": "type",
@@ -989,6 +1050,8 @@
           "hasMore": "boolean",
           "isLoading": "boolean",
           "error": "import(\"src/index\").QueryError | null",
+          "stale": "true | undefined",
+          "savedAt": "number | undefined",
           "loadMore": "() => Promise<boolean>",
           "(declaration)": "<R>"
         }
@@ -1912,6 +1975,7 @@
           "storageFetch": "StorageFetch | undefined",
           "createWebSocket": "WebSocketFactory | undefined",
           "outbox": "Outbox | undefined",
+          "savedReads": "SavedReads | undefined",
           "now": "(() => number) | undefined",
           "recoveringRetry": "RecoveringRetryOptions | undefined"
         }
@@ -1936,6 +2000,7 @@
           "$queryProfile": "(options?: { sort?: QueryProfile[\"sort\"]; limit?: number; reset?: boolean; }) => Promise<QueryProfile | null>",
           "$flush": "() => Promise<void>",
           "$disconnect": "() => void",
+          "$clearSavedReads": "() => Promise<void>",
           "$reconnect": "() => void",
           "$close": "() => void"
         }
@@ -2475,6 +2540,19 @@
       "Row (src/seed/context.ts)": {
         "kind": "type",
         "shape": "Record<string, unknown>"
+      },
+      "SavedReads (src/client/saved-reads.ts)": {
+        "kind": "class",
+        "shape": {
+          "covers": "(document: QueryDocument) => boolean",
+          "load": "(query: string) => Promise<SavedResult | null>",
+          "save": "(query: string, result: SavedResult) => void",
+          "drop": "(query: string) => void",
+          "forgetWorkspace": "() => void",
+          "resume": "() => void",
+          "clear": "() => Promise<void>",
+          "close": "() => void"
+        }
       },
       "Scalar (src/model/where.ts)": {
         "kind": "type",

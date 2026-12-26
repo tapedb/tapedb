@@ -246,6 +246,10 @@ function acrossQuery<S, T>(
       isLoading: loading,
       error: Object.values(errors)[0] ?? null,
       errors,
+      // One workspace's saved rows make the merged rows old, as old as the oldest.
+      ...(states.some((state) => state.stale)
+        ? { stale: true as const, savedAt: Math.min(...states.flatMap((state) => (state.savedAt === undefined ? [] : [state.savedAt]))) }
+        : {}),
     };
     snapshots.delete(key);
     snapshots.set(key, { states, view });

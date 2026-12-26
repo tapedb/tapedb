@@ -46,6 +46,10 @@ export interface LivePage<R> {
   hasMore: boolean;
   isLoading: boolean;
   error: LiveState<Page<R>>["error"];
+  /** True while the rows were read from this device (`savedReads`), not from the server. */
+  stale?: true;
+  /** With `stale`: when the server sent these rows, ms since the epoch. */
+  savedAt?: number;
   /** Appends the next page; every loaded page stays live. */
   loadMore(): Promise<boolean>;
 }
@@ -61,6 +65,7 @@ export function useLivePage<R>(query: PageQuery<R>): LivePage<R> {
     hasMore: state.data?.hasMore ?? false,
     isLoading: state.isLoading,
     error: state.error,
+    ...(state.stale ? { stale: state.stale, savedAt: state.savedAt } : {}),
     loadMore,
   };
 }

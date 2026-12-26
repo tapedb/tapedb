@@ -378,7 +378,7 @@ its validation. Mirroring it into an index is `defineTapeDB({ vectorize })`, in
 
 Everything in `@tapedb/tapedb/schema`, plus:
 
-**`createClient({ schema, url, workspace, userId?, getToken?, onWriteRejected?, outbox? })`** →
+**`createClient({ schema, url, workspace, userId?, getToken?, onWriteRejected?, outbox?, savedReads? })`** →
 `Client`. Without `getToken` the client asks the development claim route for a
 token, which only `tapedb dev` (or a gated test Worker) serves. Browser clients
 using the default IndexedDB outbox must supply `userId` matching the claim subject
@@ -397,6 +397,9 @@ legacy unscoped queues are retained but never automatically replayed.
 the `$across` clients this client creates — when the runtime has no IndexedDB. An injected outbox also
 replaces the `userId` requirement, because the caller has already decided where the queue lives and how
 it is scoped. See [Offline queue](#offline-queue).
+
+`savedReads` keeps the results of live queries on the device, so they have rows after a restart without a
+network. Off unless set. See [Saved reads](#saved-reads).
 
 Per model, `db.<model>` is a `ModelClient`:
 
@@ -629,7 +632,7 @@ a retry of the same write takes the same hold. `GET /metrics` counts
 transaction (see [hold.expired](#holdexpired)).
 
 A `Query` is awaitable, and live through `subscribe(listener)`, which receives
-a `LiveState` (`{ data, isLoading, error }`) and returns an unsubscribe
+a `LiveState` (`{ data, isLoading, error, stale?, savedAt? }`) and returns an unsubscribe
 function; `snapshot()` gives the current state. Reads go through the caller's
 read rules. A `Write` is awaitable (it resolves to a `WriteResult`), is applied
 optimistically and is queued while offline; a write the server refuses for
@@ -657,7 +660,8 @@ resumes exactly leaves `gap` null.
 | `$history({ model, id })` | `Promise<HistoryEntry[]>`: each recorded change to the row, oldest first, as `{ seq, at, sub, role, action }` with `action` `"insert"`, `"update"` or `"delete"`; ADMIN or higher; needs `audit: true` on the Worker |
 | `$query(name, params?)` | `Promise<rows>`: runs a named SQL query from the schema as the signed-in caller; `params` and the rows are typed from the query's `params` and `returns`. See [HTTP](#http) (`/sql`) for its errors |
 | `$flush()` | makes one delivery attempt for the queued writes and resolves when that attempt finishes. It does **not** wait for acknowledgement: an unreachable server leaves the entry queued and a retry is scheduled, so read it as "try now", not "is synced". a caller that must know a write landed has to track that itself |
-| `$disconnect()` | goes offline on purpose, as when the network is gone: closes the socket and keeps writes in the outbox, applied optimistically and resolving as `queued`, until `$reconnect()`. Live reads keep the rows they had; queries opened meanwhile wait. Coming back `online` does not end it |
+| `$disconnect()` | goes offline on purpose, as when the network is gone: closes the socket and keeps writes in the outbox, applied optimistically and resolving as `queued`, until `$reconnect()`. Live reads keep the rows they had; queries opened meanwhile show their [saved result](#saved-reads), if there is one, and otherwise wait. Coming back `online` does not end it |
+| `$clearSavedReads()` | for signing out: deletes what `savedReads` kept for this user in every workspace of this `url`, and stops this client from saving more. Await it, then `$close()`. Rejects if the store could not delete |
 | `$reconnect()` | ends `$disconnect()`: a new socket resubscribes every live query, rejoins presence rooms and topics, and sends the queued writes in order |
 | `clientId` | this socket's session id, assigned by the server on `session:ready` and the id a `PresencePeer` carries. `undefined` until the socket opens, and against a Worker that predates multiple presence rooms |
 | `$close()` | closes the socket |
@@ -665,7 +669,7 @@ resumes exactly leaves `gap` null.
 Also exported: `id()` (time-ordered ids), `Query`, `PageQuery`, `Write`,
 `WORKSPACE_ROLE_LEVELS`, `hasRole`, `hasRoleLevel`, and the
 types `Client`, `ClientConfig`, `ModelClient`, `FindArgs`, `PageArgs`,
-`Page`, `Result`, `LiveState`, `WriteResult`, `HistoryEntry`, `Across`, `AcrossModel`, `AcrossOptions`, `AcrossQuery`, `AcrossLiveState`, `AcrossError`, `QueryError`,
+`Page`, `Result`, `LiveState`, `SavedReadsOptions`, `SavedReadsStore`, `SavedReadsStoreFactory`, `WriteResult`, `HistoryEntry`, `Across`, `AcrossModel`, `AcrossOptions`, `AcrossQuery`, `AcrossLiveState`, `AcrossError`, `QueryError`,
 `WriteRejection`, `PresenceRoom`, `PresencePeer`, `RoleClaim`,
 `WorkspaceRole`, `ExportRecord`, `SearchArgs`, `SearchFilter` and `SearchResult`, and **experimental** `BroadcastTopic` and `TopicSender`.
 
@@ -684,10 +688,40 @@ at most once.
 | `AsyncStorageOutbox` | any async key-value store: `getItem`, `setItem`, `removeItem`, `getAllKeys`, and a batch delete (`multiRemove` on v1/v2, `removeMany` on v3, or neither — it then removes one key at a time). Keys are `prefix + clientTxId`, so two accounts on one device stay apart. Pass `prefix: scopedOutboxName(url, userId) + ":"` to scope it the way the browser does |
 
 `@tapedb/react-native` is the packaged form of this: `createReactNativeClient({ schema, url, workspace, userId })`
-wires an `AsyncStorageOutbox` for you and re-exports the React hooks. A store that fails a write does
+wires an `AsyncStorageOutbox` for you; the hooks are `@tapedb/react`'s. A store that fails a write does
 not lose it — the entry stays in the outbox it was written to and a later flush still sees it. That is
 durable only if the outbox is: with the default `MemoryOutbox` the entry survives the failed write but
 not the process, which is why a browser or device client needs `IndexedDbOutbox` or `AsyncStorageOutbox`.
+
+### Saved reads
+
+```ts
+const db = createClient({
+  schema, url, workspace, userId, getToken,
+  savedReads: { models: ["category", "dish", "soldOut"], maxAgeDays: 30 },
+});
+
+db.dish.findMany({}).subscribe(({ data, stale, savedAt }) => { … });
+```
+
+After a restart, the first `subscribe` shows the last result the server sent for that query, as soon as the
+device has read it: `stale` is `true`, `isLoading` is `false` and `savedAt` is when the server sent it. It
+waits for neither `getToken` nor the socket. The server's answer replaces it and `stale` is gone; if the
+server answers first, the saved result is ignored. Writes still queued are laid over it, in order.
+
+| | |
+| --- | --- |
+| `models` | The models that may be kept. A query is saved only when every model it reads is listed: related models, and models only a relation filter names, count. A model with a `.personal()` field is refused, because erasing a person could not reach the device |
+| `maxAgeDays` | Results the server sent longer ago are dropped. Default 30 |
+| `store` | A `SavedReadsStore` (`get(key)`, `set(key, value)`, `keys(prefix)`, `remove(keys)`) or a factory. Default: `IndexedDbSavedReads` in a browser, `MemorySavedReads` where there is no IndexedDB. `createReactNativeClient()` passes `AsyncStorageSavedReads`. `createSavedReadsStore()` makes the default |
+
+- **Live queries only.** `await db.dish.findMany({})` is a network read and fails offline. Rows from the device always say `stale`.
+- **The server's rows only.** A write that is unsent or refused is never part of a saved result.
+- **Whose rows.** `userId` is required. Results are kept by `url`, workspace, `userId` and a fingerprint of the listed models, so another user, another workspace or a changed schema starts empty.
+- **When access ends.** A claim refused for good (`unauthenticated`) deletes the workspace's saved results and takes them off the screen; a query answered with `permission_denied` loses its own. A network failure deletes nothing. Call `$clearSavedReads()` when someone signs out.
+- **Limits.** Each query is written at most twice a second. A result over 2 MB is not kept, and the console says so in development. A store that is full or fails never affects a live query.
+- **One shard.** A workspace with several shards saves nothing.
+- `loadMore()` on a saved page answers `false` until the server has sent the page.
 
 ### Filters
 
@@ -810,14 +844,14 @@ whatever that Worker sent.
 
 | Hook | Returns |
 | --- | --- |
-| `useLive(query)` | `LiveState`: `{ data, isLoading, error }`; for an `AcrossQuery`, `AcrossLiveState` with `errors` too |
-| `useLivePage(pageQuery)` | `LivePage`: `{ rows, hasMore, isLoading, error, loadMore }` |
+| `useLive(query)` | `LiveState`: `{ data, isLoading, error, stale?, savedAt? }`; for an `AcrossQuery`, `AcrossLiveState` with `errors` too |
+| `useLivePage(pageQuery)` | `LivePage`: `{ rows, hasMore, isLoading, error, stale?, savedAt?, loadMore }` |
 | `usePresence(db, room, presence?, { includeSelf? })` | `PresencePeer[]`; publishes `presence` while mounted. Your own entry is included and marked `isSelf`; pass `{ includeSelf: false }` to leave it out (see [Presence](#presence)) |
 | `useBroadcast(db, topic, onMessage?)` | **experimental**: a `send(message) => boolean \| "queued"` function |
 
 ## `@tapedb/react-native` — a durable queue
 
-`AsyncStorageOutbox` and `createReactNativeClient`, and no framework bindings: React Native is a runtime,
+`AsyncStorageOutbox`, `AsyncStorageSavedReads` and `createReactNativeClient`, and no framework bindings: React Native is a runtime,
 so this package peers on `@react-native-async-storage/async-storage` (`^1.17 || ^2 || ^3`) and on nothing
 else. It does not import `react-native` either, so it loads wherever JavaScript runs. The hooks are
 `@tapedb/react`'s, the same module on web and on device.
@@ -829,7 +863,8 @@ import { useLive } from "@tapedb/react";
 const db = createReactNativeClient({ schema, url, workspace, userId });
 ```
 
-`storage` overrides the store; `outbox` overrides the whole queue. Everything else is `createClient`'s
+`storage` overrides the store; `outbox` overrides the whole queue. With [`savedReads`](#saved-reads) set, its results go to
+the same storage unless it names a `store`; on Android, AsyncStorage holds 6 MB in all by default. Everything else is `createClient`'s
 options. The binding contract and failure behaviour are in [Offline queue](#offline-queue).
 
 ## `@tapedb/tapedb/worker`
