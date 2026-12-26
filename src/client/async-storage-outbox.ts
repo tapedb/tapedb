@@ -54,6 +54,24 @@ export interface AsyncStorageOutboxOptions {
   prefix?: string;
 }
 
+/**
+ * Delete a batch on whatever the installed release calls the batch delete.
+ * The rename in v3 is silent otherwise: a clear would throw and leave every
+ * entry on disk looking cleared.
+ */
+export async function removeStorageKeys(storage: AsyncStorageLike, keys: readonly string[]): Promise<void> {
+  if (keys.length === 0) return;
+  if (typeof storage.multiRemove === "function") {
+    await storage.multiRemove(keys);
+    return;
+  }
+  if (typeof storage.removeMany === "function") {
+    await storage.removeMany(keys);
+    return;
+  }
+  for (const key of keys) await storage.removeItem(key);
+}
+
 export class AsyncStorageOutbox implements Outbox {
   private readonly storage: AsyncStorageLike;
   private readonly prefix: string;
@@ -63,24 +81,6 @@ export class AsyncStorageOutbox implements Outbox {
    * sees it. Retained until the same `clientTxId` commits or is removed.
    */
   private readonly fallback = new MemoryOutbox();
-
-  /**
-   * Delete a batch on whatever the installed release calls the batch delete.
-   * The rename in v3 is silent otherwise: `clear()` would throw, fall back to
-   * the in-memory queue, and leave every entry on disk looking cleared.
-   */
-  private async removeMany(keys: readonly string[]): Promise<void> {
-    if (keys.length === 0) return;
-    if (typeof this.storage.multiRemove === "function") {
-      await this.storage.multiRemove(keys);
-      return;
-    }
-    if (typeof this.storage.removeMany === "function") {
-      await this.storage.removeMany(keys);
-      return;
-    }
-    for (const key of keys) await this.storage.removeItem(key);
-  }
 
   constructor(storage: AsyncStorageLike, options: AsyncStorageOutboxOptions = {}) {
     this.storage = storage;
@@ -139,7 +139,7 @@ export class AsyncStorageOutbox implements Outbox {
         key.startsWith(this.prefix)
       );
       if (workspaceId === undefined) {
-        if (keys.length > 0) await this.removeMany(keys);
+        if (keys.length > 0) await removeStorageKeys(this.storage, keys);
         return;
       }
 
@@ -148,7 +148,7 @@ export class AsyncStorageOutbox implements Outbox {
         const entry = parseEntry(values[index]);
         return entry !== null && entry.workspaceId === workspaceId;
       });
-      if (doomed.length > 0) await this.removeMany(doomed);
+      if (doomed.length > 0) await removeStorageKeys(this.storage, doomed);
     } catch {
       // The memory fallback is already empty; a store that cannot be read has
       // no entries this client can vouch for.

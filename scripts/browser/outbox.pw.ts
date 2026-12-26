@@ -75,3 +75,54 @@ test("a transaction aborted after put succeeds does not lose the queued write", 
   }, workspace);
   expect(entries.map((e: any) => e.clientTxId)).toEqual(["aborted"]);
 });
+
+test("saved reads: after a reload with no network the menu and the unsent sales are there", async ({ page, context }) => {
+  await page.goto("/");
+  await page.evaluate(async workspace => {
+    const { till } = await import("/client.js");
+    const db = till(workspace, { dish: [{ id: "d1", name: "Nasi" }], sale: [{ id: "s0", total: 1 }] });
+    const seen: Record<string, boolean> = {};
+    await new Promise<void>((resolve) => {
+      const done = (name: string) => (state: any) => { if (state.data) seen[name] = true; if (seen.dish && seen.sale) resolve(); };
+      db.dish.findMany({}).subscribe(done("dish"));
+      db.sale.findMany({}).subscribe(done("sale"));
+    });
+    db.$close();
+    // The two results reach the disk.
+    await expect2(async () => {
+      const request = indexedDB.open("tapedb-saved-reads");
+      const opened: IDBDatabase = await new Promise((resolve) => { request.onsuccess = () => resolve(request.result); });
+      const keys: unknown[] = await new Promise((resolve) => {
+        const all = opened.transaction("reads").objectStore("reads").getAllKeys();
+        all.onsuccess = () => resolve(all.result);
+      });
+      opened.close();
+      return keys.length === 2;
+    });
+    async function expect2(done: () => Promise<boolean>) {
+      for (let i = 0; i < 100; i += 1) { if (await done()) return; await new Promise((r) => setTimeout(r, 20)); }
+      throw new Error("not saved");
+    }
+  }, workspace);
+  // The app's own files come from a service worker on a real till; here the
+  // server gives the script, and everything the client asks for fails.
+  await page.reload();
+  await page.evaluate(async () => { (window as any).tapedb = await import("/client.js"); });
+  await context.setOffline(true);
+  const offline = await page.evaluate(async workspace => {
+    const db = (window as any).tapedb.till(workspace);
+    const last = (query: any) => new Promise<any>((resolve) => { query.subscribe((state: any) => { if (state.data) resolve(state); }); });
+    const menu = await last(db.dish.findMany({}));
+    for (const n of [1, 2]) void db.sale.create({ data: { id: `s${n}`, total: n } }).then(() => {}, () => {});
+    await new Promise((r) => setTimeout(r, 100));
+    db.$close();
+    const again = (window as any).tapedb.till(workspace);
+    const sales = await last(again.sale.findMany({}));
+    await again.$clearSavedReads();
+    again.$close();
+    return { menu, sales };
+  }, workspace);
+  expect(offline.menu).toMatchObject({ data: [{ id: "d1", name: "Nasi" }], stale: true, isLoading: false });
+  expect(offline.sales.data.map((row: any) => row.id)).toEqual(["s0", "s1", "s2"]);
+  await context.setOffline(false);
+});

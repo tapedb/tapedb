@@ -185,6 +185,10 @@ export interface QueryState {
    * the engine's own visible count; do not re-derive it from `data`.
    */
   pageInfo?: QueryPageInfo;
+  /** True while `data` comes from the saved reads, not from the server. */
+  stale?: true;
+  /** With `stale`: when the server sent the saved result, ms since the epoch. */
+  savedAt?: number;
 }
 
 export interface PresencePeer {

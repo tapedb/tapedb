@@ -73,16 +73,16 @@ React Native has no IndexedDB, so the browser's offline queue does not exist the
 offline would be fire-and-forget. `@tapedb/react-native` supplies the queue and wires it in:
 
 ```bash
-npm install @tapedb/tapedb @tapedb/react-native @react-native-async-storage/async-storage react
+npm install @tapedb/tapedb @tapedb/react-native @react-native-async-storage/async-storage
 ```
 
 ```tsx
-import { createReactNativeClient, useLive } from "@tapedb/react-native";
+import { createReactNativeClient } from "@tapedb/react-native";
 
 const db = createReactNativeClient({ schema, url, workspace, userId });   // queue lives in AsyncStorage
 ```
 
-It exports the same hooks as `@tapedb/react` — one module, same release — and the queue is scoped by
+The hooks are `@tapedb/react`'s, the same package as on the web. The queue is scoped by
 `url` + `userId`, so one account's pending writes are never replayed with the next account's claim.
 Pass `storage` to use a different key-value store, or `outbox` to supply your own; the packages peer on
 `@react-native-async-storage/async-storage` v1, v2 or v3 and never import `react-native` themselves.
@@ -431,6 +431,21 @@ good during a background flush reaches `onWriteRejected`.
 show what an app does without a network: the socket closes and writes queue
 as they would offline. `db.$reconnect()` opens a new socket, resubscribes and
 sends the queue in order.
+
+Rows can survive a restart too. With `savedReads`, live queries over the models
+you list show their last result at once, even without a network:
+
+```ts
+const db = createClient({
+  schema, url, workspace, userId, getToken,
+  savedReads: { models: ["category", "dish"], maxAgeDays: 30 },
+});
+db.dish.findMany({}).subscribe(({ data, stale, savedAt }) => { /* stale until the server answers */ });
+```
+
+Queued writes are laid over the saved rows. An awaited read still goes to the
+network. Call `db.$clearSavedReads()` when someone signs out. The rules and
+limits are in [API.md](API.md#saved-reads).
 
 Retries are deduplicated by client transaction id without an age limit.
 Receipts survive snapshots, replay-log pruning and recovery from R2. Each

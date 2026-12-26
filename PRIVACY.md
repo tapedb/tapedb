@@ -21,6 +21,8 @@ processor.
 | Broadcast topics | Messages | Not stored: delivered to connected sockets only |
 | `_topic_buffer` (Durable Object SQLite) | Recent broadcast messages and their sender's `sub` | `topics.replaySeconds` (60 s by default; 1,000 messages per topic at most) |
 | Claim limiter Durable Objects | A token count per HMAC of a caller's IP or subject (never the IP or subject itself) | Deleted once the bucket has refilled: a minute by default |
+| The person's own device, only with `savedReads` | The latest results of live queries over the models the app lists, in plain text. Models with personal fields are refused | `maxAgeDays` (30 by default) after the server sent them, removed at the next start of the app; at once on `$clearSavedReads()` or a refused claim |
+| The person's own device | Writes not sent yet | Until the server answers |
 | Worker logs | Workspace ids, counts, error messages. No row values, claim tokens or user ids | Your Workers Logs or Logpush settings |
 
 Receipts contain no row values or writer identity. Storage grows by one small

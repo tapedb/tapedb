@@ -30,6 +30,7 @@ export type {
   PageArgs,
   PresenceRoom,
   Result,
+  SavedReadsOptions,
   SearchArgs,
   SearchFilter,
   SearchResult,
@@ -83,6 +84,11 @@ export type { Outbox, OutboxFactory, OutboxOptions } from "./client/outbox";
 export { ASYNC_STORAGE_OUTBOX_PREFIX, AsyncStorageOutbox } from "./client/async-storage-outbox";
 export type { AsyncStorageLike, AsyncStorageOutboxOptions } from "./client/async-storage-outbox";
 export type { OutboxEntry } from "./client/types";
+
+// Saved reads: `createClient({ savedReads })` keeps live query results on the
+// device. The browser default is IndexedDB; React Native passes AsyncStorage.
+export { AsyncStorageSavedReads, createSavedReadsStore, IndexedDbSavedReads, MemorySavedReads } from "./client/saved-reads";
+export type { SavedReadsStore, SavedReadsStoreFactory } from "./client/saved-reads";
 
 export { WORKSPACE_ROLE_LEVELS, hasRole, hasRoleLevel } from "./claims";
 export type { RoleClaim, WorkspaceRole } from "./claims";

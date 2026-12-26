@@ -49,6 +49,24 @@ The queue is scoped by `url` and `userId`, exactly like the browser's, so
 recreating the client on an account change does not replay the previous
 account's pending writes.
 
+## Rows after a restart without a network
+
+`savedReads` keeps the results of live queries over the models you list, in the
+same storage as the queue:
+
+```tsx
+const db = createReactNativeClient({
+  schema, url, workspace, userId, getToken,
+  savedReads: { models: ["category", "dish"], maxAgeDays: 30 },
+});
+
+const { data, stale, savedAt } = useLive(db.dish.findMany({}));
+```
+
+`stale` is true while the rows come from the device. Call
+`await db.$clearSavedReads()` when someone signs out. Pass `savedReads.store` to
+keep them elsewhere: on Android, AsyncStorage holds 6 MB in all by default.
+
 ## The hooks are `@tapedb/react`'s
 
 There are no React bindings here. On a device, use the same package the web uses:

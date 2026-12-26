@@ -8,7 +8,7 @@ import type {
   Outbox,
 } from "@tapedb/tapedb";
 
-export { AsyncStorageOutbox } from "@tapedb/tapedb";
+export { AsyncStorageOutbox, AsyncStorageSavedReads } from "@tapedb/tapedb";
 
 /**
  * `createClient`'s options, plus where the offline queue lives.
@@ -19,7 +19,8 @@ export { AsyncStorageOutbox } from "@tapedb/tapedb";
 export interface ReactNativeClientConfig<M extends Models>
   extends ClientConfig<M> {
   /**
-   * The key-value store behind the queue. Defaults to
+   * The key-value store behind the queue, and behind `savedReads` when that
+   * is set and names no store of its own. Defaults to
    * `@react-native-async-storage/async-storage`; passed explicitly, any store
    * with `getItem`, `setItem`, `removeItem`, `getAllKeys` and `multiRemove`
    * will do.

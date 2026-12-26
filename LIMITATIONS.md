@@ -18,6 +18,11 @@
   ciphertext unreadable in SQL, logs, snapshots and recovery copies. Ordinary
   plaintext and copies from before encryption follow the history retention
   and Cloudflare's 30-day recovery window.
+- **Saved reads are per device and need one shard.** `savedReads` keeps the
+  latest results of live queries over the models you list. A workspace with
+  several shards saves nothing. Devices do not see each other's offline writes,
+  and saved rows cannot be searched beyond the queries that were saved. They
+  are plain text in the browser's or app's own storage.
 - **SQL is the developer's, never the request's.** Raw SQL runs only as a
   named query declared in the schema, read-only, over models the caller may
   read in full (or a query that filters per-row rules itself). It is a one-off
