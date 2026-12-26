@@ -3128,9 +3128,14 @@ export class WorkspaceRoom extends DurableObject<Env> {
     const peers = directory === null ? [] : shardsOf(directory).filter((shard) => shard !== this.storageId);
     if (peers.length === 0) return false;
     const key = stockPoolId(need.namespace, need.id, need.field);
-    const running = this.stockBorrows.get(key);
-    if (running) return running;
-    if ((this.stockEmptyUntil.get(key) ?? 0) > Date.now()) return false;
+    // An increment needs no units, only a pool here to land in. So neither
+    // "gone everywhere" nor a sweep that finds none for a buyer answers it.
+    const adding = need.short === 0;
+    for (let running = this.stockBorrows.get(key); running; running = this.stockBorrows.get(key)) {
+      const found = await running;
+      if (found || !adding) return found;
+    }
+    if (!adding && (this.stockEmptyUntil.get(key) ?? 0) > Date.now()) return false;
     const sweep = (async () => {
       let got = 0;
       let known = false;
@@ -3189,7 +3194,7 @@ export class WorkspaceRoom extends DurableObject<Env> {
         }
       }
       // An increment on a shard with no pool yet: the row exists somewhere, so open one.
-      if (need.short === 0 && known) return (await this.stockAccept({ namespace: need.namespace, id: need.id, field: need.field, amount: 0, transferId: `open:${crypto.randomUUID()}` }));
+      if (adding && known) return (await this.stockAccept({ namespace: need.namespace, id: need.id, field: need.field, amount: 0, transferId: `open:${crypto.randomUUID()}` }));
       // Remembered as gone everywhere only when every shard could look.
       if (got === 0 && !busy) {
         this.stockEmptyUntil.set(key, Date.now() + STOCK_EMPTY_MS);

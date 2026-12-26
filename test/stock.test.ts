@@ -265,6 +265,21 @@ describe("t.stock() across shards", () => {
     expect(h.held(event).total).toBe(1);
   });
 
+  test("a sold-out quantity can be topped up through a shard that found none, or is still looking", async () => {
+    for (const looking of [false, true]) {
+      const { transact, buy, held, take } = await harness(four);
+      const event = idOn(0, "show");
+      await transact([{ op: "insert", namespace: "event", id: event, values: { name: "gig", seats: 0 } }]);
+      const topUp = () => transact([{ op: "insert", namespace: "order", id: idOn(2, "restock"), values: { buyer: "box office", eventId: event } }, take(event, 5)]);
+      const sale = buy(event, idOn(2, "late"));
+      if (!looking) expect((await sale).code).toBe("bound_exceeded");
+      expect(await topUp()).toMatchObject({ status: 200, code: null });
+      const sold = (await sale).status === 200 ? 1 : 0;
+      expect(held(event).total).toBe(5 - sold);
+      expect((await buy(event, idOn(2, "after"))).status).toBe(200);
+    }
+  });
+
   test("a transfer the asking shard never took is delivered by the giver, once", async () => {
     const h = await harness(four);
     const event = idOn(0, "show");

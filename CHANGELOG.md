@@ -9,6 +9,7 @@ Live queries can have rows after a restart without a network. Writes made offlin
 - `db.$clearSavedReads()` deletes them, for signing out. A claim refused for good deletes the workspace's too; a network failure does not.
 - `LiveState`, `LivePage` and `AcrossLiveState` gain `stale?` and `savedAt?`.
 - `@tapedb/react-native` keeps saved reads in the same AsyncStorage as the queue. Its documentation said it exports the React hooks; they come from `@tapedb/react`.
+- Fixed: on a workspace with several shards, adding to a sold-out `t.stock()` quantity could be refused with `not_found` for up to 30 seconds, when the write went through a shard that had just found none left.
 
 ## 0.6.16 - 2026-12-19
 
