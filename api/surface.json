@@ -21,7 +21,7 @@
       },
       "Across": {
         "kind": "type",
-        "shape": "<M extends Models> { [K in keyof M & string]: AcrossModel<M, FieldsOf<M[K]>>; }"
+        "shape": "<M extends Models> { [K in keyof M as K extends string ? K : never]: AcrossModel<M, FieldsOf<M[K]>>; }"
       },
       "AcrossError": {
         "kind": "class",
@@ -153,7 +153,7 @@
       },
       "Client": {
         "kind": "type",
-        "shape": "<M extends Models, Q extends SqlQueries = {}> { [K in keyof M & string]: ModelClient<M, FieldsOf<M[K]>>; } & Omit<ClientExtras, \"$export\" | \"$history\" | \"$query\" | \"$view\" | \"$watchView\"> & { $view<N extends keyof Q & string>(name: N, ...args: QueryArgs<Q[N]>): Promise<QueryRows<Q[N]>>; $watchView<N extends keyof Q & string>(name: N, params: QueryArgs<Q[N]>[0], listener: (rows: QueryRows<Q[N]>) => void, options?: { onError?: (error: unknown) => void }): () => void; $query<N extends keyof Q & string>(name: N, ...args: QueryArgs<Q[N]>): Promise<QueryRows<Q[N]>>; readonly clientId: string | undefined; $export(): AsyncIterable<ExportRecord<M>>; $history(target: { model: keyof M & string; id: string }): Promise<HistoryEntry[]>; $across(workspaceIds: string[], options?: AcrossOptions): Across<M>; }"
+        "shape": "<M extends Models, Q extends SqlQueries = {}> { [K in keyof M as K extends string ? K : never]: ModelClient<M, FieldsOf<M[K]>>; } & Omit<ClientExtras, \"$export\" | \"$history\" | \"$query\" | \"$view\" | \"$watchView\"> & { $view<N extends keyof Q & string>(name: N, ...args: QueryArgs<Q[N]>): Promise<QueryRows<Q[N]>>; $watchView<N extends keyof Q & string>(name: N, params: QueryArgs<Q[N]>[0], listener: (rows: QueryRows<Q[N]>) => void, options?: { onError?: (error: unknown) => void }): () => void; $query<N extends keyof Q & string>(name: N, ...args: QueryArgs<Q[N]>): Promise<QueryRows<Q[N]>>; readonly clientId: string | undefined; $export(): AsyncIterable<ExportRecord<M>>; $history(target: { model: keyof M & string; id: string }): Promise<HistoryEntry[]>; $across(workspaceIds: string[], options?: AcrossOptions): Across<M>; }"
       },
       "ClientConfig": {
         "kind": "interface",
@@ -561,7 +561,7 @@
       },
       "schema": {
         "kind": "function",
-        "shape": "<M extends Models, Q extends SqlQueries = {}, const E extends readonly SchemaExtension<any>[] = []>(appModels: M & ValidSchema<NoInfer<M>>, options?: SchemaOptions<Extract<keyof M, string>, Q, E>) => Schema<WithUsers<M & ExtensionModels<E>>, Q>"
+        "shape": "<M extends Models, Q extends SqlQueries = {}, const E extends readonly SchemaExtension<any>[] = []>(appModels: M & ValidSchema<NoInfer<M>, AllModels<NoInfer<M>, NoInfer<E>>>, options?: SchemaOptions<Extract<keyof M, string>, Q, E>) => Schema<WithUsers<AllModels<M, E>>, Q>"
       },
       "Schema": {
         "kind": "interface",
@@ -833,7 +833,7 @@
       },
       "ExtensionModels": {
         "kind": "type",
-        "shape": "<E extends readonly SchemaExtension<any>[]> E extends readonly [] ? {} : UnionToIntersection<E[number][\"models\"]>"
+        "shape": "<E extends readonly SchemaExtension<any>[]> WithExtensions<{}, E>"
       },
       "FieldFilter": {
         "kind": "interface",
@@ -955,7 +955,7 @@
       },
       "schema": {
         "kind": "function",
-        "shape": "<M extends Models, Q extends SqlQueries = {}, const E extends readonly SchemaExtension<any>[] = []>(appModels: M & ValidSchema<NoInfer<M>>, options?: SchemaOptions<Extract<keyof M, string>, Q, E>) => Schema<WithUsers<M & ExtensionModels<E>>, Q>"
+        "shape": "<M extends Models, Q extends SqlQueries = {}, const E extends readonly SchemaExtension<any>[] = []>(appModels: M & ValidSchema<NoInfer<M>, AllModels<NoInfer<M>, NoInfer<E>>>, options?: SchemaOptions<Extract<keyof M, string>, Q, E>) => Schema<WithUsers<AllModels<M, E>>, Q>"
       },
       "Schema": {
         "kind": "interface",
@@ -1812,6 +1812,10 @@
         "kind": "type",
         "shape": "<F, A> (A extends { _count: infer C } ? { _count: C extends true ? number : { [K in On<C>]: number } } : unknown) & (A extends { _sum: infer S } ? { _sum: { [K in On<S>]: number | null } } : unknown) & (A extends { _avg: infer S } ? { _avg: { [K in On<S>]: number | null } } : unknown) & (A extends { _min: infer S } ? { _min: { [K in On<S> & keyof Row<F>]: Row<F>[K] | null } } : unknown) & (A extends { _max: infer S } ? { _max: { [K in On<S> & keyof Row<F>]: Row<F>[K] | null } } : unknown)"
       },
+      "AllModels (src/model/schema.ts)": {
+        "kind": "type",
+        "shape": "<M extends Models, E extends readonly SchemaExtension<any>[]> WithExtensions<M, E> extends infer All extends Models ? All : never"
+      },
       "AnyField (src/model/fields.ts)": {
         "kind": "type",
         "shape": "Field<ScalarKind, boolean, boolean>"
@@ -2209,6 +2213,10 @@
         "kind": "type",
         "shape": "<T, Whole = T> T extends Whole ? [Whole] extends [T] ? false : true : never"
       },
+      "JoinModels (src/model/schema.ts)": {
+        "kind": "type",
+        "shape": "<A, B> string extends keyof A | keyof B ? { [K in keyof (A & B)]: K extends NamedKeys<A> ? A[K] : K extends NamedKeys<B> ? B[K] : string extends keyof B ? B[string & keyof B] : A[string & keyof A] } : A & B"
+      },
       "Keys (src/model/schema.ts)": {
         "kind": "type",
         "shape": "<F, Tag> { [K in keyof F]: F[K] extends Tag ? K : never }[keyof F] & string"
@@ -2320,6 +2328,10 @@
       "ModelTargets (src/model/schema.ts)": {
         "kind": "type",
         "shape": "<M extends Models> {[K in keyof M]:TargetOf<FieldsOf<M[K]>[keyof FieldsOf<M[K]>]>}[keyof M]"
+      },
+      "NamedKeys (src/model/schema.ts)": {
+        "kind": "type",
+        "shape": "<T> keyof { [K in keyof T as string extends K ? never : K]: true }"
       },
       "NamespaceDefinition (src/engine/registry.ts)": {
         "kind": "interface",
@@ -2579,7 +2591,7 @@
       },
       "SchemaErrors (src/model/schema.ts)": {
         "kind": "type",
-        "shape": "<M extends Models> string extends keyof M ? never : { [K in keyof M & string]: { [P in keyof FieldsOf<M[K]> & string]: MemberError<FieldsOf<M[K]>[P], M, K, FieldsOf<M[K]>> extends infer E extends string ? `${K}.${P} ${E}` : never; }[keyof FieldsOf<M[K]> & string]; }[keyof M & string]"
+        "shape": "<M extends Models, All extends Models> string extends keyof M ? never : { [K in keyof M & string]: { [P in keyof FieldsOf<M[K]> & string]: MemberError<FieldsOf<M[K]>[P], All, K, FieldsOf<M[K]>> extends infer E extends string ? `${K}.${P} ${E}` : never; }[keyof FieldsOf<M[K]> & string]; }[keyof M & string]"
       },
       "SchemaOptions (src/model/schema.ts)": {
         "kind": "interface",
@@ -2916,7 +2928,7 @@
       },
       "ValidSchema (src/model/schema.ts)": {
         "kind": "type",
-        "shape": "<M extends Models> [SchemaErrors<M>] extends [never] ? unknown : { readonly __schemaError: SchemaErrors<M> }"
+        "shape": "<M extends Models, All extends Models = M> [SchemaErrors<M, All>] extends [never] ? unknown : { readonly __schemaError: SchemaErrors<M, All> }"
       },
       "VECTOR_PURGE_VERSION (src/engine/vector-index/purge-ledger.ts)": {
         "kind": "value",
@@ -3008,6 +3020,10 @@
           "onerror": "((event: unknown) => void) | null",
           "onclose": "((event: unknown) => void) | null"
         }
+      },
+      "WithExtensions (src/model/schema.ts)": {
+        "kind": "type",
+        "shape": "<M, E extends readonly SchemaExtension<any>[]> E extends readonly [infer First extends SchemaExtension<any>, ...infer Rest extends readonly SchemaExtension<any>[]] ? WithExtensions<JoinModels<M, First[\"models\"]>, Rest> : E extends readonly [] ? M : JoinModels<M, UnionToIntersection<E[number][\"models\"]>>"
       },
       "WithInclude (src/model/schema.ts)": {
         "kind": "type",
