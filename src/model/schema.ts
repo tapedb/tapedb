@@ -182,8 +182,28 @@ export interface SchemaExtension<EM extends Models = Models> {
   files?: FileAccess<Extract<keyof EM, string>> & { prefix: string };
 }
 
+/** The keys written out, without a `string` index signature. */
+type NamedKeys<T> = keyof { [K in keyof T as string extends K ? never : K]: true };
+
+/**
+ * Two sets of models as one. An extension that does not type its models
+ * hands over `Record<string, any>`; intersected as it is, its `any` would
+ * replace the fields of every other model, so named models are kept as they
+ * are and only the names left over are untyped.
+ */
+type JoinModels<A, B> = string extends keyof A | keyof B
+  ? { [K in keyof (A & B)]: K extends NamedKeys<A> ? A[K] : K extends NamedKeys<B> ? B[K] : string extends keyof B ? B[string & keyof B] : A[string & keyof A] }
+  : A & B;
+
+type WithExtensions<M, E extends readonly SchemaExtension<any>[]> = E extends readonly [infer First extends SchemaExtension<any>, ...infer Rest extends readonly SchemaExtension<any>[]]
+  ? WithExtensions<JoinModels<M, First["models"]>, Rest>
+  : E extends readonly [] ? M : JoinModels<M, UnionToIntersection<E[number]["models"]>>;
+
 /** The models every extension adds, together. */
-export type ExtensionModels<E extends readonly SchemaExtension<any>[]> = E extends readonly [] ? {} : UnionToIntersection<E[number]["models"]>;
+export type ExtensionModels<E extends readonly SchemaExtension<any>[]> = WithExtensions<{}, E>;
+
+/** The app's models and every extension's, as one set. */
+type AllModels<M extends Models, E extends readonly SchemaExtension<any>[]> = WithExtensions<M, E> extends infer All extends Models ? All : never;
 
 export interface SchemaOptions<K extends string = string, Q extends SqlQueries = SqlQueries, E extends readonly SchemaExtension<any>[] = readonly SchemaExtension<any>[]> {
   files?: FileAccess<K>;
@@ -619,14 +639,15 @@ type MemberError<R, M extends Models, Owner extends string, F> =
       ? R extends HasMany ? InverseError<R, FieldsOf<M[TargetOf<R>]>, Owner> : never
       : "refers to a missing model"
     : SubjectError<R, F>;
-type SchemaErrors<M extends Models> = string extends keyof M ? never : {
+type SchemaErrors<M extends Models, All extends Models> = string extends keyof M ? never : {
   [K in keyof M & string]: {
-    [P in keyof FieldsOf<M[K]> & string]: MemberError<FieldsOf<M[K]>[P], M, K, FieldsOf<M[K]>> extends infer E extends string
+    [P in keyof FieldsOf<M[K]> & string]: MemberError<FieldsOf<M[K]>[P], All, K, FieldsOf<M[K]>> extends infer E extends string
       ? `${K}.${P} ${E}` : never;
   }[keyof FieldsOf<M[K]> & string];
 }[keyof M & string];
-type ValidSchema<M extends Models> = [SchemaErrors<M>] extends [never]
-  ? unknown : { readonly __schemaError: SchemaErrors<M> };
+/** `All` is the models a relation may point at: the app's own and its extensions'. */
+type ValidSchema<M extends Models, All extends Models = M> = [SchemaErrors<M, All>] extends [never]
+  ? unknown : { readonly __schemaError: SchemaErrors<M, All> };
 
 /**
  * Each shard's part of a `t.stock()` quantity that it does not hold in the
@@ -655,9 +676,9 @@ type WithUsers<M extends Models> = "$users" extends ModelTargets<M> ? M & {"$use
  * model that does not exist, an ambiguous inverse, a reserved name.
  */
 export function schema<M extends Models, Q extends SqlQueries = {}, const E extends readonly SchemaExtension<any>[] = []>(
-  appModels: M & ValidSchema<NoInfer<M>>,
+  appModels: M & ValidSchema<NoInfer<M>, AllModels<NoInfer<M>, NoInfer<E>>>,
   options: SchemaOptions<Extract<keyof M, string>, Q, E> = {}
-): Schema<WithUsers<M & ExtensionModels<E>>, Q> {
+): Schema<WithUsers<AllModels<M, E>>, Q> {
   if(Object.hasOwn(appModels,"$users"))throw new Error("$users is managed by built-in auth.");
   const models: Models = { ...appModels };
   for (const ext of options.extensions ?? []) {
@@ -886,7 +907,7 @@ export function schema<M extends Models, Q extends SqlQueries = {}, const E exte
   }
 
   const compiled = defineSchema({ entities, links, permissions, tables });
-  return { ...compiled, ...(files && Object.keys(files).length > 0 ? { files: files as unknown as FileRules } : {}), models:allModels, graph, queries } as unknown as Schema<WithUsers<M & ExtensionModels<E>>, Q>;
+  return { ...compiled, ...(files && Object.keys(files).length > 0 ? { files: files as unknown as FileRules } : {}), models:allModels, graph, queries } as unknown as Schema<WithUsers<AllModels<M, E>>, Q>;
 }
 
 /** A default in the form the column stores it. */

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.18 - 2026-12-26
+
+Types only; nothing changes at run time.
+
+- Fixed: an extension that does not type its models (`Record<string, any>`, as `@tapedb/cms` up to 0.4.0 does) erased the field types of the app's own models and of every other extension's. Named models now keep their types, and only the untyped extension's own are loose. `@tapedb/cms` 0.4.1 types its models.
+- Fixed: an app model with a relation to an extension's model (`t.belongsTo("dish")` where the CMS adds `dish`) was refused by the compiler as "refers to a missing model", though it works. A relation to a model that neither has is still refused.
+
 ## 0.6.17 - 2026-12-26
 
 Live queries can have rows after a restart without a network. Writes made offline were already kept; what had been read was not, so a till that restarted offline could sell but not show its menu.

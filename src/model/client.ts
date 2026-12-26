@@ -517,7 +517,7 @@ export interface AcrossModel<M extends Models, F extends Fields> {
 }
 
 export type Across<M extends Models> = {
-  [K in keyof M & string]: AcrossModel<M, FieldsOf<M[K]>>;
+  [K in keyof M as K extends string ? K : never]: AcrossModel<M, FieldsOf<M[K]>>;
 };
 
 export interface AcrossOptions {
@@ -544,7 +544,9 @@ export type QueryArgs<Q> = Q extends SqlQuery<infer P, QueryColumns>
 export type QueryRows<Q> = Q extends SqlQuery<QueryParams, infer R> ? Array<QueryRow<R>> : never;
 
 export type Client<M extends Models, Q extends SqlQueries = {}> = {
-  [K in keyof M & string]: ModelClient<M, FieldsOf<M[K]>>;
+  // `as`, not `keyof M & string`: beside an untyped extension's `string` index
+  // that intersection is just `string`, and every named model loses its fields.
+  [K in keyof M as K extends string ? K : never]: ModelClient<M, FieldsOf<M[K]>>;
 } & Omit<ClientExtras, "$export" | "$history" | "$query" | "$view" | "$watchView"> & {
   /**
    * Reads a published view (`sqlQuery({ published })`) as anyone can: no
